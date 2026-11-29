@@ -111,6 +111,10 @@ class MarkFlowStarterVisualAcceptanceTest {
             }.applyVMOptionsPatch {
                 addSystemProperty("ide.browser.jcef.enabled", true)
                 addSystemProperty("ide.browser.jcef.testMode.enabled", true)
+                // Pinned IDEA 263 GotItTooltip has a dedicated integration-test switch.
+                // Exclude IDE onboarding overlays (including trial-widget tips), not license checks.
+                // Preserve the full native editor raster, semantic checks, and golden tolerance.
+                addSystemProperty("ide.integration.test.disable.got.it.tooltips", true)
                 addSystemProperty("idea.trust.all.projects", true)
                 addSystemProperty("jb.consents.confirmation.enabled", false)
                 addSystemProperty("ide.enable.notification.trace.data.sharing", false)

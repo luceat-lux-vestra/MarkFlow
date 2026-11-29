@@ -369,7 +369,7 @@ def self_test() -> None:
         Change("modified", "webview/src/renderer/derived-renderer-bootstrap.ts"),
         evidence_available=False,
     )
-    assert candidate_negative_count == 34, candidate_negative_count
+    assert candidate_negative_count == 35, candidate_negative_count
 
 
 def main() -> int:
