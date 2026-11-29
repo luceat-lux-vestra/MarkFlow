@@ -1723,14 +1723,16 @@ awk '
   in_visual && /expected_sha=.*font_file_sha256/ && /[.]maintenance-source\/[.]github\/dependency-update-policy[.]json/ { pinned=1 }
   in_visual && /sha256sum.*resolved_path/ { actual=1 }
   in_visual && /name: Run deterministic representative visual acceptance/ { capture=1 }
-  in_visual && /name: Require reviewed visual font identity/ && capture { gate=1 }
-  in_visual && gate && /if:.*always\(\)/ { gate_always=1 }
-  in_visual && gate && /actual_sha.*=.*expected_sha/ { comparison=1 }
-  in_visual && gate && /exit 1/ { gate_fail=1 }
+  in_visual && /^      - name:/ { in_font_gate=0 }
+  in_visual && /name: Require reviewed visual font identity/ && capture { gate=1; in_font_gate=1 }
+  in_visual && in_font_gate && /if:.*always\(\)/ { gate_always=1 }
+  in_visual && in_font_gate && /actual_sha.*=.*expected_sha/ { comparison=1 }
+  in_visual && in_font_gate && /exit 1/ { gate_fail=1 }
+  in_visual && in_font_gate && /continue-on-error:/ { gate_bypass=1 }
   in_visual && /name: Upload visual diagnostics/ && gate { upload=1 }
   in_visual && /fontconfig_version=.*fc-match --version 2>&1/ { fontconfig_provenance=1 }
   in_visual && /visual-font-provenance.txt/ { retention=1 }
-  END { exit !(named && arch && packages && egl && font_cache && font_probe && pinned && actual && capture && gate && gate_always && comparison && gate_fail && upload && fontconfig_provenance && retention) }
+  END { exit !(named && arch && packages && egl && font_cache && font_probe && pinned && actual && capture && gate && gate_always && comparison && gate_fail && !gate_bypass && upload && fontconfig_provenance && retention) }
 ' "$starter_workflow" || die "ARM64 visual oracle lacks pinned EGL / Liberation Sans or fail-closed provenance"
 # Fail closed if ARM-native browser and EGL requirements are silently removed.
 immutable_action_pin 'browser-actions/setup-chrome' 1 "$build_workflow" >/dev/null || die "ARM64 browser acceptance lacks immutable Chrome for Testing setup action"

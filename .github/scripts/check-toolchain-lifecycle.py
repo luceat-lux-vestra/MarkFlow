@@ -89,9 +89,15 @@ def java_consumers(path, text):
                     require(re.findall(r"(?m)^          ref: (.+)$", source) == ["\u0024\u007b\u007b github.workflow_sha \u007d\u007d"],
                             f"{path}: selector is not bound to active workflow revision")
                 if historical:
+                    visual = (path == ".github/workflows/starter-driver-e2e.yml"
+                              and re.search(r"(?m)^    name: Deterministic Visual Acceptance$", job))
+                    expected_sparse = ("          sparse-checkout: |\n"
+                                       "            .java-version\n"
+                                       "            .github/dependency-update-policy.json\n"
+                                       if visual else "          sparse-checkout: .java-version\n")
                     require(dest == ".maintenance-source"
-                            and re.findall(r"(?m)^          sparse-checkout: (.+)$", source) == [".java-version"]
-                            and "          sparse-checkout-cone-mode: false\n" in source,
+                            and source.count("          sparse-checkout: ") == 1
+                            and expected_sparse + "          sparse-checkout-cone-mode: false\n" in source,
                             f"{path}: selector sparse checkout drift")
     require(observed == text.count("actions/setup-java@"), f"{path}: unsupported Java setup declaration")
     return observed
