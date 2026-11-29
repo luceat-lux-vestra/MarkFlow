@@ -1697,7 +1697,7 @@ awk '
   die "Targeted E2E diagnostic gate identity is missing or drifted"
 # #362: Paired x64/ARM64 negative controls found a missing Liberation Sans
 # fallback on ARM64. Keep the strict reviewed x64 PNG goldens unchanged;
-# require EGL, real ARM CPU and exact font file SHA-256 before capture.
+# require EGL and real ARM CPU before capture; font identity is a mandatory gate even for diagnostic captures.
 # The visual capture and gate follow the same current GA ARM64 owner.
 visual_runner="$(jq -er '.entries[] | select(.id == "github-hosted-arm64" and .strategy == "UPDATE_PR") | .provenance.label' .github/dependency-update-policy.json)"
 [[ "$visual_runner" =~ ^ubuntu-[0-9]+\.[0-9]+-arm$ ]] || die "Invalid current GA ARM64 runner owner"
@@ -1714,18 +1714,23 @@ done
 awk '
   /^  visual:$/ { in_visual=1; next }
   in_visual && /^  [A-Za-z0-9_-]+:$/ { exit }
-  in_visual && /name: Install pinned ARM64 visual EGL and Liberation Sans/ { named=1 }
+  in_visual && /name: Install ARM64 visual EGL and probe Liberation Sans/ { named=1 }
   in_visual && /RUNNER_ARCH.*ARM64/ { arch=1 }
   in_visual && /sudo apt-get install -y --no-install-recommends libegl1 fonts-liberation/ { packages=1 }
   in_visual && /ldconfig -p \| grep -F libEGL.so.1/ { egl=1 }
   in_visual && /fc-cache -f/ { font_cache=1 }
   in_visual && /fc-match -f/ && /Arial/ { font_probe=1 }
-  in_visual && /expected_sha=4659bc0c58c5028dd488ec928d41d9265db43d9b669fc14ca8b0832daca7b144/ { pinned=1 }
+  in_visual && /expected_sha=.*font_file_sha256/ && /[.]maintenance-source\/[.]github\/dependency-update-policy[.]json/ { pinned=1 }
   in_visual && /sha256sum.*resolved_path/ { actual=1 }
-  in_visual && /actual_sha.*expected_sha/ { comparison=1 }
+  in_visual && /name: Run deterministic representative visual acceptance/ { capture=1 }
+  in_visual && /name: Require reviewed visual font identity/ && capture { gate=1 }
+  in_visual && gate && /if:.*always\(\)/ { gate_always=1 }
+  in_visual && gate && /actual_sha.*=.*expected_sha/ { comparison=1 }
+  in_visual && gate && /exit 1/ { gate_fail=1 }
+  in_visual && /name: Upload visual diagnostics/ && gate { upload=1 }
   in_visual && /fontconfig_version=.*fc-match --version 2>&1/ { fontconfig_provenance=1 }
   in_visual && /visual-font-provenance.txt/ { retention=1 }
-  END { exit !(named && arch && packages && egl && font_cache && font_probe && pinned && actual && comparison && fontconfig_provenance && retention) }
+  END { exit !(named && arch && packages && egl && font_cache && font_probe && pinned && actual && capture && gate && gate_always && comparison && gate_fail && upload && fontconfig_provenance && retention) }
 ' "$starter_workflow" || die "ARM64 visual oracle lacks pinned EGL / Liberation Sans or fail-closed provenance"
 # Fail closed if ARM-native browser and EGL requirements are silently removed.
 immutable_action_pin 'browser-actions/setup-chrome' 1 "$build_workflow" >/dev/null || die "ARM64 browser acceptance lacks immutable Chrome for Testing setup action"

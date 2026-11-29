@@ -49,7 +49,7 @@
       "authority": "https://github.com/actions/runner-images and GitHub GA announcements",
       "mechanism": "Explicit current GA architecture-specific runner; existing scheduled read-only provider check flags drift for ordinary reviewed PR migration. The shard matrix selects suites, not runner infrastructure.",
       "owner": "luceat-lux-vestra/MarkFlow#652",
-      "validation": "Real current-GA ARM64 native, Starter, security and cache gates; only the separately owned deterministic visual capture is frozen. Scheduled provider GA check.",
+      "validation": "Real current-GA ARM64 native, Starter, security and cache gates; deterministic visual capture follows the same current GA owner. Scheduled provider GA check.",
       "provenance": {
         "label": "ubuntu-26.04-arm"
       }
@@ -136,9 +136,9 @@
       ],
       "strategy": "REVIEWED_FREEZE",
       "authority": "https://packages.ubuntu.com/noble/all/fonts-liberation/download",
-      "mechanism": "Install the distribution font package on current GA ARM64; assert the original exact font SHA-256 before capture. A mismatch is a blocking evidence failure, not a runner exception.",
+      "mechanism": "Install the distribution font package on current GA ARM64; record its exact font and package provenance before diagnostic capture and enforce the reviewed font SHA-256 in a mandatory always-run job step. A mismatch cannot pass the visual job.",
       "owner": "luceat-lux-vestra/MarkFlow#655",
-      "validation": "Original font file SHA-256, actual ARM64 EGL, original fixed display envelope and unchanged strict visual comparator.",
+      "validation": "Original reviewed font file SHA-256, actual ARM64 EGL, original fixed display envelope and unchanged strict visual comparator; retain full diagnostic raster on hash drift.",
       "provenance": {
         "package": "fonts-liberation",
         "font_file_sha256": "4659bc0c58c5028dd488ec928d41d9265db43d9b669fc14ca8b0832daca7b144"
