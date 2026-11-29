@@ -9,6 +9,7 @@ on:
       - 'build.gradle.kts'
       - 'settings.gradle.kts'
       - 'gradle.properties'
+      - '.java-version'
       - 'gradle/**'
       - '.github/workflows/dependency-submission.yml'
   workflow_dispatch:
@@ -44,7 +45,7 @@ jobs:
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
-          java-version: 25
+          java-version-file: .java-version
           check-latest: true
 
       - name: Generate and submit exact main dependency graph

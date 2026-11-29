@@ -34,6 +34,7 @@ QODANA_CONTROL_PATHS = frozenset(
         ".github/workflows/release.yml",
         ".github/scripts/check-qodana-sarif.py",
         ".github/scripts/release-qodana-gate.py",
+        ".github/scripts/qodana_workflow_identity.py",
         ".github/scripts/pr-qodana-shadow-scope.py",
         ".github/scripts/repository-hardening-contract.sh",
         ".github/scripts/hardening-audit.sh",
@@ -42,6 +43,7 @@ QODANA_CONTROL_PATHS = frozenset(
 )
 BUILD_ROOT_FILES = frozenset(
     {
+        ".java-version",
         "build.gradle",
         "build.gradle.kts",
         "settings.gradle",
@@ -258,6 +260,7 @@ def self_test() -> None:
         ".github/workflows/release.yml",
         ".github/scripts/check-qodana-sarif.py",
         ".github/scripts/release-qodana-gate.py",
+        ".github/scripts/qodana_workflow_identity.py",
         ".github/scripts/pr-qodana-shadow-scope.py",
         ".github/scripts/repository-hardening-contract.sh",
     ):
@@ -328,6 +331,7 @@ def self_test() -> None:
     candidate_rejected(Change("modified", "webview/tests/color.test.mjs"))
     candidate_rejected(Change("modified", "src/main/kotlin/App.kt"))
     candidate_rejected(Change("modified", "build.gradle.kts"))
+    candidate_rejected(Change("modified", ".java-version"))
     candidate_rejected(Change("modified", "qodana.yml"))
     candidate_rejected(Change("modified", ".github/workflows/build.yml"))
     candidate_rejected(Change("modified", ".github/workflows/qodana-full.yml"))

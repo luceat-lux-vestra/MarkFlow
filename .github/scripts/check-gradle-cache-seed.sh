@@ -29,6 +29,7 @@ assert_trusted_main_cache_seed() {
   expected_paths="$(printf '%s\n' \
     "      - '.github/workflows/gradle-cache-seed.yml'" \
     "      - '.nvmrc'" \
+    "      - '.java-version'" \
     "      - 'build.gradle.kts'" \
     "      - 'settings.gradle.kts'" \
     "      - 'gradle.properties'" \
@@ -89,4 +90,7 @@ if ( assert_trusted_main_cache_seed "$fixtures/broad-webview.yml" ) 2>/dev/null;
   die "webview source-only pushes unexpectedly allowed to trigger cache seed"
 fi
 
-echo "trusted protected-main Gradle cache seed contract passed (6 negative controls)"
+sed '/\.java-version/d' "$seed" > "$fixtures/missing-java-input.yml"
+if ( assert_trusted_main_cache_seed "$fixtures/missing-java-input.yml" ) 2>/dev/null; then die "Java selector no longer triggers cache seed"; fi
+
+echo "trusted protected-main Gradle cache seed contract passed (7 negative controls)"

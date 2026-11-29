@@ -191,11 +191,28 @@ jobs:
         run: |
           printf 'Validation target: %s\n' "$TARGET_SHA"
 
+      - name: Fetch exact maintenance Java selector
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .maintenance-source
+          sparse-checkout: .java-version
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Verify maintenance Java selector source
+        env:
+          MAINTENANCE_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          test "$(git -C .maintenance-source rev-parse HEAD)" = "$MAINTENANCE_SHA"
+          test -s .maintenance-source/.java-version
+
       - name: Setup Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
-          java-version: 25
+          java-version-file: .maintenance-source/.java-version
           check-latest: true
 
 
@@ -367,11 +384,28 @@ jobs:
           ref: ${{ needs.target.outputs.source_sha }}
           persist-credentials: false
 
+      - name: Fetch exact maintenance Java selector
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .maintenance-source
+          sparse-checkout: .java-version
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Verify maintenance Java selector source
+        env:
+          MAINTENANCE_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          test "$(git -C .maintenance-source rev-parse HEAD)" = "$MAINTENANCE_SHA"
+          test -s .maintenance-source/.java-version
+
       - name: Setup Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
-          java-version: 25
+          java-version-file: .maintenance-source/.java-version
           check-latest: true
 
 
@@ -499,11 +533,28 @@ jobs:
           ref: ${{ needs.target.outputs.source_sha }}
           persist-credentials: false
 
+      - name: Fetch exact maintenance Java selector
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .maintenance-source
+          sparse-checkout: .java-version
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Verify maintenance Java selector source
+        env:
+          MAINTENANCE_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          test "$(git -C .maintenance-source rev-parse HEAD)" = "$MAINTENANCE_SHA"
+          test -s .maintenance-source/.java-version
+
       - name: Setup Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
-          java-version: 25
+          java-version-file: .maintenance-source/.java-version
           check-latest: true
 
 
@@ -707,11 +758,28 @@ jobs:
           ref: ${{ needs.target.outputs.source_sha }}
           persist-credentials: false
 
+      - name: Fetch exact maintenance Java selector
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .maintenance-source
+          sparse-checkout: .java-version
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Verify maintenance Java selector source
+        env:
+          MAINTENANCE_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          test "$(git -C .maintenance-source rev-parse HEAD)" = "$MAINTENANCE_SHA"
+          test -s .maintenance-source/.java-version
+
       - name: Setup Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
-          java-version: 25
+          java-version-file: .maintenance-source/.java-version
           check-latest: true
 
       - name: Setup Gradle
@@ -878,11 +946,28 @@ jobs:
           ref: ${{ needs.target.outputs.source_sha }}
           persist-credentials: false
 
+      - name: Fetch exact maintenance Java selector
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .maintenance-source
+          sparse-checkout: .java-version
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Verify maintenance Java selector source
+        env:
+          MAINTENANCE_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          test "$(git -C .maintenance-source rev-parse HEAD)" = "$MAINTENANCE_SHA"
+          test -s .maintenance-source/.java-version
+
       - name: Setup Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
-          java-version: 25
+          java-version-file: .maintenance-source/.java-version
           check-latest: true
 
 
@@ -1029,11 +1114,28 @@ jobs:
           ref: ${{ needs.target.outputs.source_sha }}
           persist-credentials: false
 
+      - name: Fetch exact maintenance Java selector
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .maintenance-source
+          sparse-checkout: .java-version
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Verify maintenance Java selector source
+        env:
+          MAINTENANCE_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          test "$(git -C .maintenance-source rev-parse HEAD)" = "$MAINTENANCE_SHA"
+          test -s .maintenance-source/.java-version
+
       - name: Setup Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
-          java-version: 25
+          java-version-file: .maintenance-source/.java-version
           check-latest: true
 
 
@@ -1272,11 +1374,28 @@ jobs:
           ref: ${{ needs.target.outputs.source_sha }}
           persist-credentials: false
 
+      - name: Fetch exact maintenance Java selector
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .maintenance-source
+          sparse-checkout: .java-version
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Verify maintenance Java selector source
+        env:
+          MAINTENANCE_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          test "$(git -C .maintenance-source rev-parse HEAD)" = "$MAINTENANCE_SHA"
+          test -s .maintenance-source/.java-version
+
       - name: Setup Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
-          java-version: 25
+          java-version-file: .maintenance-source/.java-version
           check-latest: true
 
 
@@ -1503,11 +1622,28 @@ jobs:
           ref: ${{ needs.target.outputs.source_sha }}
           persist-credentials: false
 
+      - name: Fetch exact maintenance Java selector
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .maintenance-source
+          sparse-checkout: .java-version
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Verify maintenance Java selector source
+        env:
+          MAINTENANCE_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          test "$(git -C .maintenance-source rev-parse HEAD)" = "$MAINTENANCE_SHA"
+          test -s .maintenance-source/.java-version
+
       - name: Setup Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
-          java-version: 25
+          java-version-file: .maintenance-source/.java-version
           check-latest: true
 
 

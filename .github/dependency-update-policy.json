@@ -1,7 +1,7 @@
 {
   "schema": "markflow/dependency-update-policy/v1",
   "policy": "EG-DEP-001",
-  "owner": "luceat-lux-vestra/MarkFlow#652",
+  "owner": "luceat-lux-vestra/MarkFlow#655",
   "reviewed_at": "2026-11-25",
   "entries": [
     {
@@ -56,8 +56,9 @@
     },
     {
       "id": "java-build-lts",
-      "source": "build.gradle.kts",
+      "source": ".java-version",
       "source_paths": [
+        ".java-version",
         ".github/workflows/build.yml",
         ".github/workflows/codeql.yml",
         ".github/workflows/dependency-submission.yml",
@@ -72,13 +73,11 @@
       ],
       "strategy": "UPDATE_PR",
       "authority": "https://api.adoptium.net/v3/info/available_releases",
-      "mechanism": "Current Java LTS major with setup-java check-latest for patches; existing scheduled read-only LTS-major check triggers ordinary reviewed migration.",
-      "owner": "luceat-lux-vestra/MarkFlow#652",
-      "validation": "Verify all selectors agree, exact build/plugin compatibility, explicit review of future JVM target and IDE floors; scheduled newest LTS check.",
+      "mechanism": "Native tracked .java-version file read by setup-java and Gradle; latest LTS patch refresh; scheduled read-only major check and ordinary reviewed migration.",
+      "owner": "luceat-lux-vestra/MarkFlow#655",
+      "validation": "Exact tracked source file and workflow SHA for historical targets; full product, graph, cache and historical nonpublishing runtime evidence; scheduled official LTS check.",
       "provenance": {
-        "distribution": "zulu",
-        "patch": "check-latest",
-        "major": 25
+        "selector_file": ".java-version"
       }
     },
     {
@@ -138,7 +137,7 @@
       "strategy": "REVIEWED_FREEZE",
       "authority": "https://packages.ubuntu.com/noble/all/fonts-liberation/download",
       "mechanism": "Use the distribution font package in the verified raster evidence environment; assert the original exact font file SHA-256 before capture.",
-      "owner": "luceat-lux-vestra/MarkFlow#652",
+      "owner": "luceat-lux-vestra/MarkFlow#655",
       "validation": "Original font file SHA-256, actual ARM64 EGL, original fixed display envelope and unchanged strict visual comparator.",
       "provenance": {
         "package": "fonts-liberation",
@@ -147,8 +146,9 @@
       "revisit": {
         "review_by": "2027-02-22",
         "rationale": "Retain original reviewed raster evidence; the new OS fails the font hash and, even with identical font bytes, strict comparison.",
-        "evidence": "PR #651 visual job 139278834616 passed on Ubuntu 24.04; PR #653 job 139303713329 failed hash on 26.04; job 139323344662 restored original font SHA but strict raster still failed.",
-        "trigger": "Paired replacement raster evidence on a current GA image passes the existing strict comparator or explicitly reviewed baseline migration; security/support change."
+        "evidence": "PR #651 visual job 139278834616 passed on Ubuntu 24.04; PR #653 job 139303713329 failed hash on 26.04; job 139323344662 restored original font SHA but strict raster still failed.; rechecked original jobs under #655: PR #651 Build 45634749195 / job 139278834616 passed original font SHA; #653 job 139323344662 used identical font SHA and failed typography/code/derived. Current provider catalog at actions/runner-images@1ede08b87c78b9a8871f4761a20f9b5fd94796c4 (README blob a69cab6b34307d373b1aedeb5a60891dd18f2bdf) lists both ubuntu-24.04-arm and ubuntu-26.04-arm.",
+        "trigger": "Paired replacement raster evidence on a current GA image passes the existing strict comparator or explicitly reviewed baseline migration; security/support change.",
+        "constraint": "EVIDENCE"
       }
     },
     {
@@ -161,7 +161,7 @@
       "strategy": "REVIEWED_FREEZE",
       "authority": "Existing #362 paired x64/ARM64 visual evidence and #652 exact-head CI",
       "mechanism": "Freeze only the visual capture job (visual); visual-gate, package and all ordinary Starter/native jobs remain on the newest GA ARM64 image. No separate updater or font downloader.",
-      "owner": "luceat-lux-vestra/MarkFlow#652",
+      "owner": "luceat-lux-vestra/MarkFlow#655",
       "validation": "Existing fixed display, original font hash, identical raster goldens and tolerances; exact artifact SHA and mandatory visual gate remain unchanged.",
       "provenance": {
         "label": "ubuntu-24.04-arm",
@@ -170,8 +170,9 @@
       "revisit": {
         "review_by": "2027-02-22",
         "rationale": "Ubuntu 26.04 failed exact raster acceptance even with identical font bytes; typography 291, code 218, derived 193 differing pixels versus 183 allowed. Retain proven evidence environment rather than weaken the oracle.",
-        "evidence": "https://github.com/luceat-lux-vestra/MarkFlow/actions/runs/45647292411/job/139323344662; prior passing visual job 139278834616 (PR #651); fontconfig 2.17.1 vs 2.15.0 observed, not established as sole cause.",
-        "trigger": "A current GA runner passes the unchanged visual oracle with paired environment evidence, or security/support changes; review before expiry."
+        "evidence": "https://github.com/luceat-lux-vestra/MarkFlow/actions/runs/45647292411/job/139323344662; prior passing visual job 139278834616 (PR #651); fontconfig 2.17.1 vs 2.15.0 observed, not established as sole cause.; rechecked original jobs under #655: PR #651 Build 45634749195 / job 139278834616 passed original font SHA; #653 job 139323344662 used identical font SHA and failed typography/code/derived. Current provider catalog at actions/runner-images@1ede08b87c78b9a8871f4761a20f9b5fd94796c4 (README blob a69cab6b34307d373b1aedeb5a60891dd18f2bdf) lists both ubuntu-24.04-arm and ubuntu-26.04-arm.",
+        "trigger": "A current GA runner passes the unchanged visual oracle with paired environment evidence, or security/support changes; review before expiry.",
+        "constraint": "EVIDENCE"
       }
     }
   ]
