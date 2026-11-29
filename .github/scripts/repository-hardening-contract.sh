@@ -1698,17 +1698,16 @@ awk '
 # #362: Paired x64/ARM64 negative controls found a missing Liberation Sans
 # fallback on ARM64. Keep the strict reviewed x64 PNG goldens unchanged;
 # require EGL, real ARM CPU and exact font file SHA-256 before capture.
-# #652: the visual capture is an evidence environment, not maintenance CI.
-# The gate itself and all other Starter jobs remain on current GA ARM64.
-for spec in "visual:ubuntu-24.04-arm" "visual-gate:ubuntu-26.04-arm"; do
-  visual_job="${spec%%:*}"
-  visual_runner="${spec#*:}"
+# The visual capture and gate follow the same current GA ARM64 owner.
+visual_runner="$(jq -er '.entries[] | select(.id == "github-hosted-arm64" and .strategy == "UPDATE_PR") | .provenance.label' .github/dependency-update-policy.json)"
+[[ "$visual_runner" =~ ^ubuntu-[0-9]+\.[0-9]+-arm$ ]] || die "Invalid current GA ARM64 runner owner"
+for visual_job in visual visual-gate; do
   awk -v wanted="$visual_job" -v label="$visual_runner" '
     $0 == "  " wanted ":" { in_visual=1; next }
     in_visual && /^  [A-Za-z0-9_-]+:$/ { exit }
     in_visual && $0 == "    runs-on: " label { found=1 }
     END { exit !found }
-  ' "$starter_workflow" || die "$visual_job does not use pinned $visual_runner runner"
+  ' "$starter_workflow" || die "$visual_job does not use the current owned $visual_runner runner"
 done
 # Require the ARM visual job itself to prove native EGL, matching font bytes
 # and retained provenance. Other shards cannot satisfy this visual contract.

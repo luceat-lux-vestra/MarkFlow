@@ -123,14 +123,7 @@ def local():
     require(re.fullmatch(r"ubuntu-\d+\.\d+-arm", runner), "invalid ARM64 runner label")
     require(re.findall(r"^    - (ubuntu-\d+\.\d+-arm)$", read(".github/actionlint.yaml"), re.M) == [runner],
             "actionlint compatibility label mismatch")
-    frozen = entries["visual-arm64-evidence-runner"]
-    visual_label = frozen["provenance"]["label"]
-    visual_job = frozen["provenance"]["job"]
-    visual_path = frozen["source"]
-    require(frozen["strategy"] == "REVIEWED_FREEZE" and visual_job == "visual"
-            and visual_path == ".github/workflows/starter-driver-e2e.yml"
-            and re.fullmatch(r"ubuntu-\d+\.\d+-arm", visual_label)
-            and visual_label != runner, "invalid visual evidence exception")
+    visual_path = ".github/workflows/starter-driver-e2e.yml"
     selector = entries["java-build-lts"]
     java_text = read(".java-version")
     require(re.fullmatch(r"[1-9][0-9]*\n?", java_text), "invalid native Java major")
@@ -153,22 +146,14 @@ def local():
         text = read(p)
         runners = re.findall(r"^\s*runs-on:\s*(ubuntu-[\d.]+-arm)\s*$", text, re.M)
         if runners:
-            expected_labels = {runner, visual_label} if p == visual_path else {runner}
-            require(p in runner_paths and set(runners) == expected_labels, f"runner ownership drift: {p}")
-            if p == visual_path:
-                jobs = re.split(r"^  ([A-Za-z0-9_-]+):\s*$", text, flags=re.M)
-                frozen_jobs = [name for name, block in zip(jobs[1::2], jobs[2::2])
-                               if re.search(r"^    runs-on: " + re.escape(visual_label) + r"$", block, re.M)]
-                require(frozen_jobs == [visual_job] and runners.count(visual_label) == 1,
-                        "only deterministic visual capture may use the frozen runner")
+            require(p in runner_paths and set(runners) == {runner}, f"runner ownership drift: {p}")
         if java_consumers(p, text):
             observed_java_paths.add(p)
     require(java_paths == observed_java_paths and len(java_paths) == len(selector["source_paths"]),
             "Java ownership paths differ from actual consumers")
     for p in runner_paths:
         labels = re.findall(r"ubuntu-\d+\.\d+-arm", read(p))
-        expected_labels = {runner, visual_label} if p in frozen["source_paths"] else {runner}
-        require(labels and set(labels) == expected_labels, f"ARM64 declaration/fixture mismatch: {p}")
+        require(labels and set(labels) == {runner}, f"ARM64 declaration/fixture mismatch: {p}")
     require('package-ecosystem: "gomod"' in read(".github/dependabot.yml")
             and 'directory: "/.github/tools/actionlint"' in read(".github/dependabot.yml"),
             "actionlint native updater absent")
