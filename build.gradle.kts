@@ -73,7 +73,7 @@ val rendererNodeDistribution = configurations.create("rendererNodeDistribution")
 
 // Set the JVM language level used to build the project.
 kotlin {
-    jvmToolchain(25)
+    jvmToolchain(providers.fileContents(layout.projectDirectory.file(".java-version")).asText.map { it.trim().toInt() }.get())
 }
 
 // Research #375: in the exact-archive Starter CI consumer only, compile E2E tests

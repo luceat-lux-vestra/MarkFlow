@@ -2145,6 +2145,7 @@ for hardening_path in \
   "build.gradle.kts" \
   "settings.gradle.kts" \
   ".nvmrc" \
+  ".java-version" \
   "webview/package.json" \
   "webview/package-lock.json" \
   ".run/**" \

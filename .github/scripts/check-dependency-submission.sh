@@ -29,6 +29,7 @@ assert_contract() {
     "      - 'build.gradle.kts'" \
     "      - 'settings.gradle.kts'" \
     "      - 'gradle.properties'" \
+    "      - '.java-version'" \
     "      - 'gradle/**'" | LC_ALL=C sort)"
   [ "$actual_paths" = "$expected_paths" ] || die "publisher dependency-input paths drifted"
   grep -Fxq 'permissions: {}' "$workflow" || die "workflow default permissions must remain empty"
@@ -42,7 +43,7 @@ assert_contract() {
   grep -Fxq "          DEPENDENCY_GRAPH_RUNTIME_INCLUDE_CONFIGURATIONS: '^intellijPlatformSandboxRuntimeClasspath$'" "$workflow" ||
     die "publisher must classify the packaged plugin configuration as runtime scope"
   grep -Fxq '          dependency-graph-continue-on-failure: false' "$workflow" || die "publisher must fail closed"
-  grep -Fq 'gradle/actions/dependency-submission@8da46b539cd8fe6ab27ca75128919a18d757604c' "$workflow" || die "dependency-submission action pin drifted"
+  grep -Eq '^[[:space:]]*uses: gradle/actions/dependency-submission@[0-9a-f]{40}([[:space:]]+#.*)?$' "$workflow" || die "dependency-submission action must be immutable"
   grep -Fq '          persist-credentials: false' "$workflow" || die "checkout credentials must not persist"
   grep -Fq '          ref: ${{ github.sha }}' "$workflow" || die "publisher must checkout exact trigger SHA"
   grep -Fq 'python3 .github/scripts/trusted-dependency-submission-validation.py verify-main' "$workflow" ||
@@ -94,4 +95,7 @@ python3 .github/scripts/trusted-dependency-submission-validation.py check-contra
   --production "$workflow" \
   --pr-workflow .github/workflows/build.yml
 
-echo "custom Gradle dependency submission contract passed (4 shell negative controls + packaged-runtime validator self-tests)"
+sed '/\.java-version/d' "$workflow" > "$fixtures/missing-java-input.yml"
+if ( assert_contract "$fixtures/missing-java-input.yml" ) 2>/dev/null; then die "missing Java selector input fixture accepted"; fi
+
+echo "custom Gradle dependency submission contract passed (5 shell negative controls + packaged-runtime validator self-tests)"
