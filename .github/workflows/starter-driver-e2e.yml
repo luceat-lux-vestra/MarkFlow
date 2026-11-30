@@ -581,8 +581,7 @@ jobs:
     needs: [ package ]
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.mode != 'targeted' || inputs.target_shard == 'visual' }}
     name: Deterministic Visual Acceptance
-    # #652: retain the paired raster evidence environment; only this capture job.
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 40
     steps:
       - name: Fetch Sources
@@ -605,7 +604,9 @@ jobs:
         with:
           ref: ${{ github.workflow_sha }}
           path: .maintenance-source
-          sparse-checkout: .java-version
+          sparse-checkout: |
+            .java-version
+            .github/dependency-update-policy.json
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
@@ -616,6 +617,7 @@ jobs:
           set -euo pipefail
           test "$(git -C .maintenance-source rev-parse HEAD)" = "$MAINTENANCE_SHA"
           test -s .maintenance-source/.java-version
+          test -s .maintenance-source/.github/dependency-update-policy.json
 
       - name: Setup Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
@@ -659,8 +661,9 @@ jobs:
           echo "E2E_PLUGIN_PATH=build/distributions/$archive_name" >> "$GITHUB_ENV"
           echo "E2E_PLUGIN_SHA256=$expected_digest" >> "$GITHUB_ENV"
 
-      # #362: Preserve the x64-reviewed strict raster oracle on ARM64.
-      - name: Install pinned ARM64 visual EGL and Liberation Sans
+      # Capture current-GA evidence even when the reviewed font identity has drifted.
+      # The separate mandatory font gate below still fails the job on any mismatch.
+      - name: Install ARM64 visual EGL and probe Liberation Sans
         shell: bash
         run: |
           set -euo pipefail
@@ -680,11 +683,9 @@ jobs:
           fi
           [ -f "$resolved_path" ] || { echo "::error::Resolved Arial font missing"; exit 1; }
           actual_sha="$(sha256sum "$resolved_path" | awk '{print $1}')"
-          expected_sha=4659bc0c58c5028dd488ec928d41d9265db43d9b669fc14ca8b0832daca7b144
-          [ "$actual_sha" = "$expected_sha" ] || {
-            echo "::error::Arial font file differs from x64/ARM paired evidence"
-            exit 1
-          }
+          expected_sha="$(jq -er '.entries[] | select(.id == "visual-font-evidence" and .strategy == "REVIEWED_FREEZE") | .provenance.font_file_sha256' .maintenance-source/.github/dependency-update-policy.json)"
+          [[ "$expected_sha" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$actual_sha" =~ ^[0-9a-f]{64}$ ]]
           mkdir -p build/e2e-package
           {
             echo "source_sha=$STARTER_SOURCE_SHA"
@@ -697,8 +698,14 @@ jobs:
             echo "arial_style=$resolved_style"
             echo "arial_file=$resolved_path"
             echo "arial_sha256=$actual_sha"
+            echo "reviewed_arial_sha256=$expected_sha"
+            echo "font_package_version=$(dpkg-query -W -f='${Version}' fonts-liberation)"
+            echo "freetype_package_version=$(dpkg-query -W -f='${Version}' libfreetype6)"
             echo "native_egl_confirmed=true"
           } | tee build/e2e-package/visual-font-provenance.txt
+          if [ "$actual_sha" != "$expected_sha" ]; then
+            echo "::warning::Unreviewed Arial font identity; raster capture is diagnostic only and the mandatory font gate will fail"
+          fi
 
       - name: Start pinned visual display
         shell: bash
@@ -732,6 +739,24 @@ jobs:
           cp build/e2e-package/manifest.txt build/visual-acceptance/package-manifest.txt
 
           [ "$test_status" -eq 0 ] || exit "$test_status"
+
+      - name: Require reviewed visual font identity
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          provenance=build/e2e-package/visual-font-provenance.txt
+          test -s "$provenance"
+          expected_sha="$(jq -er '.entries[] | select(.id == "visual-font-evidence" and .strategy == "REVIEWED_FREEZE") | .provenance.font_file_sha256' .maintenance-source/.github/dependency-update-policy.json)"
+          [[ "$expected_sha" =~ ^[0-9a-f]{64}$ ]]
+          actual_sha="$(sed -n 's/^arial_sha256=//p' "$provenance")"
+          [[ "$actual_sha" =~ ^[0-9a-f]{64}$ ]]
+          [ "$(sed -n 's/^source_sha=//p' "$provenance")" = "$STARTER_SOURCE_SHA" ]
+          [ "$(sed -n 's/^reviewed_arial_sha256=//p' "$provenance")" = "$expected_sha" ]
+          [ "$actual_sha" = "$expected_sha" ] || {
+            echo "::error::Arial font file differs from reviewed paired evidence; captures are diagnostic only"
+            exit 1
+          }
 
       - name: Upload visual diagnostics
         if: ${{ always() }}
