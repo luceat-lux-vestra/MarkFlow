@@ -135,18 +135,18 @@
         ".github/scripts/repository-hardening-contract.sh"
       ],
       "strategy": "REVIEWED_FREEZE",
-      "authority": "https://packages.ubuntu.com/noble/all/fonts-liberation/download",
+      "authority": "https://packages.ubuntu.com/",
       "mechanism": "Install the distribution font package on current GA ARM64; record its exact font and package provenance before diagnostic capture and enforce the reviewed font SHA-256 in a mandatory always-run job step. A mismatch cannot pass the visual job.",
       "owner": "luceat-lux-vestra/MarkFlow#655",
-      "validation": "Original reviewed font file SHA-256, actual ARM64 EGL, original fixed display envelope and unchanged strict visual comparator; retain full diagnostic raster on hash drift.",
+      "validation": "Reviewed current-GA font file SHA-256, actual ARM64 EGL, original fixed display envelope and unchanged strict visual comparator; retain full diagnostic raster on hash drift.",
       "provenance": {
         "package": "fonts-liberation",
-        "font_file_sha256": "4659bc0c58c5028dd488ec928d41d9265db43d9b669fc14ca8b0832daca7b144"
+        "font_file_sha256": "075e71be4c58beda172ecb574a799308f04c3d054c6a5b7434954d3b0f1b28d8"
       },
       "revisit": {
         "review_by": "2027-02-22",
-        "rationale": "Retain the exact font identity required by the reviewed raster oracle. Current GA migration may expose a font or rendering mismatch; it must fail closed pending independently reviewed evidence remediation.",
-        "evidence": "PR #651 visual job 139278834616 passed on Ubuntu 24.04; PR #653 job 139303713329 failed hash on 26.04; job 139323344662 restored original font SHA but strict raster still failed.; rechecked original jobs under #655: PR #651 Build 45634749195 / job 139278834616 passed original font SHA; #653 job 139323344662 used identical font SHA and failed typography/code/derived. Current provider catalog at actions/runner-images@1ede08b87c78b9a8871f4761a20f9b5fd94796c4 (README blob a69cab6b34307d373b1aedeb5a60891dd18f2bdf) lists both ubuntu-24.04-arm and ubuntu-26.04-arm.",
+        "rationale": "Current GA evidence was independently reviewed on #657; retain exact font identity for the strict raster oracle without freezing runner or distribution package version.",
+        "evidence": "PR #651 visual job 139278834616 passed on Ubuntu 24.04; PR #653 job 139303713329 failed hash on 26.04; job 139323344662 restored original font SHA but strict raster still failed.; rechecked original jobs under #655: PR #651 Build 45634749195 / job 139278834616 passed original font SHA; #653 job 139323344662 used identical font SHA and failed typography/code/derived. Current provider catalog at actions/runner-images@1ede08b87c78b9a8871f4761a20f9b5fd94796c4 (README blob a69cab6b34307d373b1aedeb5a60891dd18f2bdf) lists both ubuntu-24.04-arm and ubuntu-26.04-arm. PR #657 Build 46312269163, visual job 141501832194, artifact 15329759562 SHA-256 08283ace1f9121fd245d698f95a3350f788e2f05d3448287278f9ddd2d7d9237, source 5b31c1edbcbba9180a5d1f4d4234466ce0192215, plugin SHA-256 ce2b69c2e088f201c6bd2365bcecb92e7e813a8e4f7a0cc0b851b496cf16ed73. Ubuntu 26.04 ARM64, fonts-liberation 1:2.1.5-3build1, fontconfig 2.17.1, FreeType 2.14.2+dfsg-1ubuntu0.2. Independently verified full-frame changed-pixel counts 291/112/218/238/249 (limit 183); four failing rasters reviewed, no product layout regression observed; structure unchanged. A fresh exact-head run is required before acceptance.",
         "trigger": "Current GA distribution font changes or strict visual oracle fails; resolve evidence separately before accepting a new baseline. Security/support change; review before expiry.",
         "constraint": "EVIDENCE"
       }
