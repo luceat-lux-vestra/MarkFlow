@@ -55,23 +55,6 @@
       }
     },
     {
-      "id": "java-build-lts",
-      "source": ".java-version",
-      "source_paths": [
-        ".java-version",
-        ".github/workflows/native-runtime-evidence.yml",
-        ".github/workflows/starter-driver-e2e.yml"
-      ],
-      "strategy": "UPDATE_PR",
-      "authority": "https://api.adoptium.net/v3/info/available_releases",
-      "mechanism": "Transitional tracked .java-version only for dual-entry Native/Starter evidence workflows until their caller/dispatch graph forwards the run-level resolver output. No compatibility freeze.",
-      "owner": "luceat-lux-vestra/MarkFlow#658",
-      "validation": "Current selector/checkout provenance and fresh patch setup; remaining paths must migrate under #658.",
-      "provenance": {
-        "selector_file": ".java-version"
-      }
-    },
-    {
       "id": "go-stable",
       "source": ".github/workflows/hardening-audit.yml",
       "source_paths": [
@@ -154,13 +137,18 @@
         ".github/workflows/release.yml",
         ".github/workflows/build.yml",
         ".github/workflows/codeql.yml",
-        ".github/workflows/dependency-submission.yml"
+        ".github/workflows/dependency-submission.yml",
+        ".github/workflows/native-runtime-evidence.yml",
+        ".github/workflows/starter-driver-e2e.yml",
+        ".github/workflows/native-runtime-evidence-dispatch.yml",
+        ".github/workflows/starter-driver-e2e-dispatch.yml",
+        ".github/workflows/release-candidate-starter-e2e.yml"
       ],
       "strategy": "CHANNEL",
       "authority": "https://api.adoptium.net/v3/info/available_releases",
-      "mechanism": "Canonical isolated official LTS resolver runs once per top-level direct consumer workflow; setup-java uses the major output and fresh patch selection. No mutable version file or updater for migrated paths.",
+      "mechanism": "One exact canonical official LTS resolver per top-level Java consumer workflow. Direct jobs and pure reusable evidence jobs receive its output; manual entrypoints forward existing diagnostic inputs, never a numeric Java override. Fresh patch setup; no tracked static Java selector.",
       "owner": "luceat-lux-vestra/MarkFlow#658",
-      "validation": "Exact canonical resolver, direct fail-closed needs binding, fresh setup-java and protected workflow gates; real candidate build/runtime evidence where applicable.",
+      "validation": "Canonical resolver, exact direct and all local reusable caller bindings, fresh patches, product compatibility class gate and real IDE evidence, plus negative controls.",
       "provenance": {
         "resolver": "adoptium-lts/v1",
         "resolver_path": ".github/workflows/java-lts.yml"

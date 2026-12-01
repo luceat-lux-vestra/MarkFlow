@@ -48,7 +48,7 @@ def discover(repo, sha, current, fetch=api, token=""):
                 or (run.get("head_repository") or {}).get("full_name") != repo):
             continue
         for producer, (path, prefix, _) in WORKFLOWS.items():
-            if run.get("path") != path:
+            if run.get("path") not in ({path, path.replace(".yml", "-dispatch.yml")} if producer == "starter" else {path}):
                 continue
             name = prefix + str(rid)
             for artifact in fetch(f"repos/{repo}/actions/runs/{rid}/artifacts?per_page=100", token).get("artifacts", []):
@@ -107,6 +107,10 @@ def self_test():
     def fetch(_endpoint, _token):
         return {"artifacts": [artifact]} if "/artifacts?" in _endpoint else {"workflow_runs": [good]}
     assert discover(repo, sha, 4, fetch)["hit"] == "true"
+    def migrated(endpoint, token):
+        return {"artifacts": [artifact]} if "/artifacts?" in endpoint else {
+            "workflow_runs": [{**good, "path": WORKFLOWS["starter"][0].replace(".yml", "-dispatch.yml")}]}
+    assert discover(repo, sha, 4, migrated)["hit"] == "true"
     assert discover(repo, sha, 3, fetch)["hit"] == "false"
     for key, value in [("head_sha", "b" * 40), ("event", "push"),
                        ("status", "in_progress"), ("conclusion", "failure"),

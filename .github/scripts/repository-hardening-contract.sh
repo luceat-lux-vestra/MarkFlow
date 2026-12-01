@@ -176,7 +176,9 @@ assert_pr_only_source_trigger() {
 assert_reusable_source_trigger() {
   local workflow="$1" label="$2"
   grep -Eq '^  workflow_call:([[:space:]]|$)' "$workflow" || die "$label missing workflow_call"
-  grep -Eq '^  workflow_dispatch:([[:space:]]|$)' "$workflow" || die "$label lost manual recovery"
+  if grep -Eq '^  workflow_dispatch:([[:space:]]|$)' "$workflow"; then
+    die "$label must use its separate manual entrypoint, never direct version input"
+  fi
   if grep -Eq '^  (pull_request|pull_request_target|push):([[:space:]]|$)' "$workflow"; then
     die "$label cannot duplicate top-level PR/push workflow triggers"
   fi
@@ -189,7 +191,7 @@ trap 'rm -rf "$trigger_fixture_dir"' EXIT
 printf 'on:\n  pull_request:\n  workflow_dispatch:\n' > "$trigger_fixture_dir/valid.yml"
 printf 'on:\n  pull_request:\n  push: # regression\n  workflow_dispatch:\n' > "$trigger_fixture_dir/push.yml"
 printf 'on:\n  workflow_dispatch:\n' > "$trigger_fixture_dir/missing-pr.yml"
-printf 'on:\n  workflow_call:\n  workflow_dispatch:\n' > "$trigger_fixture_dir/call-valid.yml"
+printf 'on:\n  workflow_call:\n' > "$trigger_fixture_dir/call-valid.yml"
 printf 'on:\n  workflow_call:\n  pull_request:\n  workflow_dispatch:\n' > "$trigger_fixture_dir/call-extra-pr.yml"
 printf 'on:\n  workflow_dispatch:\n' > "$trigger_fixture_dir/call-missing.yml"
 assert_reusable_source_trigger "$trigger_fixture_dir/call-valid.yml" "call fixture"
@@ -631,7 +633,12 @@ done
 grep -Fq '".github/workflows/build.yml"' "$canonical_router" || die "topology edits must route both authorities"
 
 native_evidence_workflow=".github/workflows/native-runtime-evidence.yml"
-grep -q '^  workflow_dispatch:$' "$native_evidence_workflow" || die "Native runtime evidence has no manual exact-SHA recovery trigger"
+for callable in native-runtime-evidence starter-driver-e2e; do
+  dispatch=".github/workflows/$callable-dispatch.yml"
+  grep -q '^  workflow_dispatch:$' "$dispatch" || die "$callable lost manual exact-SHA recovery entrypoint"
+  grep -Fq "uses: $/.github/workflows/$callable.yml" "$dispatch" || die "$callable manual entrypoint lost canonical callee"
+  grep -Fq '      java_lts: ${{ needs.java-lts.outputs.major }}' "$dispatch" || die "$callable manual entrypoint lost LTS forwarding"
+done
 grep -q '^      target_sha:$' "$native_evidence_workflow" || die "Native runtime evidence recovery trigger has no target_sha input"
 grep -Fq 'needs.target.outputs.source_sha' "$native_evidence_workflow" || die "Native runtime evidence jobs do not share the resolved exact source SHA"
 assert_recovery_target_validation "$native_evidence_workflow" "Native runtime evidence"
@@ -1978,7 +1985,7 @@ assert_head_evidence_dependencies() {
       on && /^    needs:/ { print; exit }
     ' "$workflow")"
     case "$job" in
-      build|test|inspectCode|verify|dependencySubmissionValidation) expected='    needs: [ headEvidence, java-lts ]' ;;
+      build|test|inspectCode|verify|dependencySubmissionValidation|nativeEvidence|starterEvidence) expected='    needs: [ headEvidence, java-lts ]' ;;
       *) expected='    needs: [ headEvidence ]' ;;
     esac
     [ "$dependency" = "$expected" ] ||
@@ -2009,7 +2016,7 @@ start = start_matches[0]
 stop = next((i for i in range(start + 1, len(lines))
              if re.fullmatch(r"  [A-Za-z0-9_-]+:\r?\n?", lines[i])), len(lines))
 expected = ("    needs: [ headEvidence, java-lts ]"
-            if job in {"build", "test", "inspectCode", "verify", "dependencySubmissionValidation"}
+            if job in {"build", "test", "inspectCode", "verify", "dependencySubmissionValidation", "nativeEvidence", "starterEvidence"}
             else "    needs: [ headEvidence ]")
 needs = [i for i in range(start + 1, stop)
          if lines[i].rstrip("\r\n") == expected]
@@ -2164,7 +2171,6 @@ for hardening_path in \
   "build.gradle.kts" \
   "settings.gradle.kts" \
   ".nvmrc" \
-  ".java-version" \
   "webview/package.json" \
   "webview/package-lock.json" \
   ".run/**" \

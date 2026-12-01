@@ -1,0 +1,33 @@
+name: Native Runtime Evidence (manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_sha:
+        description: Exact trusted main-history commit SHA to probe; defaults to the dispatch ref.
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: native-runtime-evidence-manual-entry-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  java-lts:
+    uses: $/.github/workflows/java-lts.yml
+    permissions: {}
+
+  evidence:
+    name: Native Runtime Evidence
+    needs: java-lts
+    uses: $/.github/workflows/native-runtime-evidence.yml
+    with:
+      java_lts: ${{ needs.java-lts.outputs.major }}
+      target_sha: ${{ inputs.target_sha }}
+    permissions:
+      contents: read
+      pull-requests: read
