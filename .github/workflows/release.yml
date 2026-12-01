@@ -16,6 +16,10 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  java-lts:
+    uses: $/.github/workflows/java-lts.yml
+    permissions: {}
+
   # This job has only CodeQL dispatch/evidence rights. It has NO Marketplace
   # environment, signing secrets, release-asset writes or publication authority.
   # The public GitHub Release already exists at event time; this gate protects
@@ -147,7 +151,7 @@ jobs:
 
   release:
     name: Publish Plugin
-    needs: [codeql-preflight, qodana-preflight]
+    needs: [codeql-preflight, qodana-preflight, java-lts]
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 60
     environment: jetbrains-marketplace
@@ -158,6 +162,7 @@ jobs:
       id-token: write
       attestations: write
     env:
+      JAVA_LTS_MAJOR: ${{ needs.java-lts.outputs.major }}
       RELEASE_TAG: ${{ github.event.release.tag_name }}
     steps:
       - name: Fetch Sources
@@ -223,28 +228,11 @@ jobs:
           printf 'tag_sha=%s\nmain_sha=%s\ncompare_status=%s\nversion=%s\npending_identity_file=%s\npublished_identity_file=%s\n' \
             "$tag_sha" "$main_sha" "$compare_status" "$release_version" "$pending_identity_file" "$published_identity_file" >> "$GITHUB_OUTPUT"
 
-      - name: Fetch exact maintenance Java selector
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.workflow_sha }}
-          path: .maintenance-source
-          sparse-checkout: .java-version
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-
-      - name: Verify maintenance Java selector source
-        env:
-          MAINTENANCE_SHA: ${{ github.workflow_sha }}
-        run: |
-          set -euo pipefail
-          test "$(git -C .maintenance-source rev-parse HEAD)" = "$MAINTENANCE_SHA"
-          test -s .maintenance-source/.java-version
-
       - name: Setup Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
-          java-version-file: .maintenance-source/.java-version
+          java-version: ${{ needs.java-lts.outputs.major }}
           check-latest: true
 
 

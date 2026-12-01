@@ -55,32 +55,6 @@
       }
     },
     {
-      "id": "java-build-lts",
-      "source": ".java-version",
-      "source_paths": [
-        ".java-version",
-        ".github/workflows/build.yml",
-        ".github/workflows/codeql.yml",
-        ".github/workflows/dependency-submission.yml",
-        ".github/workflows/full-differential-acceptance.yml",
-        ".github/workflows/gradle-cache-seed.yml",
-        ".github/workflows/native-runtime-evidence.yml",
-        ".github/workflows/qodana-full.yml",
-        ".github/workflows/release-candidate-repeat.yml",
-        ".github/workflows/release.yml",
-        ".github/workflows/starter-driver-e2e.yml",
-        "build.gradle.kts"
-      ],
-      "strategy": "UPDATE_PR",
-      "authority": "https://api.adoptium.net/v3/info/available_releases",
-      "mechanism": "Native tracked .java-version file read by setup-java and Gradle; latest LTS patch refresh; scheduled read-only major check and ordinary reviewed migration.",
-      "owner": "luceat-lux-vestra/MarkFlow#655",
-      "validation": "Exact tracked source file and workflow SHA for historical targets; full product, graph, cache and historical nonpublishing runtime evidence; scheduled official LTS check.",
-      "provenance": {
-        "selector_file": ".java-version"
-      }
-    },
-    {
       "id": "go-stable",
       "source": ".github/workflows/hardening-audit.yml",
       "source_paths": [
@@ -149,6 +123,75 @@
         "evidence": "PR #651 visual job 139278834616 passed on Ubuntu 24.04; PR #653 job 139303713329 failed hash on 26.04; job 139323344662 restored original font SHA but strict raster still failed.; rechecked original jobs under #655: PR #651 Build 45634749195 / job 139278834616 passed original font SHA; #653 job 139323344662 used identical font SHA and failed typography/code/derived. Current provider catalog at actions/runner-images@1ede08b87c78b9a8871f4761a20f9b5fd94796c4 (README blob a69cab6b34307d373b1aedeb5a60891dd18f2bdf) lists both ubuntu-24.04-arm and ubuntu-26.04-arm. PR #657 Build 46312269163, visual job 141501832194, artifact 15329759562 SHA-256 08283ace1f9121fd245d698f95a3350f788e2f05d3448287278f9ddd2d7d9237, source 5b31c1edbcbba9180a5d1f4d4234466ce0192215, plugin SHA-256 ce2b69c2e088f201c6bd2365bcecb92e7e813a8e4f7a0cc0b851b496cf16ed73. Ubuntu 26.04 ARM64, fonts-liberation 1:2.1.5-3build1, fontconfig 2.17.1, FreeType 2.14.2+dfsg-1ubuntu0.2. Independently verified full-frame changed-pixel counts 291/112/218/238/249 (limit 183); four failing rasters reviewed, no product layout regression observed; structure unchanged. A fresh exact-head run is required before acceptance.",
         "trigger": "Current GA distribution font changes or strict visual oracle fails; resolve evidence separately before accepting a new baseline. Security/support change; review before expiry.",
         "constraint": "EVIDENCE"
+      }
+    },
+    {
+      "id": "java-build-lts-channel",
+      "source": ".github/workflows/java-lts.yml",
+      "source_paths": [
+        ".github/workflows/java-lts.yml",
+        ".github/workflows/gradle-cache-seed.yml",
+        ".github/workflows/qodana-full.yml",
+        ".github/workflows/full-differential-acceptance.yml",
+        ".github/workflows/release-candidate-repeat.yml",
+        ".github/workflows/release.yml",
+        ".github/workflows/build.yml",
+        ".github/workflows/codeql.yml",
+        ".github/workflows/dependency-submission.yml",
+        ".github/workflows/native-runtime-evidence.yml",
+        ".github/workflows/starter-driver-e2e.yml",
+        ".github/workflows/native-runtime-evidence-dispatch.yml",
+        ".github/workflows/starter-driver-e2e-dispatch.yml",
+        ".github/workflows/release-candidate-starter-e2e.yml"
+      ],
+      "strategy": "CHANNEL",
+      "authority": "https://api.adoptium.net/v3/info/available_releases",
+      "mechanism": "One exact canonical official LTS resolver per top-level Java consumer workflow. Direct jobs and pure reusable evidence jobs receive its output; manual entrypoints forward existing diagnostic inputs, never a numeric Java override. Fresh patch setup; no tracked static Java selector.",
+      "owner": "luceat-lux-vestra/MarkFlow#658",
+      "validation": "Canonical resolver, exact direct and all local reusable caller bindings, fresh patches, product compatibility class gate and real IDE evidence, plus negative controls.",
+      "provenance": {
+        "resolver": "adoptium-lts/v1",
+        "resolver_path": ".github/workflows/java-lts.yml"
+      }
+    },
+    {
+      "id": "plugin-java-target",
+      "source": "gradle.properties",
+      "source_paths": [
+        "gradle.properties",
+        "build.gradle.kts",
+        "qodana.yml"
+      ],
+      "strategy": "REVIEWED_FREEZE",
+      "authority": "https://plugins.jetbrains.com/docs/intellij/build-number-ranges.html; IDEA 2026.2/2026.3 compatibility",
+      "mechanism": "Product bytecode and JDK API target follows the oldest supported IDE, independently of build JDK LTS. Java release, Kotlin target/API and compiled class-file verification preserve this boundary. Qodana projectJDK remains product-analysis target.",
+      "owner": "luceat-lux-vestra/MarkFlow#658",
+      "validation": "Plugin Verifier for IU-262.10968.63 and IU-263.7307.200 plus actual Starter/native gates and compiled class evidence.",
+      "provenance": {
+        "property": "pluginJavaRelease",
+        "platform_since_build": "262"
+      },
+      "revisit": {
+        "review_by": "2027-02-22",
+        "constraint": "EVIDENCE",
+        "rationale": "JetBrains SDK explicitly lists Java 25 for IDE builds 262 and 263; raising bytecode with the next Java LTS would break the supported product runtime.",
+        "evidence": "PR657 exact Build 46348429952 job141616282528: both IU-262.10968.63 and IU-263.7307.200 compatible; current gradle.properties pluginSinceBuild=262; JetBrains SDK build number ranges.",
+        "trigger": "Change supported IDE baseline, upstream platform Java target, security exposure or review deadline."
+      }
+    },
+    {
+      "id": "java-lts-metadata-runner",
+      "source": ".github/workflows/java-lts.yml",
+      "source_paths": [
+        ".github/workflows/java-lts.yml"
+      ],
+      "strategy": "CHANNEL",
+      "authority": "https://github.com/actions/runner-images",
+      "mechanism": "Isolated read-only upstream metadata lookup uses ubuntu-latest; no product builds or test evidence on this runner.",
+      "owner": "luceat-lux-vestra/MarkFlow#658",
+      "validation": "Exact canonical resolver and local workflow ownership",
+      "provenance": {
+        "label": "ubuntu-latest"
       }
     }
   ]

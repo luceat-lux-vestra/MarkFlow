@@ -20,6 +20,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import importlib.util
+from release_scan_lts import RESOLVER_JOB, expects_resolver, without_resolver
 
 # Reuse MarkFlow's existing strict original-SARIF verdict without duplicating it.
 _spec = importlib.util.spec_from_file_location(
@@ -100,10 +101,11 @@ def verify_run(run: dict, sha: str, workflow_id: int) -> bool:
     return run.get("display_title") == RUN_PREFIX + sha
 
 
-def verify_jobs(payload: dict, sha: str, modern: bool) -> None:
+def verify_jobs(payload: dict, sha: str, modern: bool, *, resolver=False) -> None:
     jobs = payload.get("jobs")
     require(isinstance(jobs, list) and payload.get("total_count") == len(jobs),
             "incomplete CodeQL job listing")
+    jobs = without_resolver(jobs, resolver)
     expected_names = {f"CodeQL ({language})" for language in LANGUAGES}
     allowed_names = expected_names | {GUARD_JOB}
     names = {j.get("name") for j in jobs if isinstance(j, dict)}
@@ -204,7 +206,8 @@ def verify_evidence(run: dict, sha: str, workflow_id: int, repo: str,
                             run["head_sha"], "FETCH_HEAD"], check=False).returncode == 0,
             "CodeQL event SHA is not trusted main history")
     jobs = gh_json(f"repos/{repo}/actions/runs/{rid}/jobs?filter=latest&per_page=100")
-    verify_jobs(jobs, sha, modern)
+    workflow_source = git("show", f"{run['head_sha']}:.github/workflows/{WORKFLOW}")
+    verify_jobs(jobs, sha, modern, resolver=expects_resolver(workflow_source))
     artifacts = gh_json(f"repos/{repo}/actions/runs/{rid}/artifacts?per_page=100")
     names = verify_artifacts(artifacts, sha, rid, modern, allow_missing=allow_missing)
     if names is None:
@@ -265,11 +268,18 @@ def intentional_schedule_skip(repo: str, run: dict) -> bool:
     jobs = payload.get("jobs")
     require(isinstance(jobs, list) and payload.get("total_count") == len(jobs),
             "incomplete CodeQL schedule-guard job listing")
+    require(bool(SHA.fullmatch(run.get("head_sha", ""))), "invalid schedule event SHA")
+    workflow_source = git("show", f"{run['head_sha']}:.github/workflows/{WORKFLOW}")
+    jobs = without_resolver(jobs, expects_resolver(workflow_source))
     guards = [j for j in jobs if isinstance(j, dict) and j.get("name") == GUARD_JOB]
     if len(guards) != 1 or guards[0].get("conclusion") != "success":
         return False
     others = [j for j in jobs if j is not guards[0]]
-    return all(isinstance(j, dict) and j.get("conclusion") == "skipped" for j in others)
+    return (len(others) == len(LANGUAGES)
+            and {j.get("name") for j in others if isinstance(j, dict)}
+                == {f"CodeQL ({language})" for language in LANGUAGES}
+            and all(isinstance(j, dict) and j.get("status") == "completed"
+                    and j.get("conclusion") == "skipped" for j in others))
 
 
 def select_run(repo: str, sha: str, workflow_id: int,
@@ -446,11 +456,18 @@ def self_test() -> None:
     }] + [{
         "name": f"CodeQL ({language})", "status": "completed", "conclusion": "skipped"
     } for language in LANGUAGES]}
-    with patch(__name__ + ".gh_json", return_value=skipped_jobs):
+    with patch(__name__ + ".gh_json", return_value=skipped_jobs), \
+         patch(__name__ + ".git", return_value="jobs:\n  analyze:\n"):
+        assert intentional_schedule_skip("owner/repo", skipped_schedule)
+    new_skip = dict(skipped_jobs, total_count=5, jobs=skipped_jobs["jobs"] + [
+        {"name": RESOLVER_JOB, "status": "completed", "conclusion": "success"}])
+    with patch(__name__ + ".gh_json", return_value=new_skip), \
+         patch(__name__ + ".git", return_value="name: scan\njobs:\n  java-lts:\n    uses: $/.github/workflows/java-lts.yml\n    permissions: {}\n\n  analyze:\n"):
         assert intentional_schedule_skip("owner/repo", skipped_schedule)
     not_skipped_jobs = json.loads(json.dumps(skipped_jobs))
     not_skipped_jobs["jobs"][1]["conclusion"] = "success"
-    with patch(__name__ + ".gh_json", return_value=not_skipped_jobs):
+    with patch(__name__ + ".gh_json", return_value=not_skipped_jobs), \
+         patch(__name__ + ".git", return_value="jobs:\n  analyze:\n"):
         assert not intentional_schedule_skip("owner/repo", skipped_schedule)
     artifacts = {"total_count": 6, "artifacts": [
         {"name": f"release-codeql-{sha}-{lang}" if kind == "sarif" else
@@ -496,6 +513,14 @@ def self_test() -> None:
         ({"workflow_id": 4}, "identity"),
     ]:
         reject(lambda change=change: verify_run(dict(modern, **change), sha, 2), frag)
+    resolved_jobs = dict(guarded_jobs, total_count=5, jobs=guarded_jobs["jobs"] + [
+        {"name": RESOLVER_JOB, "status": "completed", "conclusion": "success"}])
+    verify_jobs(resolved_jobs, sha, True, resolver=True)
+    reject(lambda: verify_jobs(guarded_jobs, sha, True, resolver=True), "resolver job")
+    reject(lambda: verify_jobs(resolved_jobs, sha, True), "resolver job")
+    bad_resolver = json.loads(json.dumps(resolved_jobs))
+    bad_resolver["jobs"][-1]["conclusion"] = "failure"
+    reject(lambda: verify_jobs(bad_resolver, sha, True, resolver=True), "resolver did not complete")
     bad_jobs = json.loads(json.dumps(jobs))
     bad_jobs["jobs"][0]["steps"][1]["conclusion"] = "failure"
     reject(lambda: verify_jobs(bad_jobs, sha, True), "attestation")

@@ -6,13 +6,10 @@ name: Native Runtime Evidence
 on:
   workflow_call:
     inputs:
-      target_sha:
-        required: false
+      java_lts:
+        required: true
         type: string
-  workflow_dispatch:
-    inputs:
       target_sha:
-        description: Exact trusted main-history commit SHA to probe; defaults to the dispatch ref.
         required: false
         type: string
 
@@ -150,6 +147,8 @@ jobs:
     needs: target
     if: needs.target.outputs.run_derived_renderer == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     name: Isolated JCEF renderer (${{ matrix.id }})
+    env:
+      JAVA_LTS_MAJOR: ${{ inputs.java_lts }}
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 20
     strategy:
@@ -191,28 +190,11 @@ jobs:
         run: |
           printf 'Validation target: %s\n' "$TARGET_SHA"
 
-      - name: Fetch exact maintenance Java selector
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.workflow_sha }}
-          path: .maintenance-source
-          sparse-checkout: .java-version
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-
-      - name: Verify maintenance Java selector source
-        env:
-          MAINTENANCE_SHA: ${{ github.workflow_sha }}
-        run: |
-          set -euo pipefail
-          test "$(git -C .maintenance-source rev-parse HEAD)" = "$MAINTENANCE_SHA"
-          test -s .maintenance-source/.java-version
-
       - name: Setup Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
-          java-version-file: .maintenance-source/.java-version
+          java-version: ${{ inputs.java_lts }}
           check-latest: true
 
 
@@ -375,6 +357,8 @@ jobs:
     needs: target
     if: needs.target.outputs.run_native_derived_presentation == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     name: Real IntelliJ native derived presentation probe
+    env:
+      JAVA_LTS_MAJOR: ${{ inputs.java_lts }}
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 15
     steps:
@@ -384,28 +368,11 @@ jobs:
           ref: ${{ needs.target.outputs.source_sha }}
           persist-credentials: false
 
-      - name: Fetch exact maintenance Java selector
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.workflow_sha }}
-          path: .maintenance-source
-          sparse-checkout: .java-version
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-
-      - name: Verify maintenance Java selector source
-        env:
-          MAINTENANCE_SHA: ${{ github.workflow_sha }}
-        run: |
-          set -euo pipefail
-          test "$(git -C .maintenance-source rev-parse HEAD)" = "$MAINTENANCE_SHA"
-          test -s .maintenance-source/.java-version
-
       - name: Setup Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
-          java-version-file: .maintenance-source/.java-version
+          java-version: ${{ inputs.java_lts }}
           check-latest: true
 
 
@@ -524,6 +491,8 @@ jobs:
     needs: target
     if: needs.target.outputs.run_native_editing == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     name: Real IntelliJ native editing probe
+    env:
+      JAVA_LTS_MAJOR: ${{ inputs.java_lts }}
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 15
     steps:
@@ -533,28 +502,11 @@ jobs:
           ref: ${{ needs.target.outputs.source_sha }}
           persist-credentials: false
 
-      - name: Fetch exact maintenance Java selector
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.workflow_sha }}
-          path: .maintenance-source
-          sparse-checkout: .java-version
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-
-      - name: Verify maintenance Java selector source
-        env:
-          MAINTENANCE_SHA: ${{ github.workflow_sha }}
-        run: |
-          set -euo pipefail
-          test "$(git -C .maintenance-source rev-parse HEAD)" = "$MAINTENANCE_SHA"
-          test -s .maintenance-source/.java-version
-
       - name: Setup Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
-          java-version-file: .maintenance-source/.java-version
+          java-version: ${{ inputs.java_lts }}
           check-latest: true
 
 
@@ -737,6 +689,8 @@ jobs:
     needs: target
     if: needs.target.outputs.run_owned_file_editor_runtime == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     name: Owned native FileEditor runtime evidence (${{ matrix.id }})
+    env:
+      JAVA_LTS_MAJOR: ${{ inputs.java_lts }}
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 20
     strategy:
@@ -758,28 +712,11 @@ jobs:
           ref: ${{ needs.target.outputs.source_sha }}
           persist-credentials: false
 
-      - name: Fetch exact maintenance Java selector
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.workflow_sha }}
-          path: .maintenance-source
-          sparse-checkout: .java-version
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-
-      - name: Verify maintenance Java selector source
-        env:
-          MAINTENANCE_SHA: ${{ github.workflow_sha }}
-        run: |
-          set -euo pipefail
-          test "$(git -C .maintenance-source rev-parse HEAD)" = "$MAINTENANCE_SHA"
-          test -s .maintenance-source/.java-version
-
       - name: Setup Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
-          java-version-file: .maintenance-source/.java-version
+          java-version: ${{ inputs.java_lts }}
           check-latest: true
 
       - name: Setup Gradle
@@ -937,6 +874,8 @@ jobs:
     needs: target
     if: needs.target.outputs.run_native_host_resources == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     name: Real IntelliJ native host resources probe
+    env:
+      JAVA_LTS_MAJOR: ${{ inputs.java_lts }}
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 15
     steps:
@@ -946,28 +885,11 @@ jobs:
           ref: ${{ needs.target.outputs.source_sha }}
           persist-credentials: false
 
-      - name: Fetch exact maintenance Java selector
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.workflow_sha }}
-          path: .maintenance-source
-          sparse-checkout: .java-version
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-
-      - name: Verify maintenance Java selector source
-        env:
-          MAINTENANCE_SHA: ${{ github.workflow_sha }}
-        run: |
-          set -euo pipefail
-          test "$(git -C .maintenance-source rev-parse HEAD)" = "$MAINTENANCE_SHA"
-          test -s .maintenance-source/.java-version
-
       - name: Setup Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
-          java-version-file: .maintenance-source/.java-version
+          java-version: ${{ inputs.java_lts }}
           check-latest: true
 
 
@@ -1105,6 +1027,8 @@ jobs:
     needs: target
     if: needs.target.outputs.run_native_image_import == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     name: Real IntelliJ native image import probe
+    env:
+      JAVA_LTS_MAJOR: ${{ inputs.java_lts }}
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 15
     steps:
@@ -1114,28 +1038,11 @@ jobs:
           ref: ${{ needs.target.outputs.source_sha }}
           persist-credentials: false
 
-      - name: Fetch exact maintenance Java selector
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.workflow_sha }}
-          path: .maintenance-source
-          sparse-checkout: .java-version
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-
-      - name: Verify maintenance Java selector source
-        env:
-          MAINTENANCE_SHA: ${{ github.workflow_sha }}
-        run: |
-          set -euo pipefail
-          test "$(git -C .maintenance-source rev-parse HEAD)" = "$MAINTENANCE_SHA"
-          test -s .maintenance-source/.java-version
-
       - name: Setup Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
-          java-version-file: .maintenance-source/.java-version
+          java-version: ${{ inputs.java_lts }}
           check-latest: true
 
 
@@ -1365,6 +1272,8 @@ jobs:
     needs: target
     if: needs.target.outputs.run_native_projection == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     name: Real IntelliJ native projection probe
+    env:
+      JAVA_LTS_MAJOR: ${{ inputs.java_lts }}
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 15
     steps:
@@ -1374,28 +1283,11 @@ jobs:
           ref: ${{ needs.target.outputs.source_sha }}
           persist-credentials: false
 
-      - name: Fetch exact maintenance Java selector
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.workflow_sha }}
-          path: .maintenance-source
-          sparse-checkout: .java-version
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-
-      - name: Verify maintenance Java selector source
-        env:
-          MAINTENANCE_SHA: ${{ github.workflow_sha }}
-        run: |
-          set -euo pipefail
-          test "$(git -C .maintenance-source rev-parse HEAD)" = "$MAINTENANCE_SHA"
-          test -s .maintenance-source/.java-version
-
       - name: Setup Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
-          java-version-file: .maintenance-source/.java-version
+          java-version: ${{ inputs.java_lts }}
           check-latest: true
 
 
@@ -1607,6 +1499,8 @@ jobs:
     needs: target
     if: needs.target.outputs.run_no_jcef_native_editing == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     name: No-JCEF owned FileEditor (${{ matrix.id }})
+    env:
+      JAVA_LTS_MAJOR: ${{ inputs.java_lts }}
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 20
     strategy:
@@ -1622,28 +1516,11 @@ jobs:
           ref: ${{ needs.target.outputs.source_sha }}
           persist-credentials: false
 
-      - name: Fetch exact maintenance Java selector
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.workflow_sha }}
-          path: .maintenance-source
-          sparse-checkout: .java-version
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-
-      - name: Verify maintenance Java selector source
-        env:
-          MAINTENANCE_SHA: ${{ github.workflow_sha }}
-        run: |
-          set -euo pipefail
-          test "$(git -C .maintenance-source rev-parse HEAD)" = "$MAINTENANCE_SHA"
-          test -s .maintenance-source/.java-version
-
       - name: Setup Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
-          java-version-file: .maintenance-source/.java-version
+          java-version: ${{ inputs.java_lts }}
           check-latest: true
 
 

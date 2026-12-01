@@ -2,8 +2,10 @@ name: Starter Driver E2E
 
 on:
   workflow_call:
-  workflow_dispatch:
     inputs:
+      java_lts:
+        required: true
+        type: string
       target_sha:
         description: 'Exact current work-branch HEAD SHA for manual targeted validation'
         required: false
@@ -11,8 +13,7 @@ on:
       mode:
         description: 'Full canonical suite or bounded manual diagnostic'
         required: false
-        type: choice
-        options: [full, targeted]
+        type: string
         default: full
       target_shard:
         description: 'Manual targeted shard: canonical/core-editing/ordinary-markdown/derived-content/lifecycle/visual; validated by allowlist'
@@ -58,6 +59,8 @@ jobs:
   package:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     name: Package exact Starter plugin
+    env:
+      JAVA_LTS_MAJOR: ${{ inputs.java_lts }}
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 30
     outputs:
@@ -159,31 +162,12 @@ jobs:
             --producer "$PRODUCER" --consumer starter \
             --input-dir build/e2e-reuse --output-dir build/e2e-package >> "$GITHUB_OUTPUT"
 
-      - name: Fetch exact maintenance Java selector
-        if: ${{ steps.reuse_verify.outputs.reused != 'true' }}
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.workflow_sha }}
-          path: .maintenance-source
-          sparse-checkout: .java-version
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-
-      - name: Verify maintenance Java selector source
-        if: ${{ steps.reuse_verify.outputs.reused != 'true' }}
-        env:
-          MAINTENANCE_SHA: ${{ github.workflow_sha }}
-        run: |
-          set -euo pipefail
-          test "$(git -C .maintenance-source rev-parse HEAD)" = "$MAINTENANCE_SHA"
-          test -s .maintenance-source/.java-version
-
       - name: Setup Java
         if: ${{ steps.reuse_verify.outputs.reused != 'true' }}
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
-          java-version-file: .maintenance-source/.java-version
+          java-version: ${{ inputs.java_lts }}
           check-latest: true
 
       - name: Setup Gradle
@@ -236,6 +220,8 @@ jobs:
     needs: [ package ]
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.mode != 'targeted' || inputs.target_shard != 'visual' }}
     name: Real IDE Starter Driver (${{ matrix.shard }})
+    env:
+      JAVA_LTS_MAJOR: ${{ inputs.java_lts }}
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 40
     strategy:
@@ -258,28 +244,11 @@ jobs:
             exit 1
           }
 
-      - name: Fetch exact maintenance Java selector
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.workflow_sha }}
-          path: .maintenance-source
-          sparse-checkout: .java-version
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-
-      - name: Verify maintenance Java selector source
-        env:
-          MAINTENANCE_SHA: ${{ github.workflow_sha }}
-        run: |
-          set -euo pipefail
-          test "$(git -C .maintenance-source rev-parse HEAD)" = "$MAINTENANCE_SHA"
-          test -s .maintenance-source/.java-version
-
       - name: Setup Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
-          java-version-file: .maintenance-source/.java-version
+          java-version: ${{ inputs.java_lts }}
           check-latest: true
 
       - name: Setup Gradle
@@ -581,6 +550,8 @@ jobs:
     needs: [ package ]
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.mode != 'targeted' || inputs.target_shard == 'visual' }}
     name: Deterministic Visual Acceptance
+    env:
+      JAVA_LTS_MAJOR: ${{ inputs.java_lts }}
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 40
     steps:
@@ -599,31 +570,29 @@ jobs:
             exit 1
           }
 
-      - name: Fetch exact maintenance Java selector
+      - name: Fetch exact maintenance visual policy
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.workflow_sha }}
           path: .maintenance-source
           sparse-checkout: |
-            .java-version
             .github/dependency-update-policy.json
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
-      - name: Verify maintenance Java selector source
+      - name: Verify maintenance visual policy source
         env:
           MAINTENANCE_SHA: ${{ github.workflow_sha }}
         run: |
           set -euo pipefail
           test "$(git -C .maintenance-source rev-parse HEAD)" = "$MAINTENANCE_SHA"
-          test -s .maintenance-source/.java-version
           test -s .maintenance-source/.github/dependency-update-policy.json
 
       - name: Setup Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
-          java-version-file: .maintenance-source/.java-version
+          java-version: ${{ inputs.java_lts }}
           check-latest: true
 
       - name: Setup Gradle

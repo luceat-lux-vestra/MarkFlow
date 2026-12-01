@@ -96,7 +96,7 @@ jobs:
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
       - name: Run actionlint across all workflows
-        run: actionlint -color
+        run: python3 .github/scripts/check-actions-semantics.py
 
       - name: Run zizmor across all workflows
         uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2

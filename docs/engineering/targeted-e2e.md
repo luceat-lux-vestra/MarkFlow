@@ -41,7 +41,7 @@ corpus cases intentionally remain `NOT_EXECUTED`.
 ## One Starter E2E suite, shard, or visual job
 
 ```bash
-gh workflow run starter-driver-e2e.yml -R "$REPO" \
+gh workflow run starter-driver-e2e-dispatch.yml -R "$REPO" \
   --ref "$BRANCH" -f mode=targeted -f target_sha="$SHA" \
   -f target_shard=derived-content \
   -f target_suite=com.algorist.markflow.e2e.MarkFlowStarterDifferentialManifestTest \

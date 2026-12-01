@@ -176,7 +176,9 @@ assert_pr_only_source_trigger() {
 assert_reusable_source_trigger() {
   local workflow="$1" label="$2"
   grep -Eq '^  workflow_call:([[:space:]]|$)' "$workflow" || die "$label missing workflow_call"
-  grep -Eq '^  workflow_dispatch:([[:space:]]|$)' "$workflow" || die "$label lost manual recovery"
+  if grep -Eq '^  workflow_dispatch:([[:space:]]|$)' "$workflow"; then
+    die "$label must use its separate manual entrypoint, never direct version input"
+  fi
   if grep -Eq '^  (pull_request|pull_request_target|push):([[:space:]]|$)' "$workflow"; then
     die "$label cannot duplicate top-level PR/push workflow triggers"
   fi
@@ -189,7 +191,7 @@ trap 'rm -rf "$trigger_fixture_dir"' EXIT
 printf 'on:\n  pull_request:\n  workflow_dispatch:\n' > "$trigger_fixture_dir/valid.yml"
 printf 'on:\n  pull_request:\n  push: # regression\n  workflow_dispatch:\n' > "$trigger_fixture_dir/push.yml"
 printf 'on:\n  workflow_dispatch:\n' > "$trigger_fixture_dir/missing-pr.yml"
-printf 'on:\n  workflow_call:\n  workflow_dispatch:\n' > "$trigger_fixture_dir/call-valid.yml"
+printf 'on:\n  workflow_call:\n' > "$trigger_fixture_dir/call-valid.yml"
 printf 'on:\n  workflow_call:\n  pull_request:\n  workflow_dispatch:\n' > "$trigger_fixture_dir/call-extra-pr.yml"
 printf 'on:\n  workflow_dispatch:\n' > "$trigger_fixture_dir/call-missing.yml"
 assert_reusable_source_trigger "$trigger_fixture_dir/call-valid.yml" "call fixture"
@@ -284,7 +286,7 @@ assert_codeql_schedule_noop_guard() {
     die "CodeQL schedule guard must compare against successful main schedule history"
   grep -Fq '.head_sha == $sha' "$workflow" ||
     die "CodeQL schedule guard must use exact protected-main SHA equality"
-  grep -Fq 'needs: scan-guard' "$workflow" ||
+  grep -Fq 'needs: [scan-guard, java-lts]' "$workflow" ||
     die "CodeQL analyze matrix must depend on the schedule guard"
   grep -Fq "if: needs.scan-guard.outputs.should_scan == 'true'" "$workflow" ||
     die "CodeQL analyze matrix can run only when the guard authorizes it"
@@ -384,11 +386,15 @@ def validate(source):
     section = source.split("\njobs:\n", 1)[1]
     matches = list(re.finditer(r"(?m)^  ([a-z][a-z0-9-]*):\s*$", section))
     require([m.group(1) for m in matches] ==
-            ["codeql-preflight", "qodana-preflight", "release"],
+            ["java-lts", "codeql-preflight", "qodana-preflight", "release"],
             "dual-preflight job names/order drifted")
     jobs = {m.group(1): section[m.start():(matches[i + 1].start()
                                 if i + 1 < len(matches) else len(section))]
             for i, m in enumerate(matches)}
+    require("\n".join(line for line in jobs["java-lts"].splitlines()
+                      if line.strip() and not line.lstrip().startswith("#")).strip() ==
+            "java-lts:\n    uses: $/.github/workflows/java-lts.yml\n    permissions: {}",
+            "release Java LTS resolver must be isolated and local")
     for name, verifier in (
         ("codeql-preflight", "release-codeql-gate.py"),
         ("qodana-preflight", "release-qodana-gate.py"),
@@ -415,7 +421,7 @@ def validate(source):
                 name + ": scanner execution bounds changed")
     publish = jobs["release"]
     require(re.findall(r"(?m)^    needs:.*$", publish) ==
-            ["    needs: [codeql-preflight, qodana-preflight]"],
+            ["    needs: [codeql-preflight, qodana-preflight, java-lts]"],
             "Marketplace publication no longer requires both scanners")
     require("    environment: jetbrains-marketplace\n" in publish
             and "      contents: write\n" in publish
@@ -458,8 +464,10 @@ def qodana_change(old, new, label):
             "Qodana fixture ambiguous: " + label)
     reject(left + mark + right.replace(old, new, 1), label)
 
-global_change("needs: [codeql-preflight, qodana-preflight]",
-              "needs: codeql-preflight", "missing Qodana gate")
+global_change("needs: [codeql-preflight, qodana-preflight, java-lts]",
+              "needs: [codeql-preflight, java-lts]", "missing Qodana gate")
+global_change("needs: [codeql-preflight, qodana-preflight, java-lts]",
+              "needs: [codeql-preflight, qodana-preflight]", "missing Java LTS gate")
 global_change("  qodana-preflight:\n", "  missing-qodana-preflight:\n",
               "missing Qodana job")
 global_change("  codeql-preflight:\n", "  missing-codeql-preflight:\n",
@@ -625,7 +633,12 @@ done
 grep -Fq '".github/workflows/build.yml"' "$canonical_router" || die "topology edits must route both authorities"
 
 native_evidence_workflow=".github/workflows/native-runtime-evidence.yml"
-grep -q '^  workflow_dispatch:$' "$native_evidence_workflow" || die "Native runtime evidence has no manual exact-SHA recovery trigger"
+for callable in native-runtime-evidence starter-driver-e2e; do
+  dispatch=".github/workflows/$callable-dispatch.yml"
+  grep -q '^  workflow_dispatch:$' "$dispatch" || die "$callable lost manual exact-SHA recovery entrypoint"
+  grep -Fq "uses: $/.github/workflows/$callable.yml" "$dispatch" || die "$callable manual entrypoint lost canonical callee"
+  grep -Fq '      java_lts: ${{ needs.java-lts.outputs.major }}' "$dispatch" || die "$callable manual entrypoint lost LTS forwarding"
+done
 grep -q '^      target_sha:$' "$native_evidence_workflow" || die "Native runtime evidence recovery trigger has no target_sha input"
 grep -Fq 'needs.target.outputs.source_sha' "$native_evidence_workflow" || die "Native runtime evidence jobs do not share the resolved exact source SHA"
 assert_recovery_target_validation "$native_evidence_workflow" "Native runtime evidence"
@@ -1965,13 +1978,17 @@ grep -Fq 'gh api --paginate' "$build_workflow" || die "Build workflow changed-fi
 [ "$(grep -Fc '    needs: [ build ]' "$build_workflow" || true)" = "0" ] || die "independent validation jobs must not wait for Build"
 assert_head_evidence_dependencies() {
   local workflow="$1" job dependency
-  for job in build test inspectCode verify dependencyReview nativeEvidence starterEvidence; do
+  for job in build test inspectCode verify dependencySubmissionValidation dependencyReview nativeEvidence starterEvidence; do
     dependency="$(awk -v wanted="$job" '
       $0 == "  " wanted ":" { on=1; next }
       on && /^  [A-Za-z0-9_-]+:/ { exit }
       on && /^    needs:/ { print; exit }
     ' "$workflow")"
-    [ "$dependency" = '    needs: [ headEvidence ]' ] ||
+    case "$job" in
+      build|test|inspectCode|verify|dependencySubmissionValidation|nativeEvidence|starterEvidence) expected='    needs: [ headEvidence, java-lts ]' ;;
+      *) expected='    needs: [ headEvidence ]' ;;
+    esac
+    [ "$dependency" = "$expected" ] ||
       die "$job bypasses or serializes the required head evidence"
   done
 }
@@ -1981,7 +1998,7 @@ assert_head_evidence_dependencies "$build_workflow"
 # Negative controls: remove the required dependency from each authoritative
 # job separately. Every omission must be detected, even when other jobs retain
 # their correct headEvidence dependency.
-for head_bound_job in build test inspectCode verify dependencyReview nativeEvidence starterEvidence; do
+for head_bound_job in build test inspectCode verify dependencySubmissionValidation dependencyReview nativeEvidence starterEvidence; do
   fixture="$trigger_fixture_dir/missing-head-${head_bound_job}.yml"
   cp "$build_workflow" "$fixture"
   python3 -I - "$fixture" "$head_bound_job" <<'PY'
@@ -1998,8 +2015,11 @@ if len(start_matches) != 1:
 start = start_matches[0]
 stop = next((i for i in range(start + 1, len(lines))
              if re.fullmatch(r"  [A-Za-z0-9_-]+:\r?\n?", lines[i])), len(lines))
+expected = ("    needs: [ headEvidence, java-lts ]"
+            if job in {"build", "test", "inspectCode", "verify", "dependencySubmissionValidation", "nativeEvidence", "starterEvidence"}
+            else "    needs: [ headEvidence ]")
 needs = [i for i in range(start + 1, stop)
-         if lines[i].rstrip("\r\n") == "    needs: [ headEvidence ]"]
+         if lines[i].rstrip("\r\n") == expected]
 if len(needs) != 1:
     raise SystemExit(f"missing/duplicated dependency for {job}")
 del lines[needs[0]]
@@ -2151,7 +2171,6 @@ for hardening_path in \
   "build.gradle.kts" \
   "settings.gradle.kts" \
   ".nvmrc" \
-  ".java-version" \
   "webview/package.json" \
   "webview/package-lock.json" \
   ".run/**" \

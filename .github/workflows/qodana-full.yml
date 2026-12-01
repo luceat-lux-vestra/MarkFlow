@@ -25,6 +25,10 @@ concurrency:
 permissions: {}
 
 jobs:
+  java-lts:
+    uses: $/.github/workflows/java-lts.yml
+    permissions: {}
+
   scan-guard:
     name: Qodana schedule guard
     runs-on: ubuntu-26.04-arm
@@ -86,7 +90,7 @@ jobs:
           echo "No reusable full Qodana evidence exists for protected main SHA $GITHUB_SHA; running full scan."
 
   full-scan:
-    needs: scan-guard
+    needs: [scan-guard, java-lts]
     if: needs.scan-guard.outputs.should_scan == 'true'
     name: Qodana full scan
     runs-on: ubuntu-26.04-arm
@@ -94,6 +98,7 @@ jobs:
     permissions:
       contents: read
     env:
+      JAVA_LTS_MAJOR: ${{ needs.java-lts.outputs.major }}
       EXPECTED_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.candidate_sha || github.sha }}
       MAINTENANCE_SHA: ${{ github.workflow_sha }}
     steps:
@@ -117,7 +122,6 @@ jobs:
             exit 1
           fi
           test "$(git rev-parse HEAD)" = "$MAINTENANCE_SHA"
-          test -s .java-version
           git fetch --no-tags origin main
           if ! git cat-file -e "$EXPECTED_SHA^{commit}"; then
             echo "::error::candidate_sha is not available as a commit."
@@ -147,7 +151,7 @@ jobs:
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
-          java-version-file: .java-version
+          java-version: ${{ needs.java-lts.outputs.major }}
           check-latest: true
 
       - name: Qodana - Full Code Inspection

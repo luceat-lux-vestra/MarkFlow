@@ -31,9 +31,11 @@ QODANA_CONTROL_PATHS = frozenset(
         "qodana.yml",
         ".github/workflows/build.yml",
         ".github/workflows/qodana-full.yml",
+        ".github/workflows/java-lts.yml",
         ".github/workflows/release.yml",
         ".github/scripts/check-qodana-sarif.py",
         ".github/scripts/release-qodana-gate.py",
+        ".github/scripts/release_scan_lts.py",
         ".github/scripts/qodana_workflow_identity.py",
         ".github/scripts/pr-qodana-shadow-scope.py",
         ".github/scripts/repository-hardening-contract.sh",
@@ -257,9 +259,11 @@ def self_test() -> None:
         "qodana.yml",
         ".github/workflows/build.yml",
         ".github/workflows/qodana-full.yml",
+        ".github/workflows/java-lts.yml",
         ".github/workflows/release.yml",
         ".github/scripts/check-qodana-sarif.py",
         ".github/scripts/release-qodana-gate.py",
+        ".github/scripts/release_scan_lts.py",
         ".github/scripts/qodana_workflow_identity.py",
         ".github/scripts/pr-qodana-shadow-scope.py",
         ".github/scripts/repository-hardening-contract.sh",
@@ -332,6 +336,7 @@ def self_test() -> None:
     candidate_rejected(Change("modified", "src/main/kotlin/App.kt"))
     candidate_rejected(Change("modified", "build.gradle.kts"))
     candidate_rejected(Change("modified", ".java-version"))
+    candidate_rejected(Change("modified", ".github/workflows/java-lts.yml"))
     candidate_rejected(Change("modified", "qodana.yml"))
     candidate_rejected(Change("modified", ".github/workflows/build.yml"))
     candidate_rejected(Change("modified", ".github/workflows/qodana-full.yml"))
@@ -369,7 +374,7 @@ def self_test() -> None:
         Change("modified", "webview/src/renderer/derived-renderer-bootstrap.ts"),
         evidence_available=False,
     )
-    assert candidate_negative_count == 35, candidate_negative_count
+    assert candidate_negative_count == 36, candidate_negative_count
 
 
 def main() -> int:

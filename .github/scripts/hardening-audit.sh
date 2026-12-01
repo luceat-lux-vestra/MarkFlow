@@ -390,7 +390,7 @@ check_action_pinning() {
   local clean=1 line file ref
   while IFS= read -r line; do
     file="${line%%:*}"; ref="$(printf '%s' "${line#*uses:}" | sed 's/#.*$//' | tr -d ' \t\r')"
-    case "$ref" in ./*|"") continue ;; esac
+    case "$ref" in ./*|'$/'*) continue ;; "") continue ;; esac
     if ! printf '%s' "$ref" | grep -qE '@[0-9a-f]{40}$'; then finding action_pinning "$(basename "$file") uses mutable action ref '$ref'"; clean=0; fi
   done < <(grep -R -nE '^[[:space:]]*(-[[:space:]]+)?uses:' "$WORKFLOW_DIR" 2>/dev/null || true)
   [ "$clean" -eq 1 ] && info action_pinning "every workflow action uses a full immutable commit SHA"; return 0
@@ -437,7 +437,15 @@ positive_job_timeout() {
 check_workflow_security() {
   local clean=1 wf jobs job timeout checkout_count persist_count uses callee callee_jobs callee_job callee_timeout
   while IFS= read -r wf; do
-    if ! grep -qE '^concurrency:' "$wf"; then finding workflow_security "$(basename "$wf") has no concurrency policy"; clean=0; fi
+    # The isolated EG resolver has no mutable work, checkout or concurrency
+    # contract. Its exact reviewed bytes, rather than a general waiver, apply.
+    if [ "$(basename "$wf")" = java-lts.yml ]; then
+      if [ "$(git hash-object "$wf")" != 00f2397d37f525d56e73bf16a537f9b6df02af60 ]; then
+        finding workflow_security "canonical Java LTS resolver changed"; clean=0
+      fi
+    elif ! grep -qE '^concurrency:' "$wf"; then
+      finding workflow_security "$(basename "$wf") has no concurrency policy"; clean=0
+    fi
     checkout_count="$(grep -cE '^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]*actions/checkout@' "$wf" || true)"; persist_count="$(grep -cE '^[[:space:]]*persist-credentials:[[:space:]]*false[[:space:]]*$' "$wf" || true)"
     if [ "$checkout_count" -ne "$persist_count" ]; then finding workflow_security "$(basename "$wf") does not set persist-credentials:false for every checkout"; clean=0; fi
     jobs="$(workflow_jobs "$wf")"
@@ -460,11 +468,11 @@ check_workflow_security() {
       fi
       uses="${uses%%#*}"
       uses="$(printf '%s' "$uses" | tr -d '[:space:]')"
-      if [[ ! "$uses" =~ ^\./\.github/workflows/[A-Za-z0-9_-]+\.ya?ml$ ]]; then
+      if [[ ! "$uses" =~ ^(\.|\$)/\.github/workflows/[A-Za-z0-9_-]+\.ya?ml$ ]]; then
         finding workflow_security "$(basename "$wf") reusable call '$job' has unverified workflow reference '$uses'"; clean=0
         continue
       fi
-      callee="$ROOT/${uses#./}"
+      callee="$ROOT/${uses:2}"
       if [ ! -f "$callee" ]; then
         finding workflow_security "$(basename "$wf") reusable call '$job' targets missing workflow '$uses'"; clean=0
         continue
@@ -511,7 +519,10 @@ check_workflow_static_analysis() {
   grep -qE '^require github\.com/rhysd/actionlint v[0-9]+\.[0-9]+\.[0-9]+$' "$ROOT/.github/tools/actionlint/go.mod" || { finding workflow_static_analysis "actionlint module release is not pinned"; clean=0; }
   grep -Fq 'working-directory: .github/tools/actionlint' "$audit" && grep -Fq 'go build -mod=mod -o "$RUNNER_TEMP/bin/actionlint" github.com/rhysd/actionlint/cmd/actionlint' "$audit" || { finding workflow_static_analysis "actionlint is not built from the managed Go module"; clean=0; }
   grep -Eq 'go-version: stable' "$audit" && grep -Eq 'check-latest: true' "$audit" || { finding workflow_static_analysis "Go stable channel resolution missing"; clean=0; }
-  grep -qE 'Run actionlint across all workflows' "$audit" || { finding workflow_static_analysis "actionlint does not cover all workflows"; clean=0; }
+  grep -qE 'Run actionlint across all workflows' "$audit" &&
+    grep -Fq 'run: python3 .github/scripts/check-actions-semantics.py' "$audit" &&
+    [ -f "$ROOT/.github/scripts/check-actions-semantics.py" ] ||
+    { finding workflow_static_analysis "actionlint does not cover all workflows"; clean=0; }
   grep -qE 'zizmorcore/zizmor-action@[0-9a-f]{40}' "$audit" || { finding workflow_static_analysis "zizmor action is not pinned"; clean=0; }
   local zizmor_pins
   zizmor_pins="$(grep -E 'uses: zizmorcore/zizmor-action@[0-9a-f]{40}([[:space:]]+#.*)?$' "$audit" || true)"
@@ -567,7 +578,7 @@ check_release_preflight() {
     finding release_preflight "exact-source Qodana preflight job is missing"
     clean=0
   fi
-  if [ "$(job_field "$release" release needs)" != '[codeql-preflight, qodana-preflight]' ]; then
+  if [ "$(job_field "$release" release needs)" != '[codeql-preflight, qodana-preflight, java-lts]' ]; then
     finding release_preflight "Marketplace publication must depend on BOTH exact-source CodeQL and Qodana preflights"
     clean=0
   fi
