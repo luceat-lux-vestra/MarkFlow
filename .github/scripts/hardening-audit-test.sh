@@ -31,7 +31,7 @@ expect_fail() {
   else
     output="$(bash "$AUDIT" --root "$root" --only "$check" --no-network 2>&1)" || status=$?
   fi
-  [ "$status" -ne 0 ] || { echo "fixture unexpectedly passed: $check" >&2; return 1; }
+  [ "$status" -ne 0 ] || { echo "fixture unexpectedly passed: ${root##*/} ($check); expected: $needle" >&2; return 1; }
   case "$output" in *"$needle"*) ;; *) echo "fixture failed for the wrong reason; expected: $needle" >&2; printf '%s\n' "$output" >&2; return 1 ;; esac
 }
 
@@ -50,16 +50,46 @@ expect_pass "$baseline" workflow_security
 expect_pass "$baseline" live_readback_boundary
 expect_pass "$baseline" release_preflight
 
+# Mutate only the named job's timeout. A changed layout must not silently turn
+# the negative fixture into an unmodified positive fixture.
+remove_job_timeout() {
+  python3 -I - "$1" "$2" "$3" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+job, timeout = sys.argv[2:]
+lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+starts = [i for i, line in enumerate(lines) if line.rstrip("\r\n") == f"  {job}:"]
+if len(starts) != 1:
+    raise SystemExit(f"expected exactly one job for timeout fixture: {job}")
+start = starts[0]
+end = next((i for i in range(start + 1, len(lines))
+            if re.fullmatch(r"  [A-Za-z0-9_-]+:\r?\n?", lines[i])), len(lines))
+matches = [i for i in range(start + 1, end)
+           if lines[i].rstrip("\r\n") == f"    timeout-minutes: {timeout}"]
+if len(matches) != 1:
+    raise SystemExit(f"expected exactly one timeout for fixture: {job}={timeout}")
+del lines[matches[0]]
+path.write_text("".join(lines), encoding="utf-8")
+PY
+}
+
 # Reusable job callers cannot set timeout-minutes; their real callee jobs must.
 unbounded_native_callee="$TMP/unbounded-native-callee"
 copy_root "$unbounded_native_callee"
-perl -0pi -e 's/(  target:\n    name: Resolve exact native evidence target\n    runs-on: ubuntu-[0-9]+[.][0-9]+-arm\n)    timeout-minutes: 5\n/$1/' "$unbounded_native_callee/.github/workflows/native-runtime-evidence.yml"
+remove_job_timeout "$unbounded_native_callee/.github/workflows/native-runtime-evidence.yml" target 5
 expect_fail "$unbounded_native_callee" workflow_security "reusable call 'nativeEvidence' callee job 'target' has no positive timeout-minutes"
 
 unbounded_starter_callee="$TMP/unbounded-starter-callee"
 copy_root "$unbounded_starter_callee"
-perl -0pi -e 's/(  package:\n    if: github\.event_name[^\n]*\n    name: Package exact Starter plugin\n    runs-on: ubuntu-[0-9]+[.][0-9]+-arm\n)    timeout-minutes: 30\n/$1/' "$unbounded_starter_callee/.github/workflows/starter-driver-e2e.yml"
+remove_job_timeout "$unbounded_starter_callee/.github/workflows/starter-driver-e2e.yml" package 30
 expect_fail "$unbounded_starter_callee" workflow_security "reusable call 'starterEvidence' callee job 'package' has no positive timeout-minutes"
+if remove_job_timeout "$unbounded_starter_callee/.github/workflows/starter-driver-e2e.yml" package 30 2>/dev/null; then
+  echo "timeout fixture accepted missing original setting" >&2
+  exit 1
+fi
 
 missing_reusable_callee="$TMP/missing-reusable-callee"
 copy_root "$missing_reusable_callee"
