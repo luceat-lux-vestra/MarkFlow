@@ -3,6 +3,9 @@ import org.jetbrains.changelog.markdownToHTML
 import org.jetbrains.intellij.platform.gradle.IntelliJPlatformType
 import org.jetbrains.intellij.platform.gradle.TestFrameworkType
 import org.gradle.api.tasks.Sync
+import org.gradle.api.tasks.compile.JavaCompile
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import java.io.DataInputStream
 import org.gradle.api.tasks.testing.Test
 import org.gradle.api.tasks.bundling.Zip
 import org.gradle.language.jvm.tasks.ProcessResources
@@ -71,10 +74,55 @@ val rendererNodeDistribution = configurations.create("rendererNodeDistribution")
     isCanBeResolved = true
 }
 
-// Set the JVM language level used to build the project.
-kotlin {
-    jvmToolchain(providers.fileContents(layout.projectDirectory.file(".java-version")).asText.map { it.trim().toInt() }.get())
+// The build JDK follows the selected CI LTS (the Gradle daemon runs on it).
+// The plugin bytecode/API target is independently constrained by the oldest
+// supported IntelliJ Platform, not by the newest JDK installed on a runner.
+val pluginJavaRelease = providers.gradleProperty("pluginJavaRelease").map(String::toInt).get()
+val actualBuildJava = JavaVersion.current().majorVersion.toInt()
+val resolvedBuildJava = providers.environmentVariable("JAVA_LTS_MAJOR").orNull?.toInt() ?: actualBuildJava
+check(actualBuildJava == resolvedBuildJava && resolvedBuildJava >= pluginJavaRelease) {
+    "Gradle JVM $actualBuildJava does not satisfy selected build JDK $resolvedBuildJava and plugin target $pluginJavaRelease"
 }
+logger.lifecycle("Java build JDK: $resolvedBuildJava; IntelliJ plugin target: $pluginJavaRelease")
+kotlin {
+    jvmToolchain(resolvedBuildJava)
+    compilerOptions {
+        jvmTarget.set(JvmTarget.fromTarget(pluginJavaRelease.toString()))
+        freeCompilerArgs.add("-Xjdk-release=$pluginJavaRelease")
+    }
+}
+tasks.withType<JavaCompile>().configureEach {
+    sourceCompatibility = pluginJavaRelease.toString()
+    targetCompatibility = pluginJavaRelease.toString()
+    options.release.set(pluginJavaRelease)
+}
+
+// Check real compiler output independently of compiler configuration.
+val verifyPluginBytecodeTarget = tasks.register("verifyPluginBytecodeTarget") {
+    group = "verification"
+    description = "Reject main plugin class files newer than the supported IDE JVM"
+    dependsOn(tasks.named("classes"))
+    val classes = sourceSets.named("main").map { it.output.classesDirs }
+    inputs.files(classes)
+    inputs.property("pluginJavaRelease", pluginJavaRelease)
+    doLast {
+        val classFiles = classes.get().asFileTree.matching { include("**/*.class") }.files
+        check(classFiles.isNotEmpty()) { "No main plugin class files to verify" }
+        val maximumMajor = pluginJavaRelease + 44
+        classFiles.forEach { file ->
+            DataInputStream(file.inputStream().buffered()).use { input ->
+                check(input.readInt() == 0xCAFEBABE.toInt()) { "Invalid JVM class file: $file" }
+                val minor = input.readUnsignedShort()
+                val major = input.readUnsignedShort()
+                check(major <= maximumMajor && minor != 65535) {
+                    "Class $file requires unsupported JVM class version $major.$minor (max $maximumMajor)"
+                }
+            }
+        }
+        logger.lifecycle("Verified ${classFiles.size} main plugin classes for JVM target $pluginJavaRelease")
+    }
+}
+tasks.named("buildPlugin").configure { dependsOn(verifyPluginBytecodeTarget) }
 
 // Research #375: in the exact-archive Starter CI consumer only, compile E2E tests
 // against the installed plugin binary, not a second build of the product source.

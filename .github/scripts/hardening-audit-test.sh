@@ -242,15 +242,15 @@ expect_fail "$prerelease_publication" release_preflight "release workflow must p
 
 missing_codeql_dependency="$TMP/missing-codeql-dependency"
 copy_root "$missing_codeql_dependency"
-sed -i 's/needs: \[codeql-preflight, qodana-preflight\]/needs: [missing-codeql-preflight, qodana-preflight]/' "$missing_codeql_dependency/.github/workflows/release.yml"
-grep -Fq 'needs: [missing-codeql-preflight, qodana-preflight]' "$missing_codeql_dependency/.github/workflows/release.yml" ||
+sed -i 's/needs: \[codeql-preflight, qodana-preflight, java-lts\]/needs: [missing-codeql-preflight, qodana-preflight, java-lts]/' "$missing_codeql_dependency/.github/workflows/release.yml"
+grep -Fq 'needs: [missing-codeql-preflight, qodana-preflight, java-lts]' "$missing_codeql_dependency/.github/workflows/release.yml" ||
   { echo "missing-CodeQL negative fixture did not mutate the dual gate" >&2; exit 1; }
 expect_fail "$missing_codeql_dependency" release_preflight "Marketplace publication must depend on BOTH exact-source CodeQL and Qodana preflights"
 
 missing_qodana_dependency="$TMP/missing-qodana-dependency"
 copy_root "$missing_qodana_dependency"
-sed -i 's/needs: \[codeql-preflight, qodana-preflight\]/needs: [codeql-preflight, missing-qodana-preflight]/' "$missing_qodana_dependency/.github/workflows/release.yml"
-grep -Fq 'needs: [codeql-preflight, missing-qodana-preflight]' "$missing_qodana_dependency/.github/workflows/release.yml" ||
+sed -i 's/needs: \[codeql-preflight, qodana-preflight, java-lts\]/needs: [codeql-preflight, missing-qodana-preflight, java-lts]/' "$missing_qodana_dependency/.github/workflows/release.yml"
+grep -Fq 'needs: [codeql-preflight, missing-qodana-preflight, java-lts]' "$missing_qodana_dependency/.github/workflows/release.yml" ||
   { echo "missing-Qodana negative fixture did not mutate the dual gate" >&2; exit 1; }
 expect_fail "$missing_qodana_dependency" release_preflight "Marketplace publication must depend on BOTH exact-source CodeQL and Qodana preflights"
 

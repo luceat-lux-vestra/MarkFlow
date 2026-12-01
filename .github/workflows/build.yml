@@ -24,6 +24,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  java-lts:
+    uses: $/.github/workflows/java-lts.yml
+    permissions: {}
+
   headEvidence:
     name: Head validation evidence
     runs-on: ubuntu-26.04-arm
@@ -541,8 +545,10 @@ jobs:
 
   build:
     name: Build
-    needs: [ headEvidence ]
+    needs: [ headEvidence, java-lts ]
     if: ${{ needs.headEvidence.outputs.reuse_product_evidence != 'true' }}
+    env:
+      JAVA_LTS_MAJOR: ${{ needs.java-lts.outputs.major }}
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 30
     outputs:
@@ -667,31 +673,12 @@ jobs:
         run: |
           printf 'Validation target: %s\n' "$TARGET_SHA"
 
-      - name: Fetch exact maintenance Java selector
-        if: ${{ github.event.action != 'edited' && needs.headEvidence.outputs.docs_only != 'true' && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.workflow_sha }}
-          path: .maintenance-source
-          sparse-checkout: .java-version
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-
-      - name: Verify maintenance Java selector source
-        if: ${{ github.event.action != 'edited' && needs.headEvidence.outputs.docs_only != 'true' && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
-        env:
-          MAINTENANCE_SHA: ${{ github.workflow_sha }}
-        run: |
-          set -euo pipefail
-          test "$(git -C .maintenance-source rev-parse HEAD)" = "$MAINTENANCE_SHA"
-          test -s .maintenance-source/.java-version
-
       - name: Setup Java
         if: ${{ github.event.action != 'edited' && needs.headEvidence.outputs.docs_only != 'true' && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
-          java-version-file: .maintenance-source/.java-version
+          java-version: ${{ needs.java-lts.outputs.major }}
           check-latest: true
 
 
@@ -861,8 +848,10 @@ jobs:
 
   test:
     name: Test
-    needs: [ headEvidence ]
+    needs: [ headEvidence, java-lts ]
     if: ${{ needs.headEvidence.outputs.reuse_product_evidence != 'true' }}
+    env:
+      JAVA_LTS_MAJOR: ${{ needs.java-lts.outputs.major }}
     runs-on: ubuntu-26.04-arm
     # Exact-head 96332952: ./gradlew check finished SUCCESSFUL in 29m29s,
     # but GitHub then cancelled the 30m job before mandatory webview source
@@ -987,31 +976,12 @@ jobs:
           }
           echo "Exact-head PR routing self-test, negative fixtures, and CLI integration passed."
 
-      - name: Fetch exact maintenance Java selector
-        if: ${{ github.event.action != 'edited' && needs.headEvidence.outputs.docs_only != 'true' && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.workflow_sha }}
-          path: .maintenance-source
-          sparse-checkout: .java-version
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-
-      - name: Verify maintenance Java selector source
-        if: ${{ github.event.action != 'edited' && needs.headEvidence.outputs.docs_only != 'true' && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
-        env:
-          MAINTENANCE_SHA: ${{ github.workflow_sha }}
-        run: |
-          set -euo pipefail
-          test "$(git -C .maintenance-source rev-parse HEAD)" = "$MAINTENANCE_SHA"
-          test -s .maintenance-source/.java-version
-
       - name: Setup Java
         if: ${{ github.event.action != 'edited' && needs.headEvidence.outputs.docs_only != 'true' && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
-          java-version-file: .maintenance-source/.java-version
+          java-version: ${{ needs.java-lts.outputs.major }}
           check-latest: true
 
 
@@ -1142,8 +1112,10 @@ jobs:
 
   inspectCode:
     name: Inspect code
-    needs: [ headEvidence ]
+    needs: [ headEvidence, java-lts ]
     if: ${{ needs.headEvidence.outputs.reuse_product_evidence != 'true' }}
+    env:
+      JAVA_LTS_MAJOR: ${{ needs.java-lts.outputs.major }}
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 30
     permissions:
@@ -1172,31 +1144,12 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Fetch exact maintenance Java selector
-        if: ${{ github.event.action != 'edited' && needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.workflow_sha }}
-          path: .maintenance-source
-          sparse-checkout: .java-version
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-
-      - name: Verify maintenance Java selector source
-        if: ${{ github.event.action != 'edited' && needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
-        env:
-          MAINTENANCE_SHA: ${{ github.workflow_sha }}
-        run: |
-          set -euo pipefail
-          test "$(git -C .maintenance-source rev-parse HEAD)" = "$MAINTENANCE_SHA"
-          test -s .maintenance-source/.java-version
-
       - name: Setup Java
         if: ${{ github.event.action != 'edited' && needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
-          java-version-file: .maintenance-source/.java-version
+          java-version: ${{ needs.java-lts.outputs.major }}
           check-latest: true
 
       - name: Qodana - Code Inspection
@@ -1229,8 +1182,10 @@ jobs:
 
   verify:
     name: Verify plugin
-    needs: [ headEvidence ]
+    needs: [ headEvidence, java-lts ]
     if: ${{ needs.headEvidence.outputs.reuse_product_evidence != 'true' }}
+    env:
+      JAVA_LTS_MAJOR: ${{ needs.java-lts.outputs.major }}
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 30
     steps:
@@ -1254,31 +1209,12 @@ jobs:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event_name == 'workflow_dispatch' && inputs.target_sha || github.sha }}
           persist-credentials: false
 
-      - name: Fetch exact maintenance Java selector
-        if: ${{ github.event.action != 'edited' && needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.workflow_sha }}
-          path: .maintenance-source
-          sparse-checkout: .java-version
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-
-      - name: Verify maintenance Java selector source
-        if: ${{ github.event.action != 'edited' && needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
-        env:
-          MAINTENANCE_SHA: ${{ github.workflow_sha }}
-        run: |
-          set -euo pipefail
-          test "$(git -C .maintenance-source rev-parse HEAD)" = "$MAINTENANCE_SHA"
-          test -s .maintenance-source/.java-version
-
       - name: Setup Java
         if: ${{ github.event.action != 'edited' && needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
-          java-version-file: .maintenance-source/.java-version
+          java-version: ${{ needs.java-lts.outputs.major }}
           check-latest: true
 
 
@@ -1333,7 +1269,9 @@ jobs:
 
   dependencySubmissionValidation:
     name: Dependency submission PR validation
-    needs: [ headEvidence ]
+    needs: [ headEvidence, java-lts ]
+    env:
+      JAVA_LTS_MAJOR: ${{ needs.java-lts.outputs.major }}
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 30
     permissions:
@@ -1465,7 +1403,7 @@ jobs:
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
-          java-version-file: .java-version
+          java-version: ${{ needs.java-lts.outputs.major }}
           check-latest: true
 
       - name: Generate untrusted PR dependency graph without submission

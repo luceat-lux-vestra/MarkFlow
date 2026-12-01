@@ -13,7 +13,7 @@ on:
       # Product source and CI-only workflow edits do not change those inputs.
       - '.github/workflows/gradle-cache-seed.yml'
       - '.nvmrc'
-      - '.java-version'
+      - '.github/workflows/java-lts.yml'
       - 'build.gradle.kts'
       - 'settings.gradle.kts'
       - 'gradle.properties'
@@ -30,11 +30,18 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  java-lts:
+    uses: $/.github/workflows/java-lts.yml
+    permissions: {}
+
   seed:
     # The GitHub cache can be reused by PRs only when written in the
     # default-branch scope. Never accept a PR-head or non-main cache writer.
     if: github.repository == 'luceat-lux-vestra/MarkFlow' && github.ref == 'refs/heads/main'
     name: Gradle cache seed (ARM64)
+    needs: java-lts
+    env:
+      JAVA_LTS_MAJOR: ${{ needs.java-lts.outputs.major }}
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 20
     steps:
@@ -53,7 +60,7 @@ jobs:
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
-          java-version-file: .java-version
+          java-version: ${{ needs.java-lts.outputs.major }}
           check-latest: true
 
       - name: Setup Gradle (default-branch cache writer)

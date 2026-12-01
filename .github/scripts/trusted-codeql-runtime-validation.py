@@ -31,6 +31,7 @@ SHA = re.compile(r"[0-9a-f]{40}\Z")
 JOB = re.compile(r"^  ([A-Za-z0-9_-]+):\s*$", re.MULTILINE)
 RELEVANT_PATHS = frozenset({
     ".java-version",
+    ".github/workflows/java-lts.yml",
     ".github/scripts/toolchain_source_validation.py",
     "build.gradle.kts",
     "settings.gradle.kts",

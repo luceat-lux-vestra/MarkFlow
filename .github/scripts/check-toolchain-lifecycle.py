@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Fail-closed local consistency and scheduled authoritative upstream drift check."""
 import argparse
+import hashlib
 from datetime import date
 import json
 import re
@@ -43,11 +44,28 @@ def parse_runner_catalog(data):
     return f"ubuntu-{major}.{minor:02}-arm"
 
 
-def java_consumers(path, text):
+RESOLVER = ".github/workflows/java-lts.yml"
+RESOLVER_CALL = "  java-lts:\n    uses: $/.github/workflows/java-lts.yml\n    permissions: {}\n"
+LTS_OUTPUT = "$" + "{{ needs.java-lts.outputs.major }}"
+
+
+def verify_resolver(source):
+    # Canonical versioned resolver is identical to the reviewed EG v1 contract;
+    # Git blob identity binds all permissions, trigger, output and shell content.
+    raw = source.encode("utf-8")
+    blob = hashlib.sha1(f"blob {len(raw)}\0".encode("ascii") + raw).hexdigest()
+    require(blob == "00f2397d37f525d56e73bf16a537f9b6df02af60", "canonical Java LTS resolver drift")
+
+
+def java_consumers(path, text, *, dynamic=False):
     """Bind each native setup-java input to its actual preceding checkout."""
     require("\njobs:\n" in text, f"{path}: jobs missing")
     jobs = re.split(r"(?m)^  [A-Za-z0-9_-]+:\s*$", text.split("\njobs:\n", 1)[1])[1:]
     observed = 0
+    if dynamic:
+        require(text.count(RESOLVER_CALL) == 1
+                and len(re.findall(r"(?m)^    uses: (?:\./|\$/)\.github/workflows/java-lts\.yml(?:[ \t]+#.*)?$", text)) == 1,
+                f"{path}: Java LTS resolver must be a unique isolated local job")
     for job in jobs:
         checkouts = []
         for step in re.split(r"(?m)^      - ", job)[1:]:
@@ -64,6 +82,20 @@ def java_consumers(path, text):
                 checkouts.append((dest, condition, step))
             elif action[1] == "actions/setup-java":
                 observed += 1
+                if dynamic:
+                    require(re.findall(r"(?m)^          java-version: ([^\n]+)$", step) == [LTS_OUTPUT]
+                            and not re.search(r"(?m)^          (?:java-version-file|architecture|java-package):", step)
+                            and re.findall(r"(?m)^          check-latest: ([^\n]+)$", step) == ["true"]
+                            and re.findall(r"(?m)^          distribution: ([^\n]+)$", step) == ["zulu"],
+                            f"{path}: Java LTS output selector drift")
+                    needs = re.findall(r"(?m)^    needs: ([^\n]+)$", job)
+                    require(len(needs) == 1 and "java-lts" in
+                            [n.strip() for n in needs[0].strip("[]").split(",")]
+                            and re.findall(r"(?m)^      JAVA_LTS_MAJOR: ([^\n]+)$", job) == [LTS_OUTPUT]
+                            and not re.search(r"(?m)^    (?:if:.*(?:always|failure|cancelled)\(|continue-on-error:)", job)
+                            and not re.search(r"(?m)^        (?:if:.*(?:always|failure|cancelled)\(|continue-on-error:)", step),
+                            f"{path}: Java LTS consumer must fail closed on direct resolver output")
+                    continue
                 file = re.findall(r"(?m)^          java-version-file: ([^\s#]+)$", step)
                 require(len(file) == 1 and file[0] in {".java-version", ".maintenance-source/.java-version"}
                         and not re.search(r"(?m)^          java-version:", step)
@@ -139,24 +171,56 @@ def local():
             and selector["source"] == ".java-version"
             and selector["provenance"] == {"selector_file": ".java-version"},
             "Java requires one native file, not duplicate version provenance")
+    channel = entries["java-build-lts-channel"]
+    require(channel["strategy"] == "CHANNEL" and channel["source"] == RESOLVER
+            and channel["authority"] == "https://api.adoptium.net/v3/info/available_releases"
+            and channel["provenance"] == {"resolver": "adoptium-lts/v1", "resolver_path": RESOLVER},
+            "Java LTS channel owner drift")
+    verify_resolver(read(RESOLVER))
     gradle = read("build.gradle.kts")
-    require(gradle.count('jvmToolchain(providers.fileContents(layout.projectDirectory.file(".java-version")).asText.map { it.trim().toInt() }.get())') == 1
-            and not re.search(r"jvmToolchain\(\s*\d+", gradle),
-            "Gradle must consume the native Java selector")
+    require(gradle.count("jvmToolchain(resolvedBuildJava)") == 1
+            and 'providers.environmentVariable("JAVA_LTS_MAJOR")' in gradle
+            and "actualBuildJava == resolvedBuildJava" in gradle
+            and "resolvedBuildJava >= pluginJavaRelease" in gradle
+            and not re.search(r"jvmToolchain\(\s*\d+|\.java-version", gradle),
+            "Gradle must consume the actual selected build JDK, not a fixed major")
+    target = entries["plugin-java-target"]
+    props = read("gradle.properties")
+    release = re.findall(r"(?m)^pluginJavaRelease = ([1-9][0-9]*)$", props)
+    since = re.findall(r"(?m)^pluginSinceBuild = ([1-9][0-9]*)$", props)
+    require(len(release) == len(since) == 1 and target["strategy"] == "REVIEWED_FREEZE"
+            and target["provenance"] == {"property": "pluginJavaRelease", "platform_since_build": since[0]}
+            and set(target["source_paths"]) == {"gradle.properties", "build.gradle.kts", "qodana.yml"}
+            and re.findall(r'(?m)^projectJDK: "([1-9][0-9]*)"$', read("qodana.yml")) == release,
+            "Plugin Java compatibility target ownership drift")
+    require(all(s in gradle for s in (
+        'providers.gradleProperty("pluginJavaRelease")',
+        "JvmTarget.fromTarget(pluginJavaRelease.toString())",
+        'freeCompilerArgs.add("-Xjdk-release=$pluginJavaRelease")',
+        "options.release.set(pluginJavaRelease)", "val maximumMajor = pluginJavaRelease + 44",
+        "major <= maximumMajor && minor != 65535",
+        'tasks.named("buildPlugin").configure { dependsOn(verifyPluginBytecodeTarget) }')),
+        "Plugin Java compatibility target enforcement drift")
     runner_paths = set(entries["github-hosted-arm64"]["source_paths"])
     require("matrix.runner" not in read(visual_path), "Starter runner must not come from dynamic matrix")
     java_paths = set(selector["source_paths"])
-    observed_java_paths = {".java-version", "build.gradle.kts"}
+    observed_java_paths = {".java-version"}
+    dynamic_paths = set(channel["source_paths"])
+    observed_dynamic_paths = {RESOLVER}
+    require(not (dynamic_paths & java_paths), "duplicate Java channel ownership")
     for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
         p = str(path.relative_to(ROOT))
         text = read(p)
         runners = re.findall(r"^\s*runs-on:\s*(ubuntu-[\d.]+-arm)\s*$", text, re.M)
         if runners:
             require(p in runner_paths and set(runners) == {runner}, f"runner ownership drift: {p}")
-        if java_consumers(p, text):
-            observed_java_paths.add(p)
+        dynamic = p in dynamic_paths and p != RESOLVER
+        if java_consumers(p, text, dynamic=dynamic):
+            (observed_dynamic_paths if dynamic else observed_java_paths).add(p)
     require(java_paths == observed_java_paths and len(java_paths) == len(selector["source_paths"]),
-            "Java ownership paths differ from actual consumers")
+            "Transitional Java ownership paths differ from actual consumers")
+    require(dynamic_paths == observed_dynamic_paths and len(dynamic_paths) == len(channel["source_paths"]),
+            "Dynamic Java ownership paths differ from actual consumers")
     for p in runner_paths:
         labels = re.findall(r"ubuntu-\d+\.\d+-arm", read(p))
         require(labels and set(labels) == {runner}, f"ARM64 declaration/fixture mismatch: {p}")
@@ -198,6 +262,32 @@ def self_test():
                "          java-version-file: .java-version\n          check-latest: true\n")
     publisher = ".github/workflows/dependency-submission.yml"
     assert java_consumers(publisher, fixture) == 1
+    dynamic = fixture.replace("jobs:\n", "jobs:\n" + RESOLVER_CALL)
+    dynamic = dynamic.replace("  job:\n    steps:", "  job:\n    needs: java-lts\n    env:\n      JAVA_LTS_MAJOR: " + LTS_OUTPUT + "\n    steps:")
+    dynamic = dynamic.replace("java-version-file: .java-version", "java-version: " + LTS_OUTPUT)
+    assert java_consumers(publisher, dynamic, dynamic=True) == 1
+    for bad in (
+        dynamic.replace("needs: java-lts", "needs: missing"),
+        dynamic.replace("java-version: " + LTS_OUTPUT, "java-version: 25"),
+        dynamic.replace("JAVA_LTS_MAJOR: " + LTS_OUTPUT, "JAVA_LTS_MAJOR: 25"),
+        dynamic.replace("permissions: {}", "permissions: {contents: write}"),
+        dynamic.replace("check-latest: true", "check-latest: false"),
+        dynamic.replace("    needs: java-lts", "    needs: java-lts\n    if: always()"),
+        dynamic.replace("uses: $/.github/workflows/java-lts.yml", "uses: external/repo/.github/workflows/java-lts.yml@main"),
+    ):
+        try:
+            java_consumers(publisher, bad, dynamic=True)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("unsafe dynamic Java fixture accepted")
+    verify_resolver(read(RESOLVER))
+    try:
+        verify_resolver(read(RESOLVER).replace("permissions: {}", "permissions: {contents: write}"))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("unsafe resolver permissions accepted")
     for bad in (fixture.replace("check-latest: true", "check-latest: false"),
                 fixture.replace("java-version-file: .java-version", "java-version: 25"),
                 fixture.replace("persist-credentials: false", "persist-credentials: true"),

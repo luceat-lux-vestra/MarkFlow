@@ -7,6 +7,9 @@ SHA = re.compile(r"[0-9a-f]{40}\Z")
 CODEQL = ".github/workflows/codeql.yml"
 PUBLISHER = ".github/workflows/dependency-submission.yml"
 SELECTOR = ".java-version"
+RESOLVER = ".github/workflows/java-lts.yml"
+LTS_OUTPUT = "$" + "{{ needs.java-lts.outputs.major }}"
+RESOLVER_CALL = "  java-lts:\n    uses: $/.github/workflows/java-lts.yml\n    permissions: {}\n\n"
 ACTION = re.compile(r"(?m)^([ \t]*(?:- )?uses: )([A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+)@([0-9a-f]{40})(?:[ \t]+#[^\n]*)?$")
 RUNNER = re.compile(r"(?m)^(    runs-on: )ubuntu-[0-9]+\.[0-9]+-arm$")
 JAVA = re.compile(
@@ -45,9 +48,46 @@ def action_pins(source):
     return pins
 
 
+def normalize_dynamic(source, path):
+    """Remove only the exact, reviewed LTS DAG additions for source comparison."""
+    require(source.count(RESOLVER_CALL) == 1
+            and source.count("    uses: $/.github/workflows/java-lts.yml") == 1
+            and "\njobs:\n" + RESOLVER_CALL in source,
+            "isolated local resolver call required")
+    source = source.replace(RESOLVER_CALL, "", 1)
+    job_id = "analyze" if path == CODEQL else "submitGraph"
+    match = re.search(r"(?m)^  " + job_id + r":\n[\s\S]*?(?=^  [A-Za-z0-9_-]+:[ \t]*$|\Z)", source)
+    require(match is not None, "trusted LTS consumer missing")
+    job = match.group()
+    needs = "    needs: [scan-guard, java-lts]\n" if path == CODEQL else "    needs: java-lts\n"
+    require(job.count(needs) == 1 and len(re.findall(r"(?m)^    needs:", job)) == 1,
+            "trusted LTS dependency drift")
+    job = job.replace(needs, "    needs: scan-guard\n" if path == CODEQL else "", 1)
+    env = "      JAVA_LTS_MAJOR: " + LTS_OUTPUT + "\n"
+    require(job.count(env) == 1 and job.count("JAVA_LTS_MAJOR:") == 1, "trusted LTS environment drift")
+    if path == PUBLISHER:
+        require(job.count("    env:\n" + env) == 1, "publisher LTS environment drift")
+        job = job.replace("    env:\n" + env, "", 1)
+    else:
+        job = job.replace(env, "", 1)
+    selector = "          java-version: " + LTS_OUTPUT + "\n"
+    require(job.count(selector) == 1 and "java-version-file:" not in job, "trusted LTS selector drift")
+    job = job.replace(selector, "          java-version: 25\n", 1)
+    source = source[:match.start()] + job + source[match.end():]
+    if path == PUBLISHER:
+        trigger = "      - '" + RESOLVER + "'\n"
+        require(source.count(trigger) == 1 and "      - 'gradle.properties'\n" + trigger in source,
+                "publisher lacks exact LTS resolver trigger")
+        source = source.replace(trigger, "", 1)
+    # Canonical comparison token only: never used as a runtime version.
+    return normalize(source, path, candidate=False)
+
+
 def normalize(source, path, *, candidate):
     require(isinstance(source, str) and source, "missing exact workflow source")
     require(path in {CODEQL, PUBLISHER}, "unsupported trusted workflow")
+    if LTS_OUTPUT in source or RESOLVER_CALL in source:
+        return normalize_dynamic(source, path)
     matches = list(JAVA.finditer(source))
     require(len(matches) == source.count("actions/setup-java@") == 1,
             "unsupported trusted Java setup contract")
@@ -127,6 +167,8 @@ def classify(pull, pages, expected_head, expected_base, base_source, head_source
             "missing exact source")
     require((base_source != head_source) == (path in changed), "changed-file listing/source disagreement")
     if path in changed:
+        require(LTS_OUTPUT not in base_source or LTS_OUTPUT in head_source,
+                "trusted workflow must not regress to a static selector")
         require(normalize(base_source, path, candidate=False) == normalize(head_source, path, candidate=True),
                 "trusted workflow semantics changed beyond reviewed maintenance inputs")
     return bool(changed & relevant)
@@ -170,6 +212,33 @@ def self_test():
         assert classify(pull, rows, a, b, head, head.replace(c, a), path, relevant)
         assert classify(pull, [[{"filename": SELECTOR, "status": "modified"}]], a, b, head, head, path, relevant)
         assert not classify(pull, [[{"filename": "README.md", "status": "modified"}]], a, b, head, head, path, relevant)
+        # The fixture uses the same exact consumer topology as production.
+        dynamic_base = base.replace("jobs:\n  analyze:\n", "jobs:\n  " + ("analyze" if path == CODEQL else "submitGraph") + ":\n")
+        if path == CODEQL:
+            dynamic_base = dynamic_base.replace("    runs-on:", "    needs: scan-guard\n    env:\n      EXPECTED_SHA: fixture\n    runs-on:", 1)
+        dynamic = dynamic_base.replace("jobs:\n", "jobs:\n" + RESOLVER_CALL, 1)
+        if path == CODEQL:
+            dynamic = dynamic.replace("    needs: scan-guard\n", "    needs: [scan-guard, java-lts]\n", 1)
+            dynamic = dynamic.replace("    env:\n", "    env:\n      JAVA_LTS_MAJOR: " + LTS_OUTPUT + "\n", 1)
+        else:
+            dynamic = dynamic.replace("  submitGraph:\n", "  submitGraph:\n    needs: java-lts\n    env:\n      JAVA_LTS_MAJOR: " + LTS_OUTPUT + "\n", 1)
+            dynamic = dynamic.replace("      - 'gradle.properties'\n", "      - 'gradle.properties'\n      - '" + RESOLVER + "'\n")
+        dynamic = dynamic.replace("java-version: 25", "java-version: " + LTS_OUTPUT)
+        assert classify(pull, rows, a, b, dynamic_base, dynamic, path, relevant)
+        for changed_dynamic in (
+            dynamic.replace("permissions: {}", "permissions: {contents: write}", 1),
+            dynamic.replace("    uses: $/.github/workflows/java-lts.yml", "    uses: external/repo/.github/workflows/java-lts.yml@main"),
+            dynamic.replace("JAVA_LTS_MAJOR: " + LTS_OUTPUT, "JAVA_LTS_MAJOR: 25"),
+            dynamic.replace("java-version: " + LTS_OUTPUT, "java-version: 25"),
+            dynamic.replace("check-latest: true", "check-latest: false"),
+            dynamic_base,
+        ):
+            try:
+                classify(pull, rows, a, b, dynamic, changed_dynamic, path, relevant)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("unsafe dynamic trusted source accepted")
         bad_sources = [
             head.replace("check-latest: true", "check-latest: false"),
             head.replace("contents: read", "contents: write"),

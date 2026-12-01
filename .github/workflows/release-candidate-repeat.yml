@@ -21,6 +21,10 @@ env:
   PARENT_RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
 
 jobs:
+  java-lts:
+    uses: $/.github/workflows/java-lts.yml
+    permissions: {}
+
   qualify:
     if: >-
       github.event.workflow_run.conclusion == 'success' &&
@@ -107,9 +111,11 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   repeat:
-    needs: [qualify]
+    needs: [qualify, java-lts]
     if: needs.qualify.outputs.eligible == 'true'
     name: Independent canonical repeat
+    env:
+      JAVA_LTS_MAJOR: ${{ needs.java-lts.outputs.major }}
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 40
     steps:
@@ -171,28 +177,11 @@ jobs:
           mkdir -p build/distributions
           cp build/e2e-package/plugin.zip build/distributions/release-candidate-plugin.zip
 
-      - name: Fetch exact maintenance Java selector
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.workflow_sha }}
-          path: .maintenance-source
-          sparse-checkout: .java-version
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-
-      - name: Verify maintenance Java selector source
-        env:
-          MAINTENANCE_SHA: ${{ github.workflow_sha }}
-        run: |
-          set -euo pipefail
-          test "$(git -C .maintenance-source rev-parse HEAD)" = "$MAINTENANCE_SHA"
-          test -s .maintenance-source/.java-version
-
       - name: Setup Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
-          java-version-file: .maintenance-source/.java-version
+          java-version: ${{ needs.java-lts.outputs.major }}
           check-latest: true
 
       - name: Setup Gradle

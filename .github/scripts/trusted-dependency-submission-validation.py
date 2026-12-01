@@ -8,13 +8,14 @@ import re
 import sys
 from pathlib import Path
 
-from toolchain_source_validation import PUBLISHER, classify as classify_source, self_test as source_self_test
+from toolchain_source_validation import PUBLISHER, RESOLVER, RESOLVER_CALL, LTS_OUTPUT, classify as classify_source, self_test as source_self_test
 
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 JOB = re.compile(r"^  ([A-Za-z0-9_-]+):\s*$", re.MULTILINE)
 PIN_ACTIONS = ("actions/checkout", "actions/setup-java", "gradle/actions/dependency-submission")
 RELEVANT_PATHS = frozenset({
     ".java-version",
+    RESOLVER,
     ".github/scripts/toolchain_source_validation.py",
     "build.gradle.kts",
     "settings.gradle.kts",
@@ -111,11 +112,18 @@ def check_contract(production: str, pr_workflow: str) -> None:
     )
     require("persist-credentials: false" in job,
             "PR dependency adapter checkout credentials must not persist")
-    require(production.count("          java-version-file: .java-version\n") == 1
-            and job.count("          java-version-file: .java-version\n") == 1,
-            "publisher and PR adapter must share the exact native selector")
-    require(not re.search(r"(?m)^\s+java-version:", production + job),
-            "numeric Java setup input returned")
+    for source, job_id in ((production, "submitGraph"), (pr_workflow, "dependencySubmissionValidation")):
+        consumer = extract_job(source, job_id)
+        require(source.count(RESOLVER_CALL) == 1
+                and "\njobs:\n" + RESOLVER_CALL in "\n" + source
+                and consumer.count("          java-version: " + LTS_OUTPUT + "\n") == 1
+                and consumer.count("      JAVA_LTS_MAJOR: " + LTS_OUTPUT + "\n") == 1
+                and consumer.count("          check-latest: true\n") == 1
+                and consumer.count("          distribution: zulu\n") == 1
+                and "java-version-file:" not in consumer
+                and re.findall(r"(?m)^    needs: (.+)$", consumer)
+                    == (["java-lts"] if job_id == "submitGraph" else ["[ headEvidence, java-lts ]"]),
+                "publisher and PR adapter must share the exact run-level LTS selector")
     for action in PIN_ACTIONS:
         require(action_pin(production, action) == action_pin(job, action),
                 f"PR adapter {action} pin does not match production publisher")
@@ -269,12 +277,21 @@ def self_test() -> None:
         "          dependency-graph-report-dir: dependency-graph-reports-pr\n"
         "          dependency-graph-continue-on-failure: false\n"
     )
+    prod = prod.replace("jobs:\n", "jobs:\n" + RESOLVER_CALL, 1).replace(
+        "  submitGraph:\n", "  submitGraph:\n    needs: java-lts\n    env:\n      JAVA_LTS_MAJOR: " + LTS_OUTPUT + "\n")
+    pr = pr.replace("jobs:\n", "jobs:\n" + RESOLVER_CALL, 1).replace(
+        "  dependencySubmissionValidation:\n", "  dependencySubmissionValidation:\n    needs: [ headEvidence, java-lts ]\n    env:\n      JAVA_LTS_MAJOR: " + LTS_OUTPUT + "\n")
+    prod, pr = (source.replace("java-version-file: .java-version\n",
+                              "distribution: zulu\n          java-version: " + LTS_OUTPUT + "\n          check-latest: true\n")
+                for source in (prod, pr))
     check_contract(prod, pr)
     for mutated in (
         pr.replace("dependency-graph: generate-and-upload", "dependency-graph: generate-and-submit"),
         pr.replace("contents: read", "contents: write", 1),
         pr.replace("cache-read-only: true", "cache-read-only: false"),
-        pr.replace("java-version-file: .java-version", "java-version: 25"),
+        pr.replace("java-version: " + LTS_OUTPUT, "java-version: 25"),
+        pr.replace("JAVA_LTS_MAJOR: " + LTS_OUTPUT, "JAVA_LTS_MAJOR: 25"),
+        pr.replace("needs: [ headEvidence, java-lts ]", "needs: [ headEvidence ]"),
         pr.replace(FILTER_LINE, "dependency-graph-include-configurations: '.*'"),
         pr.replace(RUNTIME_SCOPE_ENV_LINE, "DEPENDENCY_GRAPH_RUNTIME_INCLUDE_CONFIGURATIONS: '.*'"),
         pr.replace("gradle/actions/dependency-submission@" + "3" * 40,

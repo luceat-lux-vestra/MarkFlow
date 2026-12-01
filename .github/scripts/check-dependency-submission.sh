@@ -29,7 +29,7 @@ assert_contract() {
     "      - 'build.gradle.kts'" \
     "      - 'settings.gradle.kts'" \
     "      - 'gradle.properties'" \
-    "      - '.java-version'" \
+    "      - '.github/workflows/java-lts.yml'" \
     "      - 'gradle/**'" | LC_ALL=C sort)"
   [ "$actual_paths" = "$expected_paths" ] || die "publisher dependency-input paths drifted"
   grep -Fxq 'permissions: {}' "$workflow" || die "workflow default permissions must remain empty"
@@ -95,7 +95,7 @@ python3 .github/scripts/trusted-dependency-submission-validation.py check-contra
   --production "$workflow" \
   --pr-workflow .github/workflows/build.yml
 
-sed '/\.java-version/d' "$workflow" > "$fixtures/missing-java-input.yml"
+sed '\|\.github/workflows/java-lts.yml|d' "$workflow" > "$fixtures/missing-java-input.yml"
 if ( assert_contract "$fixtures/missing-java-input.yml" ) 2>/dev/null; then die "missing Java selector input fixture accepted"; fi
 
 echo "custom Gradle dependency submission contract passed (5 shell negative controls + packaged-runtime validator self-tests)"
