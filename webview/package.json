@@ -12,9 +12,9 @@
     "test:dependency-contract": "node --test tests/renderer-dependency-contract.test.mjs"
   },
   "devDependencies": {
-    "@types/node": "^26.6.6",
+    "@types/node": "^26.6.11",
     "typescript": "~7.0.2",
-    "vite": "^8.3.8"
+    "vite": "^8.4.0"
   },
   "dependencies": {
     "katex": "^0.19.1",
