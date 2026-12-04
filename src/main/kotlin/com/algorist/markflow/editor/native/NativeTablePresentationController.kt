@@ -10,6 +10,8 @@ import com.intellij.openapi.editor.colors.EditorColors
 import com.intellij.openapi.editor.event.EditorMouseEvent
 import com.intellij.openapi.editor.event.EditorMouseEventArea
 import com.intellij.openapi.editor.event.EditorMouseListener
+import com.intellij.openapi.editor.event.VisibleAreaEvent
+import com.intellij.openapi.editor.event.VisibleAreaListener
 import com.intellij.openapi.editor.markup.TextAttributes
 import com.intellij.util.ui.accessibility.ScreenReader
 import java.awt.Color
@@ -18,6 +20,7 @@ import java.awt.Graphics
 import java.awt.Graphics2D
 import java.awt.Rectangle
 import java.awt.event.MouseEvent
+import java.beans.PropertyChangeListener
 import java.util.LinkedHashMap
 import kotlin.math.max
 import kotlin.math.min
@@ -329,6 +332,29 @@ internal class NativeTablePresentationController(
     private var disposed = false
     private var postMouseActivityReconciliation: () -> Unit = {}
 
+    private var lastVisibleAreaWidth = editor.scrollingModel.visibleArea.width
+
+    private val visibleAreaListener = object : VisibleAreaListener {
+        override fun visibleAreaChanged(event: VisibleAreaEvent) {
+            if (disposed || editor.isDisposed) return
+            val visibleWidth = event.newRectangle.width
+            if (visibleWidth == lastVisibleAreaWidth) return
+            lastVisibleAreaWidth = visibleWidth
+            updateOwnedGeometry()
+        }
+    }
+
+    private val fontListener = PropertyChangeListener {
+        ApplicationManager.getApplication().invokeLater { updateOwnedGeometry() }
+    }
+
+    private fun updateOwnedGeometry() {
+        if (disposed || editor.isDisposed) return
+        owned.values.forEach { presentation ->
+            if (presentation.inlay.isValid) presentation.inlay.update()
+        }
+    }
+
     private val mouseListener = object : EditorMouseListener {
         override fun mouseClicked(event: EditorMouseEvent) {
             handleMouseReveal(event)
@@ -338,6 +364,8 @@ internal class NativeTablePresentationController(
     init {
         ApplicationManager.getApplication().assertIsDispatchThread()
         editor.addEditorMouseListener(mouseListener)
+        editor.scrollingModel.addVisibleAreaListener(visibleAreaListener)
+        editor.contentComponent.addPropertyChangeListener("font", fontListener)
     }
 
     internal fun setPostMouseActivityReconciliation(reconciliation: () -> Unit) {
@@ -547,6 +575,8 @@ internal class NativeTablePresentationController(
             return
         }
         editor.removeEditorMouseListener(mouseListener)
+        editor.scrollingModel.removeVisibleAreaListener(visibleAreaListener)
+        editor.contentComponent.removePropertyChangeListener("font", fontListener)
         clearOwned()
         currentModels = emptyList()
         currentPlanIdentity = null
@@ -581,9 +611,15 @@ internal class NativeTableInlayRenderer(
     val firstContentOffset: Int
         get() = model.firstContentOffset
 
-    override fun calcWidthInPixels(inlay: Inlay<*>): Int = dimensions().first
+    private val layoutPolicy = NativePresentationLayoutPolicy(editor)
 
-    override fun calcHeightInPixels(inlay: Inlay<*>): Int = dimensions().second
+    override fun calcWidthInPixels(inlay: Inlay<*>): Int {
+        val chrome = layoutPolicy.tableChrome()
+        return chrome.gridWidth(columnWidths(chrome))
+    }
+
+    override fun calcHeightInPixels(inlay: Inlay<*>): Int =
+        layoutPolicy.tableChrome().gridHeight(model.rows.size)
 
     override fun paint(
         inlay: Inlay<*>,
@@ -597,8 +633,9 @@ internal class NativeTableInlayRenderer(
         val metrics = component.getFontMetrics(normalFont)
         val boldFont = normalFont.deriveFont(Font.BOLD)
         val boldMetrics = component.getFontMetrics(boldFont)
-        val columnWidths = columnWidths(metrics, boldMetrics)
-        val rowHeight = rowHeight(metrics)
+        val chrome = layoutPolicy.tableChrome()
+        val columnWidths = columnWidths(chrome, targetRegion.width)
+        val rowHeight = chrome.rowHeight
         val foreground = textAttributes.foregroundColor ?: editor.colorsScheme.defaultForeground
         val background = textAttributes.backgroundColor ?: editor.colorsScheme.defaultBackground
 
@@ -610,18 +647,19 @@ internal class NativeTableInlayRenderer(
         model.rows.forEach { row ->
             var x = targetRegion.x
             row.cells.forEachIndexed { index, cell ->
-                val width = columnWidths.getOrElse(index) { MIN_COLUMN_WIDTH }
+                val width = columnWidths[index]
                 g2.drawRect(x, y, width, rowHeight)
                 val baseFont = if (row.header) boldFont else normalFont
                 val cellMetrics = if (row.header) boldMetrics else metrics
-                val baseline = y + max(cellMetrics.ascent + 2, (rowHeight + cellMetrics.ascent - cellMetrics.descent) / 2)
-                val contentWidth = max(1, width - CELL_HORIZONTAL_PADDING * 2)
+                val baseline = y + max(cellMetrics.ascent + chrome.baselineInset, (rowHeight + cellMetrics.ascent - cellMetrics.descent) / 2)
+                val contentWidth = chrome.contentWidth(width)
                 val visibleTextWidth = min(runsWidth(cell.displayRuns, baseFont), contentWidth)
                 val startX = alignedTextStartX(
                     cellX = x,
                     cellWidth = width,
                     visibleTextWidth = visibleTextWidth,
                     alignment = model.alignments.getOrElse(index) { NativeTableAlignment.LEFT },
+                    chrome = chrome,
                 )
                 drawRunsClipped(
                     g2 = g2,
@@ -637,36 +675,26 @@ internal class NativeTableInlayRenderer(
         }
     }
 
-    private fun dimensions(): Pair<Int, Int> {
-        val component = editor.contentComponent
-        val metrics = component.getFontMetrics(component.font)
-        val boldMetrics = component.getFontMetrics(component.font.deriveFont(Font.BOLD))
-        val widths = columnWidths(metrics, boldMetrics)
-        val required = widths.sum().coerceAtLeast(MIN_TABLE_WIDTH)
-        val viewport = max(MIN_TABLE_WIDTH, component.visibleRect.width - 16)
-        val width = min(required, viewport.coerceAtLeast(MIN_TABLE_WIDTH))
-        val height = rowHeight(metrics) * model.rows.size.coerceAtLeast(1)
-        return width to height
-    }
-
-    private fun columnWidths(normal: java.awt.FontMetrics, bold: java.awt.FontMetrics): List<Int> {
-        val columns = model.rows.maxOfOrNull { it.cells.size } ?: 1
-        val raw = MutableList(columns) { MIN_COLUMN_WIDTH }
+    internal fun columnWidths(
+        chrome: NativeTableChrome = layoutPolicy.tableChrome(),
+        measuredGridWidth: Int? = null,
+    ): List<Int> {
+        val normalFont = editor.contentComponent.font
+        val boldFont = normalFont.deriveFont(Font.BOLD)
+        val columns = (model.rows.maxOfOrNull { it.cells.size } ?: 1).coerceAtLeast(1)
+        val preferred = MutableList(columns) { chrome.minimumColumnWidth }
         model.rows.forEach { row ->
             row.cells.forEachIndexed { index, cell ->
-                val baseFont = if (row.header) bold.font else normal.font
-                val desired = runsWidth(cell.displayRuns, baseFont) + CELL_HORIZONTAL_PADDING * 2
-                raw[index] = max(raw[index], min(MAX_COLUMN_WIDTH, desired))
+                val baseFont = if (row.header) boldFont else normalFont
+                val desired = runsWidth(cell.displayRuns, baseFont) + chrome.cellPadding * 2
+                preferred[index] = max(preferred[index], min(chrome.maximumColumnWidth, desired))
             }
         }
-        val viewport = max(MIN_TABLE_WIDTH, editor.contentComponent.visibleRect.width - 16)
-        val total = raw.sum()
-        if (total <= viewport || total == 0) return raw
-        val scale = viewport.toDouble() / total.toDouble()
-        return raw.map { width -> max(MIN_COLUMN_WIDTH, (width * scale).toInt()) }
+        val available = measuredGridWidth ?: layoutPolicy.availableContentWidth(chrome.viewportInset) {
+            chrome.gridWidth(preferred)
+        }
+        return chrome.fitColumns(preferred, available)
     }
-
-    private fun rowHeight(metrics: java.awt.FontMetrics): Int = max(editor.lineHeight + 4, metrics.height + 8)
 
     private fun runsWidth(runs: List<NativeTableTextRun>, baseFont: Font): Int =
         runs.sumOf { run ->
@@ -771,15 +799,16 @@ internal class NativeTableInlayRenderer(
         cellWidth: Int,
         visibleTextWidth: Int,
         alignment: NativeTableAlignment,
+        chrome: NativeTableChrome = layoutPolicy.tableChrome(),
     ): Int {
-        val contentWidth = max(1, cellWidth - CELL_HORIZONTAL_PADDING * 2)
+        val contentWidth = chrome.contentWidth(cellWidth)
         val boundedTextWidth = min(max(0, visibleTextWidth), contentWidth)
         return when (alignment) {
-            NativeTableAlignment.LEFT -> cellX + CELL_HORIZONTAL_PADDING
+            NativeTableAlignment.LEFT -> cellX + chrome.cellPadding
             NativeTableAlignment.CENTER ->
-                cellX + CELL_HORIZONTAL_PADDING + (contentWidth - boundedTextWidth) / 2
+                cellX + chrome.cellPadding + (contentWidth - boundedTextWidth) / 2
             NativeTableAlignment.RIGHT ->
-                cellX + cellWidth - CELL_HORIZONTAL_PADDING - boundedTextWidth
+                cellX + cellWidth - chrome.cellPadding - boundedTextWidth
         }
     }
 
@@ -803,10 +832,6 @@ internal class NativeTableInlayRenderer(
     }
 
     companion object {
-        private const val MIN_TABLE_WIDTH = 160
-        private const val MIN_COLUMN_WIDTH = 72
-        private const val MAX_COLUMN_WIDTH = 320
-        private const val CELL_HORIZONTAL_PADDING = 8
         private const val INLINE_CODE_BACKGROUND_ALPHA = 24
     }
 }

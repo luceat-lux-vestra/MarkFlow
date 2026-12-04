@@ -49,6 +49,25 @@ internal class NativePresentationLayoutPolicy(
         )
     }
 
+    fun tableChrome(): NativeTableChrome {
+        val component = editor.contentComponent
+        val normal = component.getFontMetrics(component.font)
+        val bold = component.getFontMetrics(component.font.deriveFont(java.awt.Font.BOLD))
+        val gutter = typographicGutter()
+        val compact = compactInset()
+        val referenceGlyphWidth = max(1, max(normal.charWidth('0'), bold.charWidth('0')))
+        return NativeTableChrome(
+            viewportInset = gutter,
+            cellPadding = gutter,
+            baselineInset = compact,
+            rowHeight = max(editor.lineHeight, max(normal.height, bold.height)) + compact * 2,
+            // Single-line cell readability policy: 8 to 40 reference glyphs plus padding.
+            // These are typographic content bounds, not device pixels or resource ceilings.
+            minimumColumnWidth = referenceGlyphWidth * 8 + gutter * 2,
+            maximumColumnWidth = referenceGlyphWidth * 40 + gutter * 2,
+        )
+    }
+
     fun availableContentWidth(
         horizontalInset: Int,
         intrinsicWidth: () -> Int,
@@ -81,6 +100,54 @@ internal data class NativeCodeBlockChrome(
 
     fun intrinsicWidth(contentWidth: Int): Int =
         max(1, contentWidth) + (outerMargin + horizontalPadding) * 2
+}
+
+/** Live table chrome. Grid rectangles share a one-pixel inclusive outer edge. */
+internal data class NativeTableChrome(
+    val viewportInset: Int,
+    val cellPadding: Int,
+    val baselineInset: Int,
+    val rowHeight: Int,
+    val minimumColumnWidth: Int,
+    val maximumColumnWidth: Int,
+) {
+    fun contentWidth(columnWidth: Int): Int = max(1, columnWidth - cellPadding * 2)
+
+    fun gridWidth(columnWidths: List<Int>): Int = columnWidths.sum() + 1
+
+    fun gridHeight(rowCount: Int): Int = rowHeight * max(1, rowCount) + 1
+
+    fun fitColumns(preferredWidths: List<Int>, availableGridWidth: Int): List<Int> =
+        fitNativeTableColumns(preferredWidths, minimumColumnWidth, max(1, availableGridWidth - 1))
+}
+
+/**
+ * Shrink only the flexible space above the readability floor. If the viewport cannot hold
+ * all floors, the grid deliberately overflows horizontally; its inlay reports that full width.
+ * Cumulative integer allocation distributes rounding without exceeding the available budget.
+ */
+internal fun fitNativeTableColumns(
+    preferredWidths: List<Int>,
+    minimumColumnWidth: Int,
+    availableWidth: Int,
+): List<Int> {
+    require(minimumColumnWidth > 0 && availableWidth > 0)
+    require(preferredWidths.all { it >= minimumColumnWidth })
+    val total = preferredWidths.sumOf { it.toLong() }
+    if (total <= availableWidth) return preferredWidths
+    val floorTotal = minimumColumnWidth.toLong() * preferredWidths.size
+    if (floorTotal >= availableWidth) return List(preferredWidths.size) { minimumColumnWidth }
+    val flexible = total - floorTotal
+    val budget = availableWidth - floorTotal
+    var cumulative = 0L
+    var allocated = 0L
+    return preferredWidths.map { preferred ->
+        cumulative += preferred - minimumColumnWidth
+        val nextAllocated = cumulative * budget / flexible
+        val width = minimumColumnWidth + (nextAllocated - allocated).toInt()
+        allocated = nextAllocated
+        width
+    }
 }
 
 internal fun resolveNativePresentationWidth(
