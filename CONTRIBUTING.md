@@ -5,7 +5,7 @@ MarkFlow is maintained under a proof-obligation review discipline. Public visibi
 ## Before changing code
 
 - Search existing issues and pull requests first.
-- Read `AGENTS.md`, `docs/architecture/README.md`, and the focused subsystem/Task documentation.
+- Read `AGENTS.md`, the local [EG-AI-001 execution policy](docs/engineering/agent-execution-policy.md), [agent recovery](docs/engineering/agent-recovery.md), `docs/architecture/README.md`, and the focused subsystem/Task documentation.
 - Treat the #78 product contract and accepted ADR 0001/0002 as architectural/product authority. Completed #79–#84 Tracks, #141, and #143–#156 are acceptance/migration provenance; they do not represent an active Leap backlog.
 - Production editing is native IntelliJ `Document`/`Editor` authority with source-neutral derived presentation. The deleted browser editor, host↔web sync, source revisions, browser pool, editor loopback realm and editor JCEF lifecycle must not be restored as compatibility machinery.
 - Mermaid/KaTeX are retained product renderer capabilities. Do not delete/rewrite them merely because their current editor adapter is superseded.
@@ -33,7 +33,7 @@ Research, experiment, migration, and other temporary workflows should stay off p
 
 Historical Actions runs/artifacts are not automatically evidence. Preserve them when a concrete issue, PR, R2A campaign, security/release decision, benchmark, or migration record consumes them as immutable proof. Orphaned temporary/research/one-off history with no such consumer may be deleted after exact workflow-ID/path/run-count validation; never delete evidence-bearing history solely for sidebar cosmetics. Old run history is not a reason to keep or recreate obsolete workflow source.
 
-Any HEAD change invalidates a prior PASS/evidence.
+Any HEAD change invalidates the prior review PASS and prior exact-HEAD proof as approval of the new HEAD. The existing #467 replacement-evidence protocol is limited to explicitly verified product evidence and current-head hardening proof; it does not replace review of the new HEAD.
 
 Recommended branch names:
 
@@ -70,7 +70,7 @@ Run the checks relevant to the change. For a normal code change, the expected ba
 ./gradlew testWebviewSource
 ```
 
-The web validation remains required because #155 proved a retained renderer-only TypeScript/Vite/Node consumer after browser-editor purge. Gradle provisions the exact Node version pinned in `.nvmrc`; a globally installed `node`/`npm` is not a build prerequisite. Do not interpret retained web tooling as editor authority.
+The web validation remains required because #155 proved a retained renderer-only TypeScript/Vite/Node consumer after browser-editor purge. Gradle resolves the newest LTS from the `.nvmrc` channel selector `lts/*`, then provisions and verifies the exact official Node distribution. Exact offline reproduction uses the previously resolved version under [the dependency lifecycle](docs/engineering/dependency-toolchain-lifecycle.md); a globally installed `node`/`npm` is not a build prerequisite. Do not interpret retained web tooling as editor authority.
 
 The committed IntelliJ run configurations intentionally keep local build and real-IDE acceptance separate:
 
@@ -86,7 +86,7 @@ Do not claim a check was run if it was not. Native editor/projection changes req
 
 ## Review standard
 
-CI green is necessary but not sufficient. `UNKNOWN`, `UNVERIFIED`, and insufficient evidence are FAIL.
+CI green is necessary but not sufficient. Material `UNKNOWN`, `UNVERIFIED`, or insufficient evidence blocks the dependent decision; preserve the actual evidence status.
 
 Review the exact final HEAD for functional correctness, source fidelity/native IntelliJ semantics, architecture/ownership, migration deletion criteria, lifecycle/stale-work/resource bounds, renderer continuity, error handling/diagnostics, trust boundaries, compatibility, performance evidence, complexity/dead code, failure/recovery/edge/adversarial coverage, scope, and documentation consistency.
 

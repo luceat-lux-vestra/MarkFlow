@@ -15,6 +15,7 @@ If the architecture contract is unknown, create a spike or ADR issue instead of 
 
 ## Implementation
 
+- Follow the repository-local [EG-AI-001 execution policy](agent-execution-policy.md) and [agent recovery](agent-recovery.md) for authorization, bounded phases, checkpoints and CI observation; this document owns domain-specific readiness and review criteria, not a competing generic lifecycle.
 - Branch from current `main`.
 - One independently reviewable purpose per PR.
 - Do not preserve bootstrap implementation solely to reduce diff size.
