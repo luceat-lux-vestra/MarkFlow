@@ -51,13 +51,7 @@ explicitly recorded as required absent. Any remaining or newly introduced live
 event policy therefore requires a reviewed policy change rather than being
 silently accepted.
 
-The main ruleset requires one GitHub Actions context: `Merge Gate`. The
-checked-in policy separately declares the seven authoritative internal
-components—`Build`, `Test`, `Inspect code`, `Verify plugin`,
-`PR Metadata Safety`, `Dependency submission PR validation`, and `Dependency Review`. They execute in the same
-workflow dependency graph. The dependency-submission component executes fresh on every merge-gate run (while its expensive Gradle runtime is selectively scoped to relevant PR changes), and the aggregate job uses `always()` and fails unless
-every component result is exactly `success`; a failed, cancelled, skipped, or
-missing component is therefore not treated as PASS.
+The main ruleset requires one GitHub Actions context: `Merge Gate`. The canonical `.github/merge-gate-policy.json` and actual `.github/workflows/build.yml` own the required `Merge Gate` graph. Trusted Head validation evidence, PR Metadata Safety and Dependency submission PR validation must succeed. Build, Test, Inspect code, Verify plugin and Dependency Review must succeed in ordinary validation; only the existing explicitly verified #467 replacement-evidence path permits their scoped skip with exact prior evidence identity and current-head hardening proof. Native Runtime Evidence and Starter Driver E2E must succeed when their trusted routes require them and be skipped when non-applicable under the existing gate. Do not interpret a skipped product check or historical evidence as current product runtime proof. The aggregate uses `always()` and fails closed on missing, cancelled, failed or incorrectly skipped required evidence. Native strict base freshness is disabled in the current canonical policy; this does not waive current-composition proof. Privileged live readback remains separate from credential-less CI.
 
 
 ## Pull-request scope

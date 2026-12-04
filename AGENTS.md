@@ -8,7 +8,7 @@ The accepted Leap architecture is **IntelliJ-native authoritative editing with i
 
 ## Required reading
 
-For non-trivial work, read in this order:
+For non-trivial work, first read and apply the local [EG-AI-001 execution policy](docs/engineering/agent-execution-policy.md) and [agent recovery](docs/engineering/agent-recovery.md). They own the shared authorization, bounded work-unit, checkpoint and CI-observation lifecycle; this file owns MarkFlow domain obligations. Then read in this order:
 
 1. `README.md` for current shipped/runtime behavior and project status;
 2. `docs/architecture/README.md` for architecture authority and accepted target invariants;
@@ -26,9 +26,9 @@ Trusted CodeQL `init` / `analyze` pin changes are pre-merge exercised inside the
 
 **Mandatory pre-merge branch-history cleanup:** inspect the work-branch commit history against the current merge-base and review the complete final diff. Before final CI and review, consolidate/remove transient experiment, fixup, checkpoint, and superseded commits into a small coherent, reviewable history; if no rewrite is necessary, explicitly record that the history was inspected and why it is already clean. GitHub Squash Merge does **not** replace this step. A rewritten branch HEAD invalidates earlier exact-HEAD evidence and requires fresh CI/review of the rewritten SHA; update branch refs safely (never rewrite merged `main`).
 
-A review PASS belongs only to the exact reviewed PR HEAD SHA. Any new commit invalidates the PASS and its evidence. Before merge re-read fresh `main`, merge-base, ruleset, exact HEAD, required checks, and review threads. Merge only with squash and `expected_head_sha=<reviewed SHA>`, then verify the resulting `main` SHA/tree/signature and post-main checks before closing the linked Task.
+A review PASS belongs only to the exact reviewed PR HEAD SHA. Any new commit invalidates that review and prior HEAD-specific proof as authorization for the new HEAD. The existing #467 replacement-evidence protocol may carry narrowly scoped product evidence only through the current-head gate's explicit provenance and hardening proof; it never carries forward the old review PASS. Before merge re-read fresh `main`, merge-base, ruleset, exact HEAD, required checks, and review threads. Merge only with squash and `expected_head_sha=<reviewed SHA>`, then verify the resulting `main` SHA/tree/signature and post-main checks before closing the linked Task.
 
-`UNKNOWN`, `UNVERIFIED`, and insufficient evidence are FAIL.
+Material `UNKNOWN`, `UNVERIFIED`, or insufficient evidence blocks the dependent decision; record the actual evidence status, not a fabricated test FAIL. Native base freshness is non-strict under the current checked-in merge-gate policy and live ruleset; exact current-composition and semantic-interaction proof remains mandatory.
 
 ## Accepted architecture contracts
 
@@ -156,16 +156,6 @@ evidence procedure, Qodana/Plugin Verifier configuration, workflow/policy, or
 another premise of the exact-HEAD proof, invalidate the affected evidence and
 re-run the relevant validation on the new exact final PR HEAD.
 
-## Crash-recoverable agent work
-
-For non-trivial repository work that may span sessions, follow `docs/engineering/agent-recovery.md`.
-
-GitHub Issue/branch/commit/PR/check/review/merge state is authoritative for execution recovery. The Issue checkpoint is a compact resume hint only. At session start, discover any existing production PR first, fresh-read authoritative state, reconcile the checkpoint, and derive one safe next action before mutating.
-
-After a material external mutation, verify the resulting GitHub postcondition before advancing the checkpoint. If a response or session is lost, never blindly repeat the mutation merely because the checkpoint is behind. Re-read and classify the result as matching, stale-but-reconcilable, retryable-absent, conflicting, or `UNKNOWN`.
-
-Checkpoint updates must not move the production PR HEAD. Any actual HEAD movement still invalidates prior exact-HEAD evidence under the normal merge gate.
-
 ## Strict merge gate
 
 Review the exact final PR HEAD for:
@@ -188,7 +178,7 @@ A PASS is valid only for the reviewed HEAD SHA. Any HEAD movement invalidates it
 
 ## Work discipline
 
-- Keep each PR to one coherent independently reviewable purpose.
+- Keep each PR to one coherent independently reviewable purpose. Independent owners reconcile their own refs and evidence; do not mutate another owner's work or infer independence merely from disjoint paths. The local execution policy replaces the former repository-wide one-active-PR procedure; live enforcement and product evidence remain binding.
 - Preserve unrelated user changes.
 - The #141/#143–#156 migration graph is closed. Do not revive or bundle its completed cutover/purge phases into new work; keep each new change focused on its current contract and evidence.
 - Do not claim benchmark, compatibility, security, leak, lifecycle or runtime evidence that was not actually demonstrated.

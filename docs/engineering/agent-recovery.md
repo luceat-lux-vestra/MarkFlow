@@ -1,367 +1,220 @@
 # Crash-Recoverable Agent Work
 
-This document defines how an agent resumes non-trivial MarkFlow repository work after a session, connection, harness, or process interruption.
+This document defines repository-operation recovery after an agent session, connection, harness, or process interruption in `luceat-lux-vestra/MarkFlow`.
 
-It governs repository-operation recovery. It does not change MarkFlow runtime/product crash-recovery semantics.
+It implements the durable state protocol of [EG-AI-001](agent-execution-policy.md) without replacing MarkFlow product, review, CI, security, release or native merge obligations. It governs repository operations, not product/runtime crash recovery. The closed #326 pilot remains historical provenance, not a parallel execution authority.
 
-## Goal
+## Authority
 
-A fresh agent session must be able to determine the exact safe continuation point from durable MarkFlow/GitHub state without depending on prior chat memory or a hand-written handoff.
+For execution recovery, distinguish normative authority from descriptive facts.
+User authorization, applicable repository policy and enforceable obligations
+bound permitted actions; live GitHub state establishes what actually happened.
+Neither can substitute for the other. For descriptive recovery, prefer current
+GitHub execution state over the owning Issue checkpoint, portfolio/project
+metadata, and session/conversation memory, in that order. Reconcile apparent
+conflicts before dependent mutation.
 
-The protocol is intentionally small:
+GitHub is authoritative for Issues, refs, commit SHAs, pull requests, checks/workflows, reviews/threads, merge state, and default branches. Portfolio rows and checkpoints are coordination hints, not substitutes for fresh target-repository reads.
 
-```text
-durable policy
-  + compact checkpoint
-  + authoritative GitHub state
-  + reconciliation
-  = safe resume
-```
+## Durable checkpoint
 
-Documentation alone is insufficient for a lost-response window. A checkpoint may say what the agent last proved, but GitHub must be re-read to establish whether an external mutation actually committed.
-
-## Authority hierarchy
-
-For execution recovery, use this order:
-
-1. current GitHub execution state;
-2. current repository policy/documentation;
-3. the active Issue checkpoint;
-4. conversation/session memory.
-
-GitHub owns observable execution truth for:
-
-- Issue state and comments;
-- branches and refs;
-- commit SHAs;
-- pull requests;
-- workflow/check results;
-- reviews and review threads;
-- merge state;
-- default-branch state.
-
-The checkpoint is a resume hint. It never overrides current GitHub state.
-
-Conversation memory can accelerate discovery but is never proof of current state.
-
-## One active production PR
-
-Existing MarkFlow work discipline remains authoritative.
-
-Before starting new non-trivial work:
-
-1. fresh-read open pull requests;
-2. if an active production PR exists, recover and finish that PR before creating another;
-3. only start a new work unit when no existing production PR owns the active work.
-
-A checkpoint never authorizes parallel production work.
-
-## Durable work anchor
-
-Use the owning GitHub Issue as the durable work anchor.
-
-For recoverable agent work, maintain exactly one mutable checkpoint comment containing this marker:
+For recoverable work, maintain one mutable owning-Issue comment marked:
 
 ```text
 <!-- agent-resume-checkpoint:v1 -->
 ```
 
-Do not store the mutable checkpoint in a production branch file. Updating such a file would move HEAD and would invalidate exact-HEAD review/CI evidence.
-
-## Checkpoint schema
-
-Use this compact shape:
+Use the following semantic fields for each work item. Markdown or structured
+YAML is acceptable if the same information is explicit and unambiguous;
+when a repository has a machine consumer, use its documented encoding. This
+YAML is illustrative, not a second mandatory serialization format:
 
 ```yaml
 schema: agent-resume/v1
 repository: luceat-lux-vestra/MarkFlow
 work_item: <issue-number>
 work_unit: <stable-logical-id>
-
-phase: selected | implementation-durable | pr-open | validating | merge-ready | merged | housekeeping | done
-
+phase: <current lifecycle phase or documented repository-specific extension>
+status: <current work state and per-obligation evidence judgments>
+completed: <concise verified outcomes or links>
+blockers: <specific outstanding obligations and owners, or none>
 branch: <branch-or-null>
 pr: <pr-number-or-null>
-
 expected:
   branch_head: <sha-or-null>
   pr_head: <sha-or-null>
-  base: main
-
+  base: <actual target branch or null>
+  base_head: <observed base SHA or null>
 last_verified:
   at: <timestamp>
   authority: github
-
-next_safe_action: <short-semantic-action>
-
+next_safe_work_unit: <scope, evidence obligations and stop condition>
 last_mutation:
   kind: <operation-or-none>
   outcome: verified | unknown | none
-
-stop_condition: one-production-pr-plus-housekeeping
+stop_condition: <governance-policy stop condition>
 ```
 
-The checkpoint records identity and the last durable boundary. It should not duplicate volatile CI/check state.
+The semantic minimum is owner/work item, current unit/phase, relevant refs and
+exact provenance, verified outcomes, present evidence status/blockers, last
+mutation and authoritative read-back when relevant, next safe unit and STOP
+condition. Use `PASS`, `FAIL`, `PENDING`, `UNVERIFIED`, `BLOCKED`, `NOT STARTED`
+per obligation; `N/A` requires explicit scoped justification and is not PASS.
+Use EG-AI-001's distinct adoption lifecycle for rollout reporting. A local
+work item without GitHub uses the same semantic minimum in its durable local
+authority, with nonapplicable GitHub fields omitted or null.
 
-Do not use model IDs, chat IDs, hidden reasoning, or local process IDs as durable foreign keys.
+Do not commit the mutable checkpoint into a production branch. The checkpoint may summarize the **current** CI or portfolio judgment needed to resume safely, but it is never an authoritative mirror of those systems. Fresh-read GitHub and the applicable authority before any decision that depends on it.
 
-## Checkpoint boundaries
+Checkpoint updates must not move the production PR HEAD. Deliberately stale checkpoints are test-only.
 
-Update the checkpoint only after a durable postcondition has been verified.
+Do not intentionally leave checkpoints stale during normal work. Staleness is a recovery condition caused by interruption, lost response, concurrent movement, or failed checkpoint write.
 
-Useful boundaries are:
+### Rolling-checkpoint comment discipline
 
-1. work item selected;
-2. implementation reaches a durable candidate commit/ref;
-3. PR existence is verified;
-4. final candidate HEAD is established;
-5. merge result is verified;
-6. post-merge housekeeping is verified;
-7. work unit is done.
+For each persistent owning work item, maintain **one canonical mutable rolling-checkpoint comment** when durable recovery is required, across all its work units. The marker `<!-- agent-resume-checkpoint:v1 -->` identifies that canonical comment.
 
-Do not checkpoint every tool call.
+The rolling checkpoint is a **latest-state snapshot, not an append-only log**.
+Each edit replaces obsolete or superseded state. Keep completed work only as
+concise results needed to understand the current situation; keep the current
+state, blockers, next safe work unit, and stop condition. Do not retain old
+`Step N`, prior CI snapshots, superseded HEAD states, or turn-by-turn progress
+merely for chronology. Use Git commits, PR history, Issue events, review records,
+and other independently durable evidence for history.
 
-If a mutation succeeds but the checkpoint update does not happen, leave the checkpoint stale. Recovery must detect and reconcile that condition rather than assuming the mutation failed.
+Before writing any checkpoint or progress status to an Issue:
 
-## Session-start protocol
+1. fresh-read the Issue comments;
+2. locate the canonical marker or reconcile an existing unmarked checkpoint for the same owning work item into the single canonical record;
+3. if exactly one canonical checkpoint exists, **edit that comment in place**;
+4. if none exists, create exactly one marked checkpoint only when the work unit actually needs a durable resume record;
+5. if multiple checkpoint comments already exist, **do not create another**. Reconcile the existing duplicates first and select one canonical mutable checkpoint.
 
-A fresh agent session must perform these steps before mutating an interrupted work unit:
+The following are checkpoint state and **must not create a new top-level Issue comment**: session/turn handoff, plan/status snapshot, phase change, candidate HEAD, CI progress/result summary, next safe work unit, merge-readiness state, housekeeping status, or any `Durable checkpoint` / `Rolling Checkpoint` equivalent. Update the canonical rolling checkpoint instead, replacing stale content rather than appending another historical section.
+
+A new top-level comment is allowed only when it is **not checkpoint state** and has independent durable value, such as a user/human decision, review discussion, immutable external evidence that must retain its own permalink, or a repository-specific record explicitly required by policy. Never delete or rewrite user-authored comments, human decisions, review discussion, or immutable evidence merely to enforce the rolling-checkpoint rule.
+
+Checkpoint scope follows work ownership: keep volatile execution state on the owning Issue. Parent/portfolio/tracker Issues may link or summarize the owning work item, but must not receive duplicate long-form checkpoint snapshots for the same state.
+
+This rule is session-independent. A new chat, agent process, reconnect, resume, or model invocation does **not** justify a new checkpoint comment. Reuse the existing canonical comment ID across sessions and work units until the owning work item is done.
+
+Use one designated writer. Where supported, use a lock/lease or version-checked atomic update and confirm the prior revision. On concurrent or uncertain writes, reread authority, reconcile and STOP; never use last-writer-wins or create a duplicate marker to bypass a conflict.
+
+## Resume protocol
+
+Before mutation:
 
 ```text
-1. read AGENTS.md and this document
-2. fresh-read open production PRs
-3. identify the active Issue and checkpoint
-4. fresh-read Issue / branch / PR / HEAD / base
-5. read checks, reviews and threads when they affect the next decision
-6. compare checkpoint expectation with current GitHub state
-7. classify the relationship
-8. derive exactly one safe next action
-9. mutate only after the required preconditions are proven
+read AGENTS.md and repository-local policy
+-> discover open production PRs
+-> identify owning Issue/checkpoint
+-> fresh-read target branch/PR/HEAD/base
+-> read checks/reviews when decision-relevant
+-> compare checkpoint/portfolio hints with GitHub
+-> classify
+-> derive exactly one safe next work unit and its stop condition
 ```
 
-Use one of these classifications:
+Classify as `MATCH`, `CHECKPOINT_STALE_BUT_RECONCILABLE`, `EXTERNAL_STATE_MISSING_RETRYABLE`, `CONFLICT`, or `UNKNOWN`.
 
-### MATCH
-
-Checkpoint identities and current GitHub state agree.
-
-Continue from `next_safe_action` after rechecking any volatile preconditions.
-
-### CHECKPOINT_STALE_BUT_RECONCILABLE
-
-GitHub is ahead of the checkpoint, but the newer state is uniquely attributable to the same work unit.
-
-Examples:
-- checkpoint says no PR, but exactly one PR exists for the checkpoint branch;
-- checkpoint records HEAD A, but the same branch/PR is now HEAD B and the change can be attributed to the active work.
-
-Do not replay the already-completed mutation. Reconcile the checkpoint only after the newer state is verified.
-
-Any HEAD movement invalidates prior exact-HEAD evidence unless current repository policy explicitly permits reuse for the same exact SHA and producer.
-
-### EXTERNAL_STATE_MISSING_RETRYABLE
-
-The checkpoint expected an object/mutation, current authority proves it is absent, and retry preconditions remain valid.
-
-Retry only after proving absence and duplicate safety.
-
-### CONFLICT
-
-Current state is valid but not safely attributable to the checkpointed work unit.
-
-Examples:
-- unexpected branch movement by another actor;
-- multiple plausible PRs;
-- base/ownership changed;
-- concurrent work violates the one-PR rule.
-
-Stop mutation until ownership is reconciled.
-
-### UNKNOWN
-
-Required authority cannot be read or available evidence cannot establish the safe state.
-
-`UNKNOWN / UNVERIFIED / INSUFFICIENT EVIDENCE = FAIL`.
+Material `UNKNOWN`, `UNVERIFIED` or insufficient evidence blocks the dependent
+governance or repository mutation; it is not a proven test `FAIL`. Record the
+actual evidence status. STOP allows bounded diagnostic reads and truthful
+checkpoint persistence/read-back, not another CI observation or dependent
+mutation. Distinguish a successful intentional negative control from an
+unexpected failure.
 
 ## Mutation protocol
 
-Every material external mutation follows:
+A selected work unit may contain multiple material external mutations. Every
+such mutation still follows:
 
 ```text
 fresh precondition read
-  -> bounded mutation
-  -> authoritative read-back
-  -> classify postcondition
-  -> checkpoint only after verified postcondition
+-> bounded mutation
+-> authoritative read-back
+-> classify postcondition
+-> advance checkpoint only after verified durable postcondition
+-> continue only while still inside the selected work-unit scope
 ```
 
-The tool/API response is useful evidence but is not the sole completion proof where a lost-response window matters.
+A verified internal mutation does **not** by itself force an authorization
+STOP. Continue through the coherent work unit until its declared stop
+condition, or until a pending/conflicting/materially unknown/failed boundary
+requires fail-closed termination of dependent actions. Bounded reconciliation
+of an uncertain non-CI mutation may inspect its authoritative postcondition;
+if unresolved, stop without blind replay. Checkpoint persistence and read-back
+are part of stopping safely, not permission to advance the work item.
 
-### Create operations
+For implementation/remediation units, apply EG-AI-001's comprehensive
+audit and replacement-first design. Replace or remove superseded
+implementations, configuration and rules together; do not retain them merely
+for compatibility. A changed desired-state contract must be authorized and
+verified, not inferred from the old implementation.
 
-For branch/PR/issue-like creation:
+If a response/session is lost, never replay a mutation only because the
+checkpoint is behind. Re-read authority first.
 
-- use a stable deterministic identity where possible;
-- on resume, search/read current authority before retrying;
-- never create a second object solely because the checkpoint did not advance.
+A stale portfolio field never authorizes work. Independent repository owners reconcile their own work and evidence; no permission to change another owner follows from this policy.
 
-For this repository, the work Issue and deterministic branch name normally provide enough identity to recover a PR.
+## Exact-HEAD and concurrent work
 
-### Push/commit/ref movement
+Current PR HEAD is authoritative. Any HEAD movement invalidates prior HEAD-specific PASS as evidence approving the new HEAD. MarkFlow's existing #467 replacement-evidence path can carry only its narrowly verified product claims through the current-head gate and required current-head hardening proof; metadata-only replay is exact-SHA scoped. Neither carries an old review PASS or turns old product evidence into new runtime execution evidence. Never generalize these mechanisms to arbitrary HEAD movement. Mandatory pre-merge branch-history cleanup and exact-current-composition review under AGENTS.md and development-process.md remain binding. Use guarded squash with the reviewed expected HEAD, PR_TITLE/BLANK semantics (no custom commit body), then verify merged tree, signature, applicable post-main evidence and linked issue/housekeeping.
 
-After ref movement:
+If another actor changes a branch, PR, base, issue ownership, or portfolio field, do not use last-write-wins reasoning. Reconcile ownership or fail closed.
 
-- fresh-read the branch/ref;
-- record the verified SHA at the next checkpoint boundary;
-- if later HEAD differs, treat old HEAD-specific evidence as stale.
+## Same-HEAD evidence after base advancement
 
-### Merge
+**Scope and precedence.** This repository's `.github/merge-gate-policy.json` declares `strict_required_status_checks_policy: false`; the live main ruleset requires the GitHub Actions Merge Gate without forced base freshness. Fresh-read both at merge time. This standard is fail-closed and does not bypass any live requirement. A passing old composition is not proof of the new composition; unchanged HEAD alone does not establish independence. Do not change the ruleset or workflow merely to reuse evidence.
 
-Before merge:
+### Classify the movement first
 
-- re-read exact PR HEAD;
-- satisfy the normal strict merge gate;
-- pin the expected reviewed SHA.
+1. Fresh-read the owning Issue/checkpoint, PR HEAD SHA, base SHA, mergeability, required-check identities and conclusions, applicable repository rules, and relevant base/PR changes. Record old and new base SHAs and the unchanged PR HEAD.
+2. **PR HEAD moved:** do not reuse prior HEAD-specific CI/review evidence as proof for the new HEAD. Validate the new exact HEAD or equivalent proof only where the target explicitly permits it.
+3. **PR HEAD unchanged; base unchanged:** follow the ordinary exact-HEAD gates.
+4. **PR HEAD unchanged; base advanced:** assess whether existing evidence is scoped to that immutable HEAD, an old synthetic merge commit, or a specific old base/merge-result pair. Check semantic interaction and enforcement requirements below. No automatic branch update or rerun solely because the base SHA changed.
+5. **State incomplete or materially UNKNOWN:** do not authorize merge from the old evidence; refresh authoritative state and revalidate as required.
 
-After merge:
+### Conditions for reusing evidence
 
-- re-read the PR and prove it is merged;
-- verify the resulting commit/tree is on `main`;
-- verify required post-main checks/state;
-- only then checkpoint `merged`.
+Reuse prior CI evidence for merge judgment **only if every condition is demonstrated**, not merely assumed:
 
-If the merge request response is lost, do not issue another merge blindly. Re-read the PR and `main` first.
+- The current PR HEAD SHA is identical to the SHA that the successful, completed, required checks actually validated; no relevant HEAD movement or replacement occurred.
+- All currently required checks/reviews and their expected provenance are satisfied under the target repository's current rules. A passing check on a stale synthetic merge SHA is **not** automatically an exact-HEAD check, and HEAD-scoped success does not prove a new merge result.
+- GitHub's current mergeability is resolved and confirms no actual merge conflict; temporary `UNKNOWN`/pending computations may receive a bounded non-CI reconciliation read when needed; if unresolved, STOP rather than treating them as permanent conflict or permission to merge.
+- Review of the base delta against the PR delta establishes **no material semantic interaction** affecting the proof: source, tests, configuration, transitive dependencies, toolchain, generated artifacts, APIs, runtime behavior and other contracts are considered. Different filenames or a green badge alone are insufficient.
+- No policy or gate requires up-to-date branch state, fresh merge-result validation, a merge queue, or checks tied to the newly composed tree. The actual GitHub merge action must still pass all enforced rules at execution time.
+- The evidence being reused is appropriate for the precise claim: HEAD-only tests can support unchanged-HEAD claims, but prior `pull_request` synthetic-merge runs (including `refs/pull/*/merge`) may prove only the **old** base+HEAD composition. Do not relabel their result as proof of the new composition.
 
-## Failure model
+If all conditions hold, the agent may use the existing evidence in its merge-ready assessment without mechanically updating/rebasing the branch or rerunning CI. This is **permission to consider evidence**, not permission to bypass mandatory checks or skip the recorded merge judgment and post-mutation read-back within the authorized final review/merge unit.
 
-### Read-only interruption
+### Mandatory revalidation triggers
 
-No external mutation needs recovery. Fresh-read and continue.
+Revalidate the new HEAD and/or current synthetic merge result as required whenever:
 
-### Local-only work loss
+- PR HEAD changes, including branch update/rebase, conflict resolution, regeneration or a bot push;
+- base and PR touch overlapping source/config/generated files, or their semantics interact despite distinct paths;
+- manifest/lockfile/transitive dependency, feature graph, compiler/toolchain, workflow/build configuration, code generation, test fixture, API/protocol/schema/migration, or runtime-contract changes can affect the proof;
+- required evidence is merge-result/base-specific, stale or insufficient for the current composition;
+- branch protection/rulesets require latest-base validation, the required-check set changed, or the target uses a merge queue that must validate a queued merge group;
+- actual merge conflict exists, or material conflict/interaction/mergeability status remains `UNKNOWN` after authoritative refresh.
 
-Uncommitted/unpushed edits are not recoverable from GitHub.
+Do not solve the last condition by asserting independence. Refresh, analyze, or fail closed; only update/rebase and run new CI as the target's policy and evidence require.
 
-For long implementation work, create logical candidate commits often enough to bound loss. Do not claim recovery of ephemeral edits that do not exist durably.
+### Illustrative cases (not automatic approvals)
 
-### Lost response after remote mutation
+- **Independent documentation vs product change:** disjoint paths are only a starting point. Review whether changed policy affects the other PR's validation, review or release obligations; each owner reconciles its own exact composition and evidence.
+- **Dependency interaction:** base changes `Cargo.toml` while PR changes `Cargo.lock` (or another manifest/lockfile/transitive combination). Different paths do not establish independence; resolve the dependency graph and validate the new composition.
+- **Merge-result check:** an old successful synthetic merge SHA is not evidence that the newly composed tree passed. Obtain the current required merge-result/merge-queue proof before merge.
 
-This is the primary target failure.
+### Required audit trail
 
-The next session must infer outcome from authoritative state, not from the stale checkpoint.
+At the merge-judgment checkpoint, record: PR number; unchanged HEAD; old/new base SHAs; required-check SHA/event/provenance and outcome; mergeability; inspected base and PR deltas; semantic-independence rationale; target rules; any revalidation performed; and the resulting `REUSE`, `REVALIDATE`, or `BLOCKED_UNKNOWN` decision. Avoid claiming a policy exemption on the basis of missing information.
 
-### Stale checkpoint / HEAD movement
+Repository-local policy is authoritative for MarkFlow. Record exact adoption provenance; parent EG #26 is coordination only, not execution authority.
 
-Current branch/PR HEAD wins.
+## Completion and privacy
 
-Establish why it moved. If ownership is clear, reconcile and invalidate stale evidence. If ownership is unclear, classify `CONFLICT` or `UNKNOWN`.
+A work **item or rollout campaign** is complete only after its required default-branch/post-merge verification and governance/portfolio housekeeping are complete. Report source adoption, runtime instruction loading, mechanical enforcement and acceptance separately; transferred residual work does not become PASS or remove a campaign acceptance obligation. A work unit may intentionally include multiple verified lifecycle substeps when they form one predeclared coherent phase; it stops at that unit's declared boundary or earlier on a pending/conflicting/materially unknown/failed state. Completing one target does not authorize starting implementation in the next target unless that broader scope was explicitly selected.
 
-### Concurrent actor
-
-Do not apply last-write-wins reasoning. Fresh-read and prove that the active work unit still owns the state before mutation.
-
-### Partial multi-step work
-
-Prefer sequences whose intermediate states are discoverable.
-
-On resume:
-- recover existing objects;
-- complete only missing steps;
-- do not duplicate already-completed mutations.
-
-### Asynchronous CI/review transition
-
-Do not mirror volatile CI state in the checkpoint.
-
-When CI/review matters, read current results for the current exact HEAD.
-
-### Authority unavailable
-
-Fail closed for decisions that depend on unavailable state.
-
-### Missing/corrupt checkpoint
-
-The checkpoint is not a single point of truth.
-
-Reconstruct from Issue, deterministic branch, PR, and GitHub state when there is one unambiguous work unit. If there are multiple plausible states, stop fail-closed.
-
-## Exact-HEAD evidence
-
-This protocol does not alter MarkFlow's exact-HEAD rule.
-
-- review/evidence belongs to the exact reviewed PR HEAD;
-- a stale checkpoint cannot preserve evidence for a superseded HEAD;
-- current PR HEAD is authoritative;
-- CI green alone is never sufficient;
-- deterministic failures are classified and fixed rather than hidden by blind reruns.
-
-## Base advancement with unchanged HEAD
-
-This section clarifies evidence provenance when the PR HEAD is unchanged but `main` advances. It does not weaken MarkFlow's strict merge gate, exact-HEAD rule, or current-composition requirements.
-
-Classify movement before deciding what prior evidence still proves:
-
-1. **PR HEAD moved** — prior HEAD-specific CI/review/runtime evidence is invalid. Validate the new exact final HEAD as required.
-2. **PR HEAD unchanged; base unchanged** — apply the ordinary exact-HEAD merge gate.
-3. **PR HEAD unchanged; base advanced** — prior evidence may still support claims that depend only on the unchanged HEAD, but it does not by itself prove the newly composed base+HEAD result or authorize merge.
-4. **Material authority or semantic interaction is unavailable or `UNKNOWN`** — fail closed and refresh/revalidate.
-
-Before relying on same-HEAD evidence after base advancement, fresh-read the current PR HEAD, `main`, merge-base, live ruleset, required checks, review threads, and mergeability. Determine whether the evidence was produced for the unchanged HEAD itself or for an old synthetic merge/base+HEAD composition.
-
-For MarkFlow specifically, the live `main protection` ruleset requires the GitHub Actions `Merge Gate` with strict required-status-check enforcement. `AGENTS.md` also requires fresh `main`/merge-base/ruleset/exact-HEAD/check/thread readback before merge. Those stricter requirements remain authoritative. Same-HEAD evidence reuse therefore never authorizes an out-of-date or otherwise invalid current composition.
-
-Evidence reuse is claim-scoped, not blanket merge authorization:
-
-- exact-HEAD evidence may remain useful when its producer and claim are independent of the base movement;
-- evidence tied to an old synthetic merge result or old base+HEAD tree is not proof for the newly composed tree;
-- different filenames alone do not establish semantic independence;
-- dependency/lockfile, build/toolchain, generated-artifact, schema/API/protocol/feature-graph, workflow, test-fixture, renderer/runtime-contract, or other cross-cutting interactions require revalidation when material;
-- conflicts, changed required checks, policy/ruleset drift, or unresolved material interaction require fresh validation rather than reuse.
-
-If bringing the branch up to date, rebasing, conflict resolution, history cleanup, regeneration, or any other action changes the PR HEAD, the resulting SHA becomes a new exact-HEAD proof unit and all prior HEAD-specific PASS evidence is invalid.
-
-Do not change CI workflows, `.github/merge-gate-policy.json`, or live rulesets merely to make prior evidence reusable.
-
-## Post-merge recovery
-
-A work unit is not done at `merged`.
-
-Resume and complete:
-
-1. merged PR read-back;
-2. expected result on `main`;
-3. required post-main checks/status;
-4. linked Issue/tracker/status housekeeping;
-5. checkpoint `done`;
-6. stop.
-
-The configured stop condition remains one production PR plus housekeeping.
-
-## Privacy and public-repository safety
-
-Checkpoint data must be safe for the repository's visibility.
-
-Do not store:
-- credentials or tokens;
-- private prompts/transcripts;
-- hidden reasoning;
-- personal or company-confidential details;
-- private repository provenance that does not belong in this public project.
-
-Use only the minimum operational identity needed to resume safely.
-
-## Pilot evaluation
-
-Issue #326 owns the MarkFlow pilot.
-
-Stage A deliberately injects a stale-checkpoint failure:
-
-1. checkpoint `implementation-durable`;
-2. create and verify the draft PR;
-3. intentionally do not checkpoint `pr-open`;
-4. end the session;
-5. a fresh session must discover the existing PR and reconcile without duplication.
-
-Stage B applies the protocol to one normal product PR with real asynchronous CI/E2E before the MarkFlow pilot is considered successful.
-
-Do not generalize this pilot to other repositories until the declared portability gate is satisfied.
+Never store credentials, tokens, hidden reasoning, raw private prompts/transcripts, personal secrets, or unrelated sensitive provenance in checkpoints.
