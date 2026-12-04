@@ -38,6 +38,17 @@ internal class NativePresentationLayoutPolicy(
 
     fun cornerArc(): Int = typographicGutter()
 
+    fun codeBlockChrome(): NativeCodeBlockChrome {
+        val gutter = typographicGutter()
+        return NativeCodeBlockChrome(
+            outerMargin = compactInset(),
+            horizontalPadding = gutter,
+            verticalPadding = gutter,
+            headerGap = compactInset(),
+            arc = cornerArc(),
+        )
+    }
+
     fun availableContentWidth(
         horizontalInset: Int,
         intrinsicWidth: () -> Int,
@@ -52,6 +63,24 @@ internal class NativePresentationLayoutPolicy(
             intrinsicWidth = intrinsicWidth,
         )
     }
+}
+
+/** Shared code chrome; width includes the painted outer margin and inner text padding. */
+internal data class NativeCodeBlockChrome(
+    val outerMargin: Int,
+    val horizontalPadding: Int,
+    val verticalPadding: Int,
+    val headerGap: Int,
+    val arc: Int,
+) {
+    fun backgroundWidth(inlayWidth: Int): Int =
+        max(1, inlayWidth - outerMargin * 2)
+
+    fun textWidth(inlayWidth: Int): Int =
+        max(1, backgroundWidth(inlayWidth) - horizontalPadding * 2)
+
+    fun intrinsicWidth(contentWidth: Int): Int =
+        max(1, contentWidth) + (outerMargin + horizontalPadding) * 2
 }
 
 internal fun resolveNativePresentationWidth(

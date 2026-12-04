@@ -58,3 +58,41 @@ All five Starter shards and the Starter Gate passed on the capture
 HEAD. Build artifact finalization failed after successful Gradle build.
 Fresh exact-HEAD CI and review remain mandatory.
 This is not owner-manual acceptance or release approval.
+
+## #645 / #666 shared code chrome candidate
+
+Reviewed exact visual artifact `15840137822`, Build `47332945066`,
+visual job `145042081032`, source `8a674f54223aa7fd194c126832d017736d4a3741`.
+
+- ZIP SHA-256: `b23da872ea00b6086afe5cdb3652d6f982ef0028914a2a7966f7bf13536dfd8b`
+- Plugin SHA-256: `447ba4fdd14fc99160067f30bfcf5e92c1c1b2a31e0ac2066d911b242c775d5b`
+- SVG SHA-256: `ae56d444d6caf0290d428df2f47725b51f185a8632a3808f448ab952ca7390f0`
+- IDEA IU-263.7307.200
+- Ubuntu 26.04 ARM64, ubuntu26-arm64/20261129.201.1
+- Liberation Sans SHA-256: `075e71be4c58beda172ecb574a799308f04c3d054c6a5b7434954d3b0f1b28d8`
+- Fontconfig 2.17.1, FreeType 2.14.2+dfsg-1ubuntu0.2
+- Native EGL confirmed.
+
+Independent ZIP integrity, embedded PNG identity and full-frame
+comparison verified. Differing-pixel counts using the unchanged
+comparator: typography 141, structure 36, code 18247,
+derived 0, resources 46; limit 183 per case.
+
+The reviewed code raster reflects intentional editor-derived
+fenced and indented code chrome changes. Both cards use wider
+content geometry, with revised margins, padding and header height.
+The representative code lines, language label and trailing
+paragraph remain readable, without obvious clipping or missing
+content. Minor caret variation is also present.
+
+All five Starter Driver shards, Native Runtime gate, compilation,
+tests, plugin verification and hardening passed on the capture
+HEAD. The code raster mismatch is the sole primary CI failure.
+
+Import only the exact reviewed 2026.3 code candidate.
+All other versioned and historical goldens, comparator,
+tolerances, font/environment authority, source/runtime assertions
+and mandatory gates remain unchanged.
+
+Fresh exact-HEAD CI and review remain mandatory.
+This is not owner-manual acceptance or release approval.

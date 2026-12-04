@@ -1464,6 +1464,30 @@ if grep -Eq 'private const val (MIN_WIDTH|OUTER_HORIZONTAL_MARGIN|BAR_LEFT_PADDI
   die "#645 blockquote chrome regressed to fixed device-pixel geometry"
 fi
 
+# #645 fenced and indented code share editor-derived chrome and retain #630 viewport relayout.
+grep -Fq 'fun codeBlockChrome(): NativeCodeBlockChrome' "$presentation_layout_policy" ||
+  die "#645 shared code chrome authority missing"
+for code_owner in NativeFencedCodePresentationController NativeIndentedCodePresentationController; do
+  code_presentation="src/main/kotlin/com/algorist/markflow/editor/native/$code_owner.kt"
+  grep -Fq 'private val layoutPolicy = NativePresentationLayoutPolicy(editor)' "$code_presentation" ||
+    die "#645 code renderer bypassed shared layout policy: $code_owner"
+  grep -Fq 'layoutPolicy.codeBlockChrome()' "$code_presentation" ||
+    die "#645 code renderer bypassed shared chrome: $code_owner"
+  grep -Fq 'layoutPolicy.availableContentWidth(chrome.outerMargin)' "$code_presentation" ||
+    die "#645 code renderer lost shared width authority: $code_owner"
+  grep -Fq 'chrome.intrinsicWidth(' "$code_presentation" ||
+    die "#645 code renderer lost intrinsic fallback: $code_owner"
+  grep -Fq 'chrome.textWidth(targetRegion.width)' "$code_presentation" ||
+    die "#645 code renderer lost paint/measurement width agreement: $code_owner"
+  grep -Fq 'editor.scrollingModel.addVisibleAreaListener(visibleAreaListener)' "$code_presentation" ||
+    die "#630 code viewport listener missing: $code_owner"
+  grep -Fq 'editor.scrollingModel.removeVisibleAreaListener(visibleAreaListener)' "$code_presentation" ||
+    die "#630 code viewport listener disposal missing: $code_owner"
+  if grep -Eq 'private const val (MIN_WIDTH|OUTER_MARGIN|HORIZONTAL_PADDING|VERTICAL_PADDING|HEADER_GAP|ARC)[[:space:]]*=' "$code_presentation"; then
+    die "#645 code chrome regressed to fixed device-pixel geometry: $code_owner"
+  fi
+done
+
 # #638 JCEF startup lifetime: distinct entry-load and ready-handshake policy, configured through Registry.
 jcef_runtime="src/main/kotlin/com/algorist/markflow/renderer/jcef/JcefDerivedRendererRuntime.kt"
 jcef_descriptor="src/main/resources/META-INF/markflow-jcef.xml"
