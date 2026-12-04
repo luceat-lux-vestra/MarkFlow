@@ -25,3 +25,36 @@ Rules:
 ## #657 current-GA migration candidate
 
 Reviewed artifact `15329759562` / Build `46312269163` / visual job `141501832194`, source `5b31c1edbcbba9180a5d1f4d4234466ce0192215`, ZIP SHA-256 `08283ace1f9121fd245d698f95a3350f788e2f05d3448287278f9ddd2d7d9237`, plugin SHA-256 `ce2b69c2e088f201c6bd2365bcecb92e7e813a8e4f7a0cc0b851b496cf16ed73`. Actual IDEA IU-263.7307.200, Ubuntu 26.04 ARM64, Liberation Sans hash `075e71be4c58beda172ecb574a799308f04c3d054c6a5b7434954d3b0f1b28d8`, fontconfig 2.17.1, FreeType 2.14.2+dfsg-1ubuntu0.2. All five full-frame images and diffs were independently reviewed: typography 291, structure 112, code 218, derived 238, resources 249 differing pixels (limit 183). Changes are localized to glyph raster, caret phase and minor edge pixels; no content/layout regression observed. Structure passed and is unchanged. Import only the four exact reviewed candidate SVGs; historical root rasters and environment identities remain unchanged. All five versioned goldens are mandatory. Comparator, tolerances, semantic checks, capture envelope and mandatory gates remain unchanged. This is a candidate pending fresh exact-head CI, not a claim of reproducibility or release acceptance.
+
+## #645 / #649 blockquote chrome candidate
+
+Reviewed exact visual artifact `15837200286`, Build `47322364741`,
+visual job `145006166464`, source `b09c5e24bda685b006c380c87000d91a5985fb6c`.
+
+- ZIP SHA-256: `067a23214f3a20ebac822099c18aaa66dba447968ba082f5b9dec9261568e1eb`
+- Plugin SHA-256: `17204c49874e68e030e63169b362a00ccb6e95f3cfbaee7ef43a6fdca5259afd`
+- SVG SHA-256: `5287027c4bbd2e069c4a347eec43a27bd697e333737a1c07afbd20d87719b6e6`
+- IDEA IU-263.7307.200
+- Ubuntu 26.04 ARM64, ubuntu26-arm64/20261129.201.1
+- Liberation Sans SHA-256: `075e71be4c58beda172ecb574a799308f04c3d054c6a5b7434954d3b0f1b28d8`
+- Fontconfig 2.17.1, FreeType 2.14.2+dfsg-1ubuntu0.2
+- Native EGL confirmed.
+
+Independent ZIP integrity, embedded PNG identity and full-frame
+comparison verified. Changed-pixel counts: typography 36,
+structure 46525, code 46, derived 0, resources 0; limit 183.
+
+The reviewed structure raster reflects intended blockquote bar,
+padding and height changes. Subsequent list/table/text move together,
+without obvious clipping or missing content in the representative
+capture. Live evidence records document modification stamp zero,
+one blockquote inlay, three list inlays, two task rows and one table.
+
+Only the exact reviewed structure candidate is imported.
+Other goldens, comparator, tolerance, font/environment authority
+and semantic/runtime assertions remain unchanged.
+
+All five Starter shards and the Starter Gate passed on the capture
+HEAD. Build artifact finalization failed after successful Gradle build.
+Fresh exact-HEAD CI and review remain mandatory.
+This is not owner-manual acceptance or release approval.

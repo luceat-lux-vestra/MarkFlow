@@ -8,7 +8,8 @@ import kotlin.math.max
  *
  * This policy deliberately stores no derived pixel values. Every query reads the current editor
  * font, tab settings and layout so font/theme/DPI/viewport changes cannot leave stale geometry.
- * Renderer-specific intrinsic content measurement stays with the renderer.
+ * Renderer-specific intrinsic content measurement stays with the renderer and is evaluated only
+ * when neither the viewport nor the component has a measured width.
  */
 internal class NativePresentationLayoutPolicy(
     private val editor: Editor,
@@ -28,6 +29,15 @@ internal class NativePresentationLayoutPolicy(
         return depth * (tabWidth + typographicGutter())
     }
 
+    fun compactInset(): Int = max(1, typographicGutter() / 2)
+
+    fun thinStroke(): Int {
+        val metrics = editor.contentComponent.getFontMetrics(editor.contentComponent.font)
+        return max(1, metrics.charWidth(' ') / 2)
+    }
+
+    fun cornerArc(): Int = typographicGutter()
+
     fun availableContentWidth(
         horizontalInset: Int,
         intrinsicWidth: () -> Int,
@@ -39,7 +49,7 @@ internal class NativePresentationLayoutPolicy(
             viewportWidth = viewportWidth,
             componentWidth = componentWidth,
             horizontalInset = horizontalInset,
-            intrinsicWidth = intrinsicWidth(),
+            intrinsicWidth = intrinsicWidth,
         )
     }
 }
@@ -48,7 +58,7 @@ internal fun resolveNativePresentationWidth(
     viewportWidth: Int,
     componentWidth: Int,
     horizontalInset: Int,
-    intrinsicWidth: Int,
+    intrinsicWidth: () -> Int,
 ): Int {
     require(horizontalInset >= 0)
     val measuredWidth = when {
@@ -59,6 +69,6 @@ internal fun resolveNativePresentationWidth(
     return if (measuredWidth > 0) {
         max(1, measuredWidth - horizontalInset * 2)
     } else {
-        max(1, intrinsicWidth)
+        max(1, intrinsicWidth())
     }
 }

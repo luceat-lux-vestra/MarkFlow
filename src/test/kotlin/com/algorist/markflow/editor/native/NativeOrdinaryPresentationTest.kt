@@ -2576,7 +2576,11 @@ Tail
             assertEquals(listOf("outer", "nested", "outer again"), renderer.displayLines)
             assertEquals(listOf(0, 1, 0), renderer.displayDepths)
             assertEquals(0, renderer.contentIndentPx(0))
-            assertTrue(renderer.contentIndentPx(1) > 0)
+            val sharedLayout = NativePresentationLayoutPolicy(editor)
+            assertEquals(
+                sharedLayout.typographicGutter() * 2 + sharedLayout.thinStroke(),
+                renderer.contentIndentPx(1),
+            )
             assertEquals(0, renderer.contentIndentPx(2))
             assertEquals(3, renderer.visualLineCount)
             assertEquals(source, editor.document.text)
@@ -2826,6 +2830,8 @@ Tail
             val initialViewportWidth = editor.scrollingModel.visibleArea.width
             val initialInlayWidth = inlay.widthInPixels
             assertTrue(initialViewportWidth > 0)
+            val inset = NativePresentationLayoutPolicy(editor).compactInset()
+            assertEquals(maxOf(1, initialViewportWidth - inset * 2), initialInlayWidth)
             assertEquals(renderer.calcWidthInPixels(inlay), initialInlayWidth)
 
             testWindow.setSize(expandedWindowWidth, testWindow.height)
@@ -2834,6 +2840,8 @@ Tail
 
             val expandedViewportWidth = editor.scrollingModel.visibleArea.width
             val expectedExpandedWidth = renderer.calcWidthInPixels(inlay)
+            val expandedInset = NativePresentationLayoutPolicy(editor).compactInset()
+            assertEquals(maxOf(1, expandedViewportWidth - expandedInset * 2), expectedExpandedWidth)
             assertTrue(
                 "Showing editor viewport did not expand: initial=$initialViewportWidth expanded=$expandedViewportWidth",
                 expandedViewportWidth > initialViewportWidth,

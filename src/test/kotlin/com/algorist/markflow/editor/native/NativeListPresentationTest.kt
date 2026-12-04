@@ -28,13 +28,14 @@ class NativeListPresentationTest : BasePlatformTestCase() {
     }
 
     fun testSharedLayoutWidthUsesViewportThenComponentThenIntrinsicFallback() {
+        val unexpectedMeasurement: () -> Int = { error("Measured width must not evaluate intrinsic content") }
         assertEquals(
             980,
             resolveNativePresentationWidth(
                 viewportWidth = 1000,
                 componentWidth = 800,
                 horizontalInset = 10,
-                intrinsicWidth = 240,
+                intrinsicWidth = unexpectedMeasurement,
             ),
         )
         assertEquals(
@@ -43,18 +44,25 @@ class NativeListPresentationTest : BasePlatformTestCase() {
                 viewportWidth = 0,
                 componentWidth = 800,
                 horizontalInset = 10,
-                intrinsicWidth = 240,
+                intrinsicWidth = unexpectedMeasurement,
             ),
         )
+        assertEquals(1, resolveNativePresentationWidth(8, 800, 10, unexpectedMeasurement))
+        var measurements = 0
         assertEquals(
             240,
             resolveNativePresentationWidth(
                 viewportWidth = 0,
                 componentWidth = 0,
                 horizontalInset = 10,
-                intrinsicWidth = 240,
+                intrinsicWidth = {
+                    measurements += 1
+                    240
+                },
             ),
         )
+        assertEquals(1, measurements)
+        assertEquals(1, resolveNativePresentationWidth(0, 0, 10) { 0 })
     }
 
     fun testListIndentResultRefreshesNativeHierarchyWithUndoRedo() {
