@@ -417,12 +417,22 @@ internal class NativeIndentedCodeInlayRenderer(
             .split('\n')
             .map { line -> line.removeSuffix("\r") }
 
-    override fun calcWidthInPixels(inlay: Inlay<*>): Int =
-        max(MIN_WIDTH, editor.scrollingModel.visibleArea.width - OUTER_MARGIN * 2)
+    private val layoutPolicy = NativePresentationLayoutPolicy(editor)
+
+    override fun calcWidthInPixels(inlay: Inlay<*>): Int {
+        val chrome = layoutPolicy.codeBlockChrome()
+        return layoutPolicy.availableContentWidth(chrome.outerMargin) {
+            val font = editor.contentComponent.font
+            val metrics = editor.contentComponent.getFontMetrics(font)
+            val codeWidth = lines.maxOfOrNull(metrics::stringWidth) ?: 0
+            chrome.intrinsicWidth(codeWidth)
+        }
+    }
 
     override fun calcHeightInPixels(inlay: Inlay<*>): Int {
         val metrics = editor.contentComponent.getFontMetrics(editor.contentComponent.font)
-        return VERTICAL_PADDING * 2 + max(1, lines.size) * max(editor.lineHeight, metrics.height)
+        val chrome = layoutPolicy.codeBlockChrome()
+        return chrome.verticalPadding * 2 + max(1, lines.size) * max(editor.lineHeight, metrics.height)
     }
 
     override fun paint(
@@ -437,18 +447,19 @@ internal class NativeIndentedCodeInlayRenderer(
         val font = editor.contentComponent.font
         val metrics = g2.getFontMetrics(font)
         val lineHeight = max(editor.lineHeight, metrics.height)
-        val left = targetRegion.x + OUTER_MARGIN
-        val width = max(1, targetRegion.width - OUTER_MARGIN * 2)
+        val chrome = layoutPolicy.codeBlockChrome()
+        val left = targetRegion.x + chrome.outerMargin
+        val width = chrome.backgroundWidth(targetRegion.width)
+        val available = chrome.textWidth(targetRegion.width)
 
         g2.color = background
-        g2.fillRoundRect(left, targetRegion.y, width, targetRegion.height, ARC, ARC)
+        g2.fillRoundRect(left, targetRegion.y, width, targetRegion.height, chrome.arc, chrome.arc)
         g2.font = font
         g2.color = foreground
 
-        val available = max(1, width - HORIZONTAL_PADDING * 2)
-        var y = targetRegion.y + VERTICAL_PADDING
+        var y = targetRegion.y + chrome.verticalPadding
         lines.forEach { line ->
-            g2.drawString(clip(line, metrics, available), left + HORIZONTAL_PADDING, y + metrics.ascent)
+            g2.drawString(clip(line, metrics, available), left + chrome.horizontalPadding, y + metrics.ascent)
             y += lineHeight
         }
     }
@@ -481,11 +492,6 @@ internal class NativeIndentedCodeInlayRenderer(
     }
 
     companion object {
-        private const val MIN_WIDTH = 180
-        private const val OUTER_MARGIN = 6
-        private const val HORIZONTAL_PADDING = 10
-        private const val VERTICAL_PADDING = 8
-        private const val ARC = 8
         private const val BACKGROUND_ALPHA = 18
     }
 }
