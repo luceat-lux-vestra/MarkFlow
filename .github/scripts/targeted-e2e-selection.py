@@ -15,7 +15,10 @@ from pathlib import Path
 PREFIX = "com.algorist.markflow.e2e."
 SHARDS = {
     "canonical": ("MarkFlowStarterFullProductJourneyTest",),
-    "core-editing": ("MarkFlowStarterSmokeTest",),
+    "core-editing": (
+        "MarkFlowStarterSmokeTest",
+        "MarkFlowStarterHeadingRobotTest",
+    ),
     "ordinary-markdown": (
         "MarkFlowStarterTableTest",
         "MarkFlowStarterTaskListTest",
@@ -25,7 +28,6 @@ SHARDS = {
     "derived-content": (
         "MarkFlowStarterSharedJcefDerivedContentTest",
         "MarkFlowStarterDifferentialManifestTest",
-        "MarkFlowStarterHeadingRobotTest",
     ),
     "lifecycle": (
         "MarkFlowStarterSplitEditorTest",
@@ -154,6 +156,10 @@ def self_test(root: Path) -> None:
     full = json.loads(selection(root, "starter", "full", "", "", "")["test_matrix"])["include"]
     assert len(full) == 5
     assert all(set(entry) == {"shard", "suites"} for entry in full)
+    robot = PREFIX + "MarkFlowStarterHeadingRobotTest"
+    assert [entry["shard"] for entry in full if robot in entry["suites"].split("|")] == ["core-editing"]
+    targeted_robot = selection(root, "starter", "targeted", "core-editing", robot, "")
+    assert json.loads(targeted_robot["test_matrix"])["include"] == [{"shard": "core-editing", "suites": robot}]
     suite = PREFIX + "MarkFlowStarterDifferentialManifestTest"
     assert len(json.loads(selection(root, "starter", "targeted", "derived-content",
                                     suite, "mermaid-info")["test_matrix"])["include"]) == 1
@@ -167,6 +173,7 @@ def self_test(root: Path) -> None:
         ("differential", "targeted", "", "", "mermaid-info,"),
         ("starter", "full", "derived-content", "", ""),
         ("starter", "targeted", "core-editing", suite, ""),
+        ("starter", "targeted", "derived-content", robot, ""),
         ("starter", "targeted", "derived-content", "", "mermaid-info"),
         ("starter", "targeted", "visual", "", "mermaid-info"),
     ]:
