@@ -143,7 +143,7 @@ expect_fail "$missing" policy_producers "missing workflow"
 conditional_component="$TMP/conditional-component"
 copy_root "$conditional_component"
 perl -0pi -e 's/  build:\n    name: Build\n/  build:\n    name: Build\n    if: false\n/' "$conditional_component/.github/workflows/build.yml"
-expect_fail "$conditional_component" policy_producers "component 'Build' has unsupported replacement-evidence execution guard"
+expect_fail "$conditional_component" policy_producers "Build lacks fail-closed shared-package/replacement execution guard"
 
 metadata_reuse_guard="$TMP/metadata-reuse-guard"
 copy_root "$metadata_reuse_guard"

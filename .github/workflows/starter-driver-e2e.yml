@@ -2,6 +2,10 @@ name: Starter Driver E2E
 
 on:
   workflow_call:
+    outputs:
+      canonical_package_sha:
+        description: Exact PR source SHA whose shared package passed canonical validation
+        value: ${{ jobs.package.outputs.canonical_package_sha }}
     inputs:
       java_lts:
         required: true
@@ -64,6 +68,7 @@ jobs:
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 30
     outputs:
+      canonical_package_sha: ${{ steps.canonical_proof.outputs.source_sha }}
       test_matrix: ${{ steps.selection.outputs.test_matrix }}
       targeted_case_ids: ${{ steps.selection.outputs.case_ids }}
       targeted_case_count: ${{ steps.selection.outputs.case_count }}
@@ -183,7 +188,15 @@ jobs:
           set -euo pipefail
           # On a cache miss or rejected download, never upload stale partial bytes.
           rm -rf build/e2e-package
-          ./gradlew buildPlugin -PplatformVersion="$STARTER_PLATFORM_VERSION" --stacktrace
+          # Shared PR package uses the canonical effective Gradle property,
+          # never a CLI override that could hide a different default.
+          platform_args=()
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            export MARKFLOW_EXPECTED_CANONICAL_PLATFORM="$STARTER_PLATFORM_VERSION"
+          else
+            platform_args+=("-PplatformVersion=$STARTER_PLATFORM_VERSION")
+          fi
+          ./gradlew buildPlugin "${platform_args[@]}" --stacktrace
 
           mapfile -t archives < <(find build/distributions -maxdepth 1 -type f -name '*.zip' -print | sort)
           if [ "${#archives[@]}" -ne 1 ]; then
@@ -206,6 +219,27 @@ jobs:
             echo "scenario_sets=canonical,core-editing,ordinary-markdown,derived-content,lifecycle,visual-acceptance,full-differential-acceptance"
           } | tee build/e2e-package/manifest.txt
 
+      - name: Validate canonical package
+        if: github.event_name == 'pull_request'
+        id: canonical_artifact
+        shell: bash
+        run: bash .github/scripts/validate-ci-package.sh
+
+      - name: Upload artifact
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ steps.canonical_artifact.outputs.filename }}
+          path: ./build/distributions/content/*/*
+
+      - name: Upload renderer bundle budget
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: renderer-bundle-budget
+          path: build/reports/renderer-bundle-budget.json
+          if-no-files-found: error
+
       - name: Upload exact Starter plugin artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -215,6 +249,20 @@ jobs:
           path: |
             build/e2e-package/plugin.zip
             build/e2e-package/manifest.txt
+
+      - name: Record canonical package validation proof
+        if: github.event_name == 'pull_request'
+        id: canonical_proof
+        shell: bash
+        run: |
+          set -euo pipefail
+          [ "$(git rev-parse HEAD)" = "$STARTER_SOURCE_SHA" ]
+          archive_name="$(sed -n 's/^plugin_archive=//p' build/e2e-package/manifest.txt)"
+          [ "$archive_name" = "$(basename "$archive_name")" ]
+          cmp "build/distributions/$archive_name" build/e2e-package/plugin.zip
+          digest="$(sed -n 's/^plugin_sha256=//p' build/e2e-package/manifest.txt)"
+          [ "$digest" = "$(sha256sum build/e2e-package/plugin.zip | awk '{print $1}')" ]
+          printf 'source_sha=%s\n' "$STARTER_SOURCE_SHA" >> "$GITHUB_OUTPUT"
 
   shards:
     needs: [ package ]
