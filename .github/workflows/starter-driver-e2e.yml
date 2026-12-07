@@ -411,6 +411,11 @@ jobs:
           marker="$RUNNER_TEMP/markflow-starter-$STARTER_SHARD-start"
           rm -rf "$pass_dir" build/test-results/integrationTest build/reports/tests/integrationTest
           mkdir -p "$pass_dir"
+          # Retain existing per-case phase heartbeats in normal PR artifacts as
+          # well as diagnostic runs; no polling or additional IDE work.
+          if [ "$STARTER_SHARD" = derived-content ]; then
+            export MARKFLOW_DIFFERENTIAL_PROGRESS_FILE="$pass_dir/manifest-progress.tsv"
+          fi
           touch "$marker"
 
           IFS='|' read -r -a suites <<< "$STARTER_SUITES"

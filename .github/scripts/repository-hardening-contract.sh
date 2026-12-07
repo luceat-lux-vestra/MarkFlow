@@ -862,7 +862,10 @@ expected = {
         "suites": prefix + "MarkFlowStarterFullProductJourneyTest",
     },
     "core-editing": {
-        "suites": prefix + "MarkFlowStarterSmokeTest",
+        "suites": "|".join([
+            prefix + "MarkFlowStarterSmokeTest",
+            prefix + "MarkFlowStarterHeadingRobotTest",
+        ]),
     },
     "ordinary-markdown": {
         "suites": "|".join([
@@ -876,7 +879,6 @@ expected = {
         "suites": "|".join([
             prefix + "MarkFlowStarterSharedJcefDerivedContentTest",
             prefix + "MarkFlowStarterDifferentialManifestTest",
-            prefix + "MarkFlowStarterHeadingRobotTest",
         ]),
     },
     "lifecycle": {
@@ -915,6 +917,10 @@ PY
 then
   die "Starter validated/generated full matrix contract drifted"
 fi
+heading_robot_test="src/integrationTest/kotlin/com/algorist/markflow/e2e/MarkFlowStarterHeadingRobotTest.kt"
+grep -Fq 'build/e2e-evidence/core-editing/heading-robot' "$heading_robot_test" || die "Heading Robot evidence must be retained by its owning shard"
+grep -Fq 'addSystemProperty("ide.browser.jcef.enabled", false)' "$heading_robot_test" || die "Heading Robot must retain independent no-JCEF IDE lifecycle"
+grep -Fq 'export MARKFLOW_DIFFERENTIAL_PROGRESS_FILE="$pass_dir/manifest-progress.tsv"' "$starter_workflow" || die "Manifest timing evidence must be retained by its owning shard"
 
 if grep -Fq 'release_candidate_repeat:' "$starter_workflow"; then
   die "#348 manual release-candidate repeat control must stay retired"

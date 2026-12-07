@@ -55,6 +55,11 @@ The only valid case-specific combination is
 `MarkFlowStarterDifferentialManifestTest` suite. Other allowed shards are
 `canonical`, `core-editing`, `ordinary-markdown`, `lifecycle` and
 `visual`. The visual option runs visual acceptance alone.
+The independent no-JCEF `MarkFlowStarterHeadingRobotTest` now belongs to
+`core-editing` (its retained evidence is under `core-editing/heading-robot`);
+select that shard for the OS-click proof. The `derived-content` shard retains
+both JCEF-enabled suites and the bounded Manifest phase ledger
+(`manifest-progress.tsv`). Full mode still runs every suite exactly once.
 
 The separately named `Targeted E2E Diagnostic Gate` verifies the chosen
 shard/visual result. It must never be treated as the required
