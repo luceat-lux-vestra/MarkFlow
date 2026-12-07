@@ -84,10 +84,29 @@ def resolver_dependency(job):
             "Java LTS consumer lacks direct resolver dependency")
 
 
-def fail_closed(block, indent):
-    require(not re.search(r"(?m)^" + " " * indent
-                          + r"(?:if:.*(?:always|failure|cancelled)\(|continue-on-error:)", block),
+# Status functions suppress GitHub's implicit success() condition. A direct
+# resolver consumer may explicitly tolerate an optional skipped dependency,
+# but only with the complete reviewed conjunction of mandatory successes.
+OPTIONAL_DEPENDENCY_GUARD = (
+    "    if: " + "$" + "{{ !cancelled() && needs.headEvidence.result == 'success'"
+    " && needs.java-lts.result == 'success'"
+    " && needs.headEvidence.outputs.reuse_product_evidence != 'true' }}"
+)
+
+
+def fail_closed(block, indent, *, direct=False):
+    conditions = re.findall(r"(?m)^" + " " * indent + r"if:[^\n]*", block)
+    require(len(conditions) <= 1
+            and not re.search(r"(?m)^" + " " * indent + r"continue-on-error:", block),
             "Java LTS selector may not bypass failure")
+    if not conditions or not re.search(r"(?:always|failure|cancelled)\(", conditions[0]):
+        return
+    require(direct and indent == 4 and conditions[0] == OPTIONAL_DEPENDENCY_GUARD,
+            "Java LTS selector may not bypass failure")
+    resolver_dependency(block)
+    needs = re.findall(r"(?m)^    needs: ([^\n]+)$", block)
+    require("headEvidence" in [n.strip() for n in needs[0].strip("[]").split(",")],
+            "Optional-dependency guard lacks direct head evidence")
 
 
 def java_consumers(path, text):
@@ -112,7 +131,7 @@ def java_consumers(path, text):
                     and re.findall(r"(?m)^          distribution: ([^\n]+)$", step) == ["zulu"]
                     and re.findall(r"(?m)^      JAVA_LTS_MAJOR: ([^\n]+)$", job) == [selector],
                     f"{path}: Java LTS selector drift")
-            fail_closed(job, 4)
+            fail_closed(job, 4, direct=not reusable)
             fail_closed(step, 8)
             if not reusable:
                 resolver_dependency(job)
@@ -261,6 +280,28 @@ def self_test():
                "          java-version: " + LTS_OUTPUT + "\n          check-latest: true\n")
     publisher = ".github/workflows/dependency-submission.yml"
     assert java_consumers(publisher, fixture) == 1
+    optional = fixture.replace("    needs: java-lts\n",
+                               "    needs: [headEvidence, java-lts, starterEvidence]\n"
+                               + OPTIONAL_DEPENDENCY_GUARD + "\n")
+    assert java_consumers(publisher, optional) == 1
+    for unsafe in (
+        optional.replace(" && needs.java-lts.result == 'success'", ""),
+        optional.replace("needs.java-lts.result == 'success'", "needs.java-lts.result == 'skipped'"),
+        optional.replace("needs.java-lts.result == 'success'", "needs.java-lts.result == 'failure'"),
+        optional.replace("needs.java-lts.result == 'success'", "needs.java-lts.result == 'cancelled'"),
+        optional.replace(" && needs.java-lts.result", " || needs.java-lts.result"),
+        optional.replace("headEvidence, java-lts, starterEvidence", "headEvidence, starterEvidence"),
+        optional.replace("headEvidence, java-lts, starterEvidence", "java-lts, starterEvidence"),
+        optional.replace("!cancelled()", "always()"),
+        optional.replace("    env:", "    continue-on-error: true\n    env:"),
+        optional.replace("        uses: actions/setup-java@", "        if: always()\n        uses: actions/setup-java@"),
+    ):
+        try:
+            java_consumers(publisher, unsafe)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("unsafe optional-dependency Java LTS fixture accepted")
     reusable = ".github/workflows/native-runtime-evidence.yml"
     pure = fixture.replace(RESOLVER_CALL, "").replace("name: publisher\n", "name: pure\non:\n  workflow_call:\n    inputs:\n      java_lts:\n        required: true\n        type: string\n").replace("    needs: java-lts\n", "").replace(LTS_OUTPUT, LTS_INPUT)
     assert java_consumers(reusable, pure) == 1

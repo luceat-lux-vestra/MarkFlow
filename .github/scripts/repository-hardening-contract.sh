@@ -1949,7 +1949,7 @@ python3 -I "$replacement_proof_scope" --self-test >/dev/null || die "#467 replac
 grep -Fq '".github/scripts/replacement-head-evidence-proof.py"' "$canonical_router" || die "#467 evidence-proof changes are not conservatively routed"
 grep -Fq 'fetch_content "$BASE_SHA" ".github/scripts/replacement-head-evidence-proof.py"' "$build_workflow" || die "#467 Build does not execute the proof from the trusted PR base"
 grep -Fq 'reuse_product_evidence: ${{ steps.replacement-evidence.outputs.reuse_product_evidence }}' "$build_workflow" || die "#467 Build does not publish replacement evidence reuse"
-replacement_reuse_guards="$(grep -Fc "needs.headEvidence.outputs.reuse_product_evidence != 'true'" "$build_workflow")"
+replacement_reuse_guards="$(grep '^    if:' "$build_workflow" | grep -Fc "needs.headEvidence.outputs.reuse_product_evidence != 'true'")"
 [ "$replacement_reuse_guards" -eq 7 ] || die "#467 product-evidence reuse must guard exactly five core jobs plus Native and Starter"
 grep -Fq 'REUSE_PRODUCT_EVIDENCE: ${{ needs.headEvidence.outputs.reuse_product_evidence }}' "$build_workflow" || die "#467 Merge Gate is not bound to the reuse proof"
 grep -Fq 'Replacement evidence reuse lacks exact prior evidence identity.' "$build_workflow" || die "#467 Merge Gate does not require prior evidence identity"
@@ -2024,7 +2024,8 @@ assert_head_evidence_dependencies() {
       on && /^    needs:/ { print; exit }
     ' "$workflow")"
     case "$job" in
-      build|test|inspectCode|verify|dependencySubmissionValidation|nativeEvidence|starterEvidence) expected='    needs: [ headEvidence, java-lts ]' ;;
+      build) expected='    needs: [ headEvidence, java-lts, starterEvidence ]' ;;
+      test|inspectCode|verify|dependencySubmissionValidation|nativeEvidence|starterEvidence) expected='    needs: [ headEvidence, java-lts ]' ;;
       *) expected='    needs: [ headEvidence ]' ;;
     esac
     [ "$dependency" = "$expected" ] ||
@@ -2033,6 +2034,26 @@ assert_head_evidence_dependencies() {
 }
 
 assert_head_evidence_dependencies "$build_workflow"
+
+# Shared package route must bind canonical checks and exact same-run proof.
+grep -Fq "SHARED_STARTER_PACKAGE: \${{ github.event_name == 'pull_request' && github.event.action != 'edited' && github.event.pull_request.draft == false && needs.headEvidence.outputs.reuse_product_evidence != 'true' && needs.headEvidence.outputs.run_starter == 'true' }}" "$build_workflow" || die "shared package route diverges from Starter authority"
+grep -Fq 'PACKAGE_SHA: ${{ needs.starterEvidence.outputs.canonical_package_sha }}' "$build_workflow" || die "Build does not consume shared package proof"
+grep -Fq '[ "$STARTER_RESULT" = success ] || exit 1' "$build_workflow" || die "Build accepts failed Starter evidence"
+grep -Fq '[ "$PACKAGE_SHA" = "$EXPECTED_SHA" ] || exit 1' "$build_workflow" || die "Build accepts mismatched shared source identity"
+grep -Fq 'value: ${{ jobs.package.outputs.canonical_package_sha }}' "$starter_workflow" || die "Starter does not export package proof"
+grep -Fq 'canonical_package_sha: ${{ steps.canonical_proof.outputs.source_sha }}' "$starter_workflow" || die "Starter proof is not bound to package validation"
+grep -Fq 'export MARKFLOW_EXPECTED_CANONICAL_PLATFORM="$STARTER_PLATFORM_VERSION"' "$starter_workflow" || die "shared package lacks effective platform assertion"
+grep -Fq './gradlew buildPlugin "${platform_args[@]}" --stacktrace' "$starter_workflow" || die "shared package does not use route-specific arguments"
+grep -Fq 'val resolvedPlatformVersion = providers.gradleProperty("platformVersion")' build.gradle.kts || die "canonical platform must come from Gradle"
+grep -Fq 'providers.environmentVariable("MARKFLOW_EXPECTED_CANONICAL_PLATFORM").orNull?.let { expected ->' build.gradle.kts || die "canonical platform assertion missing"
+grep -Fq 'check(expected.isNotBlank() && actual == expected)' build.gradle.kts || die "canonical platform assertion must fail closed"
+grep -Fq 'intellijIdea(resolvedPlatformVersion)' build.gradle.kts || die "package dependency must use the checked platform provider"
+grep -Fq 'run: bash .github/scripts/validate-ci-package.sh' "$starter_workflow" || die "Starter package producer lacks canonical validation"
+grep -Fq 'bash .github/scripts/validate-ci-package.sh' "$build_workflow" || die "standalone PR Build lacks canonical validation"
+grep -Fq 'WORKFLOW_SHA: ${{ github.workflow_sha }}' "$build_workflow" || die "dispatch validator lacks exact workflow identity"
+grep -Fq 'contents/.github/scripts/validate-ci-package.sh?ref=$WORKFLOW_SHA' "$build_workflow" || die "dispatch validator is not fetched from executing workflow"
+grep -Fq 'bash "$DISPATCH_VALIDATOR"' "$build_workflow" || die "dispatch Build lacks canonical validation"
+python3 .github/scripts/validate-ci-package-test.py || die "shared canonical package controls failed"
 
 # Negative controls: remove the required dependency from each authoritative
 # job separately. Every omission must be detected, even when other jobs retain
@@ -2054,8 +2075,9 @@ if len(start_matches) != 1:
 start = start_matches[0]
 stop = next((i for i in range(start + 1, len(lines))
              if re.fullmatch(r"  [A-Za-z0-9_-]+:\r?\n?", lines[i])), len(lines))
-expected = ("    needs: [ headEvidence, java-lts ]"
-            if job in {"build", "test", "inspectCode", "verify", "dependencySubmissionValidation", "nativeEvidence", "starterEvidence"}
+expected = ("    needs: [ headEvidence, java-lts, starterEvidence ]" if job == "build"
+            else "    needs: [ headEvidence, java-lts ]"
+            if job in {"test", "inspectCode", "verify", "dependencySubmissionValidation", "nativeEvidence", "starterEvidence"}
             else "    needs: [ headEvidence ]")
 needs = [i for i in range(start + 1, stop)
          if lines[i].rstrip("\r\n") == expected]
@@ -2087,6 +2109,7 @@ step_if() {
 }
 build_plugin_if="$(step_if "Build plugin")"
 [ -n "$build_plugin_if" ] || die "Build plugin has no step-level guard"
+grep -Fq "env.SHARED_STARTER_PACKAGE != 'true'" <<<"$build_plugin_if" || die "Build duplicates shared package production"
 grep -Fq "needs.headEvidence.outputs.docs_only != 'true'" <<<"$build_plugin_if" || die "Build plugin is not guarded by head-evidence docs-only classification"
 grep -Fq "github.event.action != 'edited'" <<<"$build_plugin_if" || die "Build plugin is not suppressed on metadata-only events"
 if grep -Fq "needs.headEvidence.outputs.dependency_fast_lane != 'true'" <<<"$build_plugin_if"; then

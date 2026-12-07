@@ -130,7 +130,7 @@
       "context": "Build",
       "workflow": ".github/workflows/build.yml",
       "job": "build",
-      "covers": "Kotlin/Gradle compile, webview TypeScript production build, plugin packaging; conservative docs-only and metadata-only fast paths retain the required job identity."
+      "covers": "Kotlin/Gradle compile, webview TypeScript production build and canonical package validation, either locally or through exact same-run Starter package proof; conservative docs-only and metadata-only fast paths retain the required job identity."
     },
     {
       "context": "Test",

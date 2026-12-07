@@ -30,6 +30,18 @@ group = providers.gradleProperty("pluginGroup").get()
 val resolvedPluginVersion = providers.gradleProperty("buildVersion").orElse("0.0.0-dev")
 version = resolvedPluginVersion.get()
 
+// Shared PR packaging must use the same effective Gradle platform as
+// canonical Build. Check Gradle's resolved property, including its normal
+// precedence rules, before any packaging work; never override it for PRs.
+val resolvedPlatformVersion = providers.gradleProperty("platformVersion")
+providers.environmentVariable("MARKFLOW_EXPECTED_CANONICAL_PLATFORM").orNull?.let { expected ->
+    val actual = resolvedPlatformVersion.orNull
+    check(expected.isNotBlank() && actual == expected) {
+        "Shared package platform differs from canonical Build default: expected=$expected actual=$actual"
+    }
+    logger.lifecycle("Verified canonical package platform: $actual")
+}
+
 // .nvmrc is the standard nvm newest-LTS selector. Resolve the official release
 // index once per Gradle invocation, then provision only that immutable version.
 // Explicit offline reproduction may select an exact previously resolved LTS.
@@ -230,7 +242,7 @@ dependencies {
 
     // Configure IntelliJ platform and plugin dependencies.
     intellijPlatform {
-        intellijIdea(providers.gradleProperty("platformVersion"))
+        intellijIdea(resolvedPlatformVersion)
 
         // Bundled IntelliJ plugins from `gradle.properties`.
         bundledPlugins(providers.gradleProperty("platformBundledPlugins").map { it.split(',') })

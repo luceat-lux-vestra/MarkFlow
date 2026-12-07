@@ -287,7 +287,13 @@ check_policy_producers() {
     fi
     component_cond="$(printf '%s\n' "$component_block" | grep -m1 -E '^    if:' || true)"
     case "$component_job" in
-      build|test|inspectCode|verify|dependencyReview)
+      build)
+        expected_component_cond='    if: ${{ !cancelled() && needs.headEvidence.result == '"'"'success'"'"' && needs.java-lts.result == '"'"'success'"'"' && needs.headEvidence.outputs.reuse_product_evidence != '"'"'true'"'"' }}'
+        if [ "$component_cond" != "$expected_component_cond" ]; then
+          finding policy_producers "Build lacks fail-closed shared-package/replacement execution guard"; clean=0
+        fi
+        ;;
+      test|inspectCode|verify|dependencyReview)
         expected_component_cond='    if: ${{ needs.headEvidence.outputs.reuse_product_evidence != '"'"'true'"'"' }}'
         if [ "$component_cond" != "$expected_component_cond" ]; then
           finding policy_producers "Merge Gate component '$component_context' has unsupported replacement-evidence execution guard"; clean=0
