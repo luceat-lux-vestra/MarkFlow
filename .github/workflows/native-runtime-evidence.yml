@@ -41,6 +41,8 @@ env:
 jobs:
   target:
     name: Resolve exact native evidence target
+    env:
+      JAVA_LTS_MAJOR: ${{ inputs.java_lts }}
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 30
     outputs:
@@ -205,7 +207,6 @@ jobs:
         shell: bash
         env:
           SOURCE_SHA: ${{ steps.resolve.outputs.source_sha }}
-          JAVA_LTS_MAJOR: ${{ inputs.java_lts }}
         run: |
           set -euo pipefail
           [ "$GITHUB_EVENT_NAME" = pull_request ]
@@ -234,7 +235,6 @@ jobs:
         shell: bash
         env:
           SOURCE_SHA: ${{ steps.resolve.outputs.source_sha }}
-          JAVA_LTS_MAJOR: ${{ inputs.java_lts }}
         run: |
           set -euo pipefail
           [ "$GITHUB_EVENT_NAME" = pull_request ]
