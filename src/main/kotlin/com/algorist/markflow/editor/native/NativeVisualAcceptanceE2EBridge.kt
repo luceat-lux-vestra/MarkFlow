@@ -7,6 +7,8 @@ import com.algorist.markflow.settings.state.KatexDisplayDensity
 import com.algorist.markflow.settings.state.MermaidErrorDisplay
 import com.algorist.markflow.settings.state.MermaidSizeMode
 import com.algorist.markflow.settings.state.ThemeSource
+import com.intellij.openapi.Disposable
+import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.editor.EditorFactory
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.editor.event.EditorFactoryEvent
@@ -24,7 +26,10 @@ import com.intellij.openapi.editor.markup.HighlighterTargetArea
 import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.util.Key
 import com.intellij.ui.components.JBScrollPane
+import java.awt.Rectangle
 import java.awt.Toolkit
+import java.awt.Window
+import java.util.IdentityHashMap
 import java.util.Locale
 import javax.swing.SwingUtilities
 import javax.swing.UIManager
@@ -47,6 +52,141 @@ internal object NativeVisualAcceptanceE2EBridge {
     private const val PLATFORM_MARKDOWN_TABLE_INLAY_KEY_NAME = "MarkdownDisableTableInlaysKey"
     private const val PLATFORM_MARKDOWN_CODE_FENCE_BACKGROUND_KEY_NAME = "MARKDOWN_CODE_FENCE_BACKGROUND"
     private var platformMarkdownTableInlayListenerInstalled = false
+
+    // #669 diagnostic scope only. Standalone visual callers keep their existing
+    // application-lifetime behavior unless they explicitly begin a scope.
+    private class VisualScope(
+        val listenerOwner: Disposable,
+        val restoreSettings: () -> Unit,
+        val settingsMatch: () -> Boolean,
+        val inspectionWidget: Boolean,
+    ) {
+        val windows = IdentityHashMap<Window, Rectangle>()
+        var expiredNotifications = 0
+    }
+
+    private var visualScope: VisualScope? = null
+
+    fun beginReversibleVisualScope() {
+        val application = ApplicationManager.getApplication()
+        application.assertIsDispatchThread()
+        check(visualScope == null && !platformMarkdownTableInlayListenerInstalled) {
+            "Visual scope requires an unused listener owner"
+        }
+        check(EditorFactory.getInstance().allEditors.none {
+            it.getUserData(platformMarkdownTableInlayKey) == true
+        }) { "Visual scope cannot start with an already suppressed editor" }
+        val editorSettings = EditorSettingsExternalizable.getInstance()
+        val inspectionWidget = editorSettings.isShowInspectionWidget
+        val laf = LafManager.getInstance()
+        val originalTheme = laf.currentUIThemeLookAndFeel
+        val originalAutodetect = laf.autodetect
+        val originalSwingLaf = UIManager.getLookAndFeel().javaClass.name
+        val colors = EditorColorsManager.getInstance()
+        val originalScheme = colors.globalScheme
+        val settings = MarkFlowSettingsService.getInstance()
+        val originalSettings = settings.state.copy()
+        visualScope = VisualScope(
+            listenerOwner = Disposer.newDisposable(application, "MarkFlow visual acceptance scope"),
+            restoreSettings = {
+                laf.autodetect = false
+                if (laf.currentUIThemeLookAndFeel.id != originalTheme.id) {
+                    laf.currentUIThemeLookAndFeel = originalTheme
+                    laf.updateUI()
+                }
+                @Suppress("UsePropertyAccessSyntax")
+                colors.setGlobalScheme(originalScheme)
+                settings.updateFromUi(originalSettings.copy())
+                laf.autodetect = originalAutodetect
+                editorSettings.isShowInspectionWidget = inspectionWidget
+            },
+            settingsMatch = {
+                laf.currentUIThemeLookAndFeel.id == originalTheme.id &&
+                    laf.autodetect == originalAutodetect &&
+                    UIManager.getLookAndFeel().javaClass.name == originalSwingLaf &&
+                    colors.globalScheme === originalScheme &&
+                    settings.state == originalSettings &&
+                    editorSettings.isShowInspectionWidget == inspectionWidget
+            },
+            inspectionWidget = inspectionWidget,
+        )
+    }
+
+    private fun suppressedEditorsRemain(): Boolean =
+        EditorFactory.getInstance().allEditors.any {
+            it.getUserData(platformMarkdownTableInlayKey) == true
+        }
+
+    /**
+     * Exercise the real listener and real global state on the healthy, completed
+     * bounded capture path. A fatal case still owns its original IDE teardown;
+     * this method must never be used to authorize reuse of a contaminated IDE.
+     */
+    fun proveAndRestoreReversibleVisualScope(): String {
+        ApplicationManager.getApplication().assertIsDispatchThread()
+        val scope = checkNotNull(visualScope)
+        check(platformMarkdownTableInlayListenerInstalled)
+        check(!suppressedEditorsRemain()) { "Visual scope still owns a live suppressed editor" }
+
+        val factory = EditorFactory.getInstance()
+        val liveProbe = factory.createEditor(factory.createDocument("visual-scope-probe"))
+        try {
+            check(liveProbe.getUserData(platformMarkdownTableInlayKey) == true &&
+                suppressedEditorsRemain()) {
+                "Live suppressed editor negative control was not detected"
+            }
+        } finally {
+            factory.releaseEditor(liveProbe)
+        }
+        check(!suppressedEditorsRemain())
+
+        Disposer.dispose(scope.listenerOwner)
+        platformMarkdownTableInlayListenerInstalled = false
+        scope.restoreSettings()
+        for ((window, bounds) in scope.windows) {
+            check(window.isDisplayable) { "Visual scope lost its original window" }
+            window.bounds = bounds
+            window.validate()
+        }
+        check(scope.windows.isNotEmpty() && scope.windows.all { (window, bounds) ->
+            window.bounds == bounds
+        }) { "Visual scope window bounds did not restore" }
+        check(scope.settingsMatch()) { "Visual scope did not restore original global settings" }
+
+        // A real newly constructed editor must no longer be tagged by the
+        // disposed listener. This falsifies a mere boolean-only reset.
+        val freshProbe = factory.createEditor(factory.createDocument("visual-scope-fresh-probe"))
+        try {
+            check(freshProbe.getUserData(platformMarkdownTableInlayKey) != true) {
+                "Visual scope listener still tags newly created editors after disposal"
+            }
+        } finally {
+            factory.releaseEditor(freshProbe)
+        }
+        val editorSettings = EditorSettingsExternalizable.getInstance()
+        try {
+            editorSettings.isShowInspectionWidget = !scope.inspectionWidget
+            check(!scope.settingsMatch()) { "Visual scope accepted an actual settings drift" }
+        } finally {
+            editorSettings.isShowInspectionWidget = scope.inspectionWidget
+        }
+        check(scope.settingsMatch() && !suppressedEditorsRemain())
+        visualScope = null
+        // Window readback is synchronous; async WM/theme effects and irreversible
+        // notification expiry are NOT proof of process-wide cold equivalence.
+        return listOf(
+            "schema=markflow-visual-scope-restore/v1",
+            "global_settings_restored=true",
+            "listener_disposed=true",
+            "live_editor_negative_control=true",
+            "fresh_editor_untagged=true",
+            "settings_drift_negative_control=true",
+            "window_bounds_readback=true",
+            "expired_notifications=" + scope.expiredNotifications,
+            "full_isolation_proven=false",
+        ).joinToString("\n", postfix = "\n")
+    }
+
     private val platformMarkdownTableInlayKey: Key<Boolean> by lazy {
         Class.forName(
             PLATFORM_MARKDOWN_TABLE_INLAY_PROVIDER_CLASS,
@@ -74,13 +214,14 @@ internal object NativeVisualAcceptanceE2EBridge {
         EditorSettingsExternalizable.getInstance().isShowInspectionWidget = false
         if (!platformMarkdownTableInlayListenerInstalled) {
             val application = ApplicationManager.getApplication()
+            val owner = visualScope?.listenerOwner ?: application
             EditorFactory.getInstance().addEditorFactoryListener(
                 object : EditorFactoryListener {
                     override fun editorCreated(event: EditorFactoryEvent) {
                         event.editor.putUserData(platformMarkdownTableInlayKey, true)
                     }
                 },
-                application,
+                owner,
             )
             platformMarkdownTableInlayListenerInstalled = true
         }
@@ -148,6 +289,7 @@ internal object NativeVisualAcceptanceE2EBridge {
         val window = requireNotNull(SwingUtilities.getWindowAncestor(editor.component)) {
             "visual acceptance requires a showing IntelliJ editor window"
         }
+        visualScope?.windows?.putIfAbsent(window, window.bounds)
         window.setBounds(0, 0, INITIAL_WINDOW_WIDTH, INITIAL_WINDOW_HEIGHT)
         window.validate()
         val screen = Toolkit.getDefaultToolkit().screenSize
@@ -237,6 +379,7 @@ internal object NativeVisualAcceptanceE2EBridge {
         val window = requireNotNull(SwingUtilities.getWindowAncestor(editor.component)) {
             "visual acceptance requires a showing IntelliJ editor window"
         }
+        visualScope?.windows?.putIfAbsent(window, window.bounds)
         val screen = Toolkit.getDefaultToolkit().screenSize
         repeat(3) {
             val viewport = editor.scrollingModel.visibleArea
@@ -289,6 +432,7 @@ internal object NativeVisualAcceptanceE2EBridge {
         val notifications = linkedSetOf<Notification>()
         notifications.addAll(manager.getNotificationsOfType(Notification::class.java, project))
         notifications.addAll(manager.getNotificationsOfType(Notification::class.java, null))
+        visualScope?.let { it.expiredNotifications += notifications.count { notification -> !notification.isExpired } }
         notifications.forEach { it.expire() }
 
         val unexpired = notifications.count { !it.isExpired }

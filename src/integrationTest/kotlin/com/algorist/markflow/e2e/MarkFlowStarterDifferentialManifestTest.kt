@@ -695,7 +695,14 @@ class MarkFlowStarterDifferentialManifestTest {
                 check(driver.withContext(OnDispatcher.EDT) {
                     preview.sourceAnchorViewportNegativeControls()
                 }) { "Stage E31 source-anchor viewport negative controls failed" }
-                driver.withContext(OnDispatcher.EDT) { visual.prepareEditorChromeBeforeOpen() }
+                // #669: prove reversible visual ownership only on ordinary bounded capture.
+                // The authoritative full/controlled and special diagnostic routes remain isolated.
+                val reversibleVisualScope = contract == "capture" && controlledCaseIds == null &&
+                    !sourceOwnershipDiagnostic && !sourceRangeCaptureDiagnostic
+                driver.withContext(OnDispatcher.EDT) {
+                    if (reversibleVisualScope) visual.beginReversibleVisualScope()
+                    visual.prepareEditorChromeBeforeOpen()
+                }
                 for ((index, entry) in selected.withIndex()) {
                     currentCaseNumber = index + 1
                     val dest = output.resolve(entry.id)
@@ -2812,6 +2819,25 @@ class MarkFlowStarterDifferentialManifestTest {
                     }
                 }
                 heartbeat("case-loop-complete")
+                if (reversibleVisualScope) {
+                    // Only reached after successful per-case editor/browser/runtime cleanup.
+                    // Never attempt scope reuse after a fatal case or claim shared-IDE authority.
+                    try {
+                        val scopeEvidence = driver.withContext(OnDispatcher.EDT) {
+                            visual.proveAndRestoreReversibleVisualScope()
+                        }
+                        Files.writeString(
+                            output.resolve("visual-scope-restore.txt"),
+                            "source_head=" + sourceHead + "\n" + scopeEvidence,
+                            StandardCharsets.UTF_8,
+                        )
+                        check(driver.withContext(OnDispatcher.EDT) {
+                            rendererLifecycle.liveRuntimeCount()
+                        } == rendererBaseline) { "Visual scope probe changed the renderer baseline" }
+                    } catch (cause: Throwable) {
+                        deferredDriverFailure = cause
+                    }
+                }
             }
             val driverLaunchStart = System.nanoTime()
             context.runIdeWithDriver(
@@ -4771,6 +4797,8 @@ class MarkFlowStarterDifferentialManifestTest {
 @Remote(value = "com.algorist.markflow.editor.native.NativeVisualAcceptanceE2EBridge",
     plugin = "com.algorist.markflow")
 private interface DifferentialManifestVisualRemote {
+    fun beginReversibleVisualScope()
+    fun proveAndRestoreReversibleVisualScope(): String
     fun prepareEditorChromeBeforeOpen()
     fun prepare(editor: Editor): String
     fun setMermaidSizeModeForDifferential(editor: Editor, mode: String): String
