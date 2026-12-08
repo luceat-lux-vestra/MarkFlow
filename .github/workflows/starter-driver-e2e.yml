@@ -371,8 +371,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          provision_args=()
+          # #669: ordinary PR cohort only; manual/full acceptance keeps vendor download.
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            provision_args+=("-PstarterReusePlatformArchive=true")
+          fi
           ./gradlew provisionStarterIde -x buildPlugin \
-            -PplatformVersion="$STARTER_PLATFORM_VERSION" -PstarterPackagedPlugin=true --stacktrace
+            -PplatformVersion="$STARTER_PLATFORM_VERSION" -PstarterPackagedPlugin=true \
+            "${provision_args[@]}" --stacktrace
 
       - name: Install Starter-resolved sandboxed JCEF AppArmor profile (derived-content only)
         if: matrix.shard == 'derived-content'

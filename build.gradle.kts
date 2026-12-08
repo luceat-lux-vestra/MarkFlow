@@ -305,6 +305,14 @@ tasks.register<JavaExec>("provisionStarterIde") {
         providers.gradleProperty("platformVersion").get(),
         starterIdeMetadata.get().asFile.absolutePath,
     )
+    // #669: use the archive configuration rather than reconstructing Gradle cache paths.
+    // Resolve it only for the explicitly enabled bounded provisioning experiment.
+    if (providers.gradleProperty("starterReusePlatformArchive").orNull == "true") {
+        val platformArchive = configurations.named("intellijPlatformDependencyArchive")
+        doFirst {
+            args(platformArchive.get().singleFile.absolutePath)
+        }
+    }
 
     // The metadata is a security handoff, not a build cache artifact. Resolve Starter on every
     // invocation so a stale file can never outlive the actual installed IDE cache.
