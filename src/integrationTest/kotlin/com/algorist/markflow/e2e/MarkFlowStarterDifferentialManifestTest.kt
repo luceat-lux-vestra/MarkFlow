@@ -300,6 +300,60 @@ class MarkFlowStarterDifferentialManifestTest {
         }
     }
 
+    /**
+     * #669 bounded-capture experiment: a cheap screen observation can only reject
+     * an unsuccessful first-paint poll. Every positive result must still traverse
+     * the original idle -> fresh screen capture -> PNG -> visibility predicate.
+     * Always use a full poll first and immediately after a fast rejection; a
+     * delayed paint that needs the old fence is not starved by cheap polls.
+     */
+    private class ReferencePaintPollingPolicy(private val enabled: Boolean) {
+        private var mayPreflight = false
+
+        fun poll(preflightVisible: () -> Boolean, captureAfterIdle: () -> Boolean): Boolean {
+            if (enabled && mayPreflight && !preflightVisible()) {
+                mayPreflight = false
+                return false
+            }
+            return captureAfterIdle().also { mayPreflight = !it }
+        }
+    }
+
+    private fun referencePaintPollingNegativeControls() {
+        val policy = ReferencePaintPollingPolicy(enabled = true)
+        var preflights = 0
+        var fullCaptures = 0
+        fun poll(preflight: Boolean, full: Boolean): Boolean = policy.poll(
+            preflightVisible = { preflights++; preflight },
+            captureAfterIdle = { fullCaptures++; full },
+        )
+        // First poll always fences; an early blank observation never accepts.
+        check(!poll(preflight = true, full = false))
+        check(preflights == 0 && fullCaptures == 1)
+        check(!poll(preflight = false, full = true))
+        check(preflights == 1 && fullCaptures == 1)
+        // Even another blank preflight cannot suppress the next full poll.
+        check(!poll(preflight = false, full = false))
+        check(preflights == 1 && fullCaptures == 2)
+        // A stale/nonblank preflight cannot authorize a failed fresh capture.
+        check(!poll(preflight = true, full = false))
+        check(preflights == 2 && fullCaptures == 3)
+        check(poll(preflight = true, full = true))
+        check(preflights == 3 && fullCaptures == 4)
+        // Disabled mode must execute the old path for every attempt.
+        val baseline = ReferencePaintPollingPolicy(enabled = false)
+        repeat(3) {
+            check(!baseline.poll(
+                preflightVisible = { error("Baseline must never preflight") },
+                captureAfterIdle = { false },
+            ))
+        }
+        check(baseline.poll(
+            preflightVisible = { error("Baseline must never preflight") },
+            captureAfterIdle = { true },
+        ))
+    }
+
     @Test
     fun boundedManifestCasesCaptureActualReferenceAndNative() {
         val root = Path.of("").toAbsolutePath().normalize()
@@ -331,6 +385,7 @@ class MarkFlowStarterDifferentialManifestTest {
         check(controlledReferenceScreenshotNegativeControls()) {
             "#353 controlled reference OS screenshot negative controls failed"
         }
+        referencePaintPollingNegativeControls()
         // Stage D capture completion and full #353 acceptance are separate
         // contracts. Never infer release approval from a successful bounded
         // source-identical capture of only a bounded subset of 89 expanded cases.
@@ -709,6 +764,15 @@ class MarkFlowStarterDifferentialManifestTest {
                     var caseFailure: Throwable? = null
                     var caseReferenceBrowserTracked = false
                     var controlledPlatformPreviewBaseline: String? = null
+                    // Only the ordinary default bounded PR cohort is experimental.
+                    // Full acceptance, controlled/targeted diagnostics, native
+                    // captures and post-anchor recaptures keep every original fence.
+                    val fastRejectEnabled = contract == "capture" &&
+                        explicitCaseIds == null && controlledCaseIds == null &&
+                        !sourceOwnershipDiagnostic && !sourceRangeCaptureDiagnostic
+                    var firstPaintPolls = 0
+                    var firstPaintPreflights = 0
+                    var firstPaintFastRejects = 0
                     var referencePaintAttempts = 0
                     var referencePaintVisible = 0
                     var referencePaintPngWrites = 0
@@ -1538,8 +1602,9 @@ class MarkFlowStarterDifferentialManifestTest {
                                 )
                             }
                             fun captureReferencePaint(): Boolean {
-                                // Measure the existing proof path without changing the raster,
-                                // write order, polling, failure diagnostics or readiness predicate.
+                                // Keep the original authoritative fenced capture, write
+                                // order and visibility predicate. A cheap rejection-only
+                                // first-paint observation never enters this evidence path.
                                 referencePaintAttempts++
                                 val idleStart = System.nanoTime()
                                 robot.waitForIdle()
@@ -1753,10 +1818,35 @@ class MarkFlowStarterDifferentialManifestTest {
                                     else -> throw firstPaintFailure
                                 }
                             } else {
+                                val policy = ReferencePaintPollingPolicy(fastRejectEnabled)
                                 waitFor(
                                     message = "Bundled JCEF paints nonblank source: " + entry.id,
                                     timeout = 60.seconds,
-                                    getter = ::captureReferencePaint,
+                                    getter = {
+                                        firstPaintPolls++
+                                        policy.poll(
+                                            preflightVisible = {
+                                                firstPaintPreflights++
+                                                val image = caseTimings.measure("reference_preflight_capture") {
+                                                    robot.createScreenCapture(requireNotNull(reference))
+                                                }
+                                                val visible = caseTimings.measure("reference_preflight_predicate") {
+                                                    diagnostics.referenceHasVisibleContent(image)
+                                                }
+                                                if (!visible) {
+                                                    firstPaintFastRejects++
+                                                    // Retain the latest rejected observation separately.
+                                                    // Never replace the last fenced reference PNG.
+                                                    caseTimings.measure("reference_preflight_blank_png") {
+                                                        check(ImageIO.write(image, "png",
+                                                            dest.resolve("reference-preflight-blank.png").toFile()))
+                                                    }
+                                                }
+                                                visible
+                                            },
+                                            captureAfterIdle = ::captureReferencePaint,
+                                        )
+                                    },
                                     checker = { it }
                                 )
                             }
@@ -2593,6 +2683,15 @@ class MarkFlowStarterDifferentialManifestTest {
                                 " case_id=" + entry.id + " body_returned=" + (caseFailure == null) +
                                 " " + caseTimings.fields()
                         )
+                        if (firstPaintPolls > 0) {
+                            println(
+                                "MARKFLOW_REFERENCE_POLL_TIMING schema=markflow-reference-poll-timing/v1" +
+                                    " source_head=$sourceHead case_id=${entry.id}" +
+                                    " fast_reject_enabled=$fastRejectEnabled first_paint_polls=$firstPaintPolls" +
+                                    " preflights=$firstPaintPreflights fast_rejects=$firstPaintFastRejects" +
+                                    " first_paint_fenced_attempts=${firstPaintPolls - firstPaintFastRejects}"
+                            )
+                        }
                         if (referencePaintAttempts > 0) {
                             // One bounded diagnostic record per attempted case; nanoseconds
                             // measure completed operations, not waitFor sleep or DOM probes.
