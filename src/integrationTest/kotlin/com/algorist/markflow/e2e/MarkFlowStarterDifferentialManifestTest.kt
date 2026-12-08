@@ -1,5 +1,6 @@
 package com.algorist.markflow.e2e
 
+import com.intellij.driver.client.Driver
 import com.intellij.driver.client.Remote
 import com.intellij.driver.model.OnDispatcher
 import com.intellij.driver.sdk.Editor
@@ -600,24 +601,9 @@ class MarkFlowStarterDifferentialManifestTest {
                 addSystemProperty("ide.ui.scale", "1.0")
             }
             val expectedIdeaExecutable = starterIdeExecutable(context)
-            val driverLaunchStart = System.nanoTime()
-            context.runIdeWithDriver(
-                // IDEA Starter defaults the whole IDE process to 10 minutes. That is appropriate
-                // for the bounded PR capture, but the complete 89-case acceptance corpus cannot
-                // finish inside that process lifetime. Keep the ordinary contract bounded while
-                // leaving cleanup headroom under the workflow's 85-minute outer timeout.
-                runTimeout = if (contract != "capture") 75.minutes else 12.minutes,
-            ) {
-                if (contract == "acceptance" || controlledFullCorpus) {
-                    // Starter.calculateVmOptions() injects 10_000 before per-run patches.
-                    // Override it only after Starter defaults are assembled so both the
-                    // authoritative acceptance and controlled #353 diagnostic use the
-                    // production registry default while bundled Markdown owns its own pool.
-                    addVMOptionsPatch {
-                        addSystemProperty("ide.browser.jcef.jsQueryPoolSize", 0)
-                    }
-                }
-            }.useDriverAndCloseIde {
+            // Separate the in-project capture engine from the Starter process owner.
+            // The caller still owns launch, close, deferred failure, and summary finalization.
+            fun Driver.captureManifestInOpenProject(driverLaunchStart: Long) {
                 val driverCallbackNanos = System.nanoTime() - driverLaunchStart
                 val startupTimings = ReadinessTimings()
                 try {
@@ -2822,10 +2808,30 @@ class MarkFlowStarterDifferentialManifestTest {
                     }
                     if (deferredDriverFailure != null) {
                         heartbeat("case-fatal-deferred-to-ide-close", entry.id)
-                        return@useDriverAndCloseIde
+                        return
                     }
                 }
                 heartbeat("case-loop-complete")
+            }
+            val driverLaunchStart = System.nanoTime()
+            context.runIdeWithDriver(
+                // IDEA Starter defaults the whole IDE process to 10 minutes. That is appropriate
+                // for the bounded PR capture, but the complete 89-case acceptance corpus cannot
+                // finish inside that process lifetime. Keep the ordinary contract bounded while
+                // leaving cleanup headroom under the workflow's 85-minute outer timeout.
+                runTimeout = if (contract != "capture") 75.minutes else 12.minutes,
+            ) {
+                if (contract == "acceptance" || controlledFullCorpus) {
+                    // Starter.calculateVmOptions() injects 10_000 before per-run patches.
+                    // Override it only after Starter defaults are assembled so both the
+                    // authoritative acceptance and controlled #353 diagnostic use the
+                    // production registry default while bundled Markdown owns its own pool.
+                    addVMOptionsPatch {
+                        addSystemProperty("ide.browser.jcef.jsQueryPoolSize", 0)
+                    }
+                }
+            }.useDriverAndCloseIde {
+                captureManifestInOpenProject(driverLaunchStart)
             }
             deferredDriverFailure?.let { throw it }
         } catch (cause: Throwable) {
