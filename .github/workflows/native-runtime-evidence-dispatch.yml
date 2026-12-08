@@ -8,6 +8,9 @@ on:
         required: false
         type: string
 
+# Cache access is enforced by GitHub, not only by Gradle's client settings.
+cache-mode: read
+
 permissions:
   contents: read
   pull-requests: read

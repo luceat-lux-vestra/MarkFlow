@@ -41,57 +41,119 @@ for case, expected in (("valid", True), ("budget", False), ("obsolete", False), 
     check_case(case, expected)
 print("canonical package validation: four controls passed")
 
-# Execute the real Build proof step (not a duplicated predicate).
+# Exercise real workflow bodies, not copied predicates.
 workflow = SCRIPT.parent.parent / "workflows/build.yml"
-source = workflow.read_text()
-step = source.split("      - name: Require shared canonical package proof\n", 1)[1]
-body = step.split("        run: |\n", 1)[1].split("\n\n", 1)[0]
-command = "\n".join(line.removeprefix("          ") for line in body.splitlines())
-sha = "a" * 40
-for status, actual, expected_sha, accepted in (
-    ("success", sha, sha, True),
-    ("failure", sha, sha, False),
-    ("skipped", sha, sha, False),
-    ("success", "", sha, False),
-    ("success", "b" * 40, sha, False),
-    ("success", "", "", False),
-):
-    result = subprocess.run(["bash", "-c", command], env={
-        **os.environ, "STARTER_RESULT": status, "PACKAGE_SHA": actual,
-        "EXPECTED_SHA": expected_sha,
-    }, capture_output=True, text=True, check=False)
-    if (result.returncode == 0) != accepted:
-        raise SystemExit(f"shared proof control failed: {status}/{actual}/{expected_sha}")
-print("shared package identity: six controls passed")
+native_workflow = workflow.with_name("native-runtime-evidence.yml")
+starter_workflow = workflow.with_name("starter-driver-e2e.yml")
 
-# Exercise actual workflow platform and dispatch guard bodies.
+
 def workflow_step(path, name):
     source = path.read_text()
     step = source.split(f"      - name: {name}\n", 1)[1]
-    body = step.split("        run: |\n", 1)[1].split("\n\n", 1)[0]
-    return "\n".join(line.removeprefix("          ") for line in body.splitlines())
+    body = step.split("        run: |\n", 1)[1]
+    lines = []
+    for line in body.splitlines():
+        if line and not line.startswith("          "):
+            break
+        lines.append(line.removeprefix("          "))
+    return "\n".join(lines).rstrip()
 
 
-# Execute the real producer prefix using a recording Gradle executable.
-# This proves routing/arguments, not Gradle's runtime property resolution.
-producer = workflow_step(workflow.with_name("starter-driver-e2e.yml"), "Build exact plugin artifact once")
+# Exercise actual producer shell and SDK resolution helper. This is not a
+# substitute for the real Gradle provider check.
+with tempfile.TemporaryDirectory() as directory:
+    root = Path(directory)
+    helper = root / ".github/scripts/runtime-package.py"
+    helper.parent.mkdir(parents=True)
+    helper.write_bytes(SCRIPT.with_name("runtime-package.py").read_bytes())
+    (root / "gradle.properties").write_text("platformVersion=2099.1\n")
+    env = {**os.environ, "GITHUB_OUTPUT": str(root / "output"), "GITHUB_ENV": str(root / "env")}
+    producer = workflow_step(workflow, "Resolve primary runtime package SDK")
+    result = subprocess.run(["bash", "-c", producer], cwd=root, env=env,
+                            capture_output=True, text=True, check=False)
+    if (result.returncode or (root / "output").read_text() != "platform=2099.1\n"
+            or (root / "env").read_text() != "MARKFLOW_EXPECTED_CANONICAL_PLATFORM=2099.1\n"):
+        raise SystemExit(f"canonical producer platform resolution failed: {result.stdout} {result.stderr}")
+    (root / "gradle.properties").write_text("otherProperty=2099.1\n")
+    result = subprocess.run(["bash", "-c", producer], cwd=root, env=env,
+                            capture_output=True, text=True, check=False)
+    if result.returncode == 0:
+        raise SystemExit("canonical producer accepted missing SDK property")
+print("canonical producer platform resolution: two controls passed")
+
+native_guard = workflow_step(native_workflow, "Require canonical package when primary probes are routed")
+for package_id, platform, accepted in (
+    ("123", "2026.3", True),
+    ("", "2026.3", False),
+    ("abc", "2026.3", False),
+    ("0", "2026.3", False),
+    ("123", "", False),
+    ("123", "invalid", False),
+):
+    result = subprocess.run(["bash", "-c", native_guard], env={
+        **os.environ, "PRIMARY_ID": package_id, "PRIMARY_PLATFORM": platform,
+    }, capture_output=True, text=True, check=False)
+    if (result.returncode == 0) != accepted:
+        raise SystemExit(f"Native shared package identity guard failed: {package_id}/{platform}")
+print("Native shared package identity: six controls passed")
+
+# The manual-only Starter fallback retains its explicit SDK build.
+producer = workflow_step(starter_workflow, "Build exact plugin artifact once")
 producer_prefix = producer.split("\n\n", 1)[0]
 with tempfile.TemporaryDirectory() as directory:
     root = Path(directory)
     gradlew = root / "gradlew"
-    gradlew.write_text('#!/bin/bash\nprintf "%s\\n" "${MARKFLOW_EXPECTED_CANONICAL_PLATFORM-unset}" "$@"\n')
+    gradlew.write_text('#!/bin/bash\nif [ -v MARKFLOW_EXPECTED_CANONICAL_PLATFORM ]; then echo "$MARKFLOW_EXPECTED_CANONICAL_PLATFORM"; else echo unset; fi\nprintf "%s\\n" "$@"\n')
     gradlew.chmod(0o755)
-    for event, expected in (
-        ("pull_request", ["2026.3", "buildPlugin", "--stacktrace"]),
-        ("workflow_dispatch", ["unset", "buildPlugin", "-PplatformVersion=2026.3", "--stacktrace"]),
+    env = {**os.environ, "GITHUB_EVENT_NAME": "workflow_dispatch", "STARTER_PLATFORM_VERSION": "2026.3"}
+    env.pop("MARKFLOW_EXPECTED_CANONICAL_PLATFORM", None)
+    result = subprocess.run(["bash", "-c", producer_prefix], cwd=root, env=env,
+                            capture_output=True, text=True, check=False)
+    if result.returncode or result.stdout.splitlines() != ["unset", "buildPlugin", "-PplatformVersion=2026.3", "--stacktrace"]:
+        raise SystemExit(f"manual Starter platform routing failed: {result.stdout} {result.stderr}")
+print("manual Starter platform routing: one control passed")
+
+# Actual Git checkout and independent staged package bytes.
+import hashlib
+with tempfile.TemporaryDirectory() as directory:
+    root = Path(directory)
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                    "commit", "--allow-empty", "-qm", "fixture"], cwd=root, check=True)
+    sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    staged = root / "build/e2e-package"
+    distributions = root / "build/distributions"
+    staged.mkdir(parents=True)
+    distributions.mkdir(parents=True)
+    (distributions / "MarkFlow.zip").write_bytes(b"fixture")
+    digest = hashlib.sha256(b"fixture").hexdigest()
+    proof = workflow_step(starter_workflow, "Record canonical package validation proof")
+    for expected_sha, name, payload, expected_digest, accepted in (
+        (sha, "MarkFlow.zip", b"fixture", digest, True),
+        ("b" * 40, "MarkFlow.zip", b"fixture", digest, False),
+        (sha, "../MarkFlow.zip", b"fixture", digest, False),
+        (sha, "missing.zip", b"fixture", digest, False),
+        (sha, "MarkFlow.zip", b"tampered", digest, False),
+        (sha, "MarkFlow.zip", b"fixture", "0" * 64, False),
     ):
-        env = {**os.environ, "GITHUB_EVENT_NAME": event, "STARTER_PLATFORM_VERSION": "2026.3"}
-        env.pop("MARKFLOW_EXPECTED_CANONICAL_PLATFORM", None)
-        result = subprocess.run(["bash", "-c", producer_prefix], cwd=root, env=env,
+        (staged / "plugin.zip").write_bytes(payload)
+        (staged / "manifest.txt").write_text(f"plugin_archive={name}\nplugin_sha256={expected_digest}\n")
+        output = root / "output"
+        output.unlink(missing_ok=True)
+        result = subprocess.run(["bash", "-c", proof], cwd=root, env={
+            **os.environ, "STARTER_SOURCE_SHA": expected_sha, "GITHUB_OUTPUT": str(output),
+        }, capture_output=True, text=True, check=False)
+        if (result.returncode == 0) != accepted or (accepted and output.read_text() != f"source_sha={sha}\n"):
+            raise SystemExit(f"Starter package proof control failed: {name}/{expected_sha}")
+    print("Starter staged package proof: six controls passed")
+    proof = workflow_step(native_workflow, "Verify resolved exact source checkout")
+    for expected, accepted in ((sha, True), ("b" * 40, False), ("", False)):
+        result = subprocess.run(["bash", "-c", proof], cwd=root,
+                                env={**os.environ, "SOURCE_SHA": expected},
                                 capture_output=True, text=True, check=False)
-        if result.returncode or result.stdout.splitlines() != expected:
-            raise SystemExit(f"package platform routing control failed: {event}: {result.stdout} {result.stderr}")
-print("canonical platform routing: two controls passed")
+        if (result.returncode == 0) != accepted:
+            raise SystemExit(f"Native checkout identity control failed: {expected}")
+print("Native checkout identity: three controls passed")
 
 dispatch_command = workflow_step(workflow, "Validate canonical package")
 with tempfile.TemporaryDirectory() as directory:

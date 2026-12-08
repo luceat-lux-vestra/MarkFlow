@@ -668,9 +668,35 @@ for semantic_probe in \
   grep -Fq "$semantic_probe" "$native_evidence_workflow" || die "Native runtime evidence lost semantic probe: $semantic_probe"
 done
 
-exact_native_checkout_count="$(grep -Fc 'ref: ${{ needs.target.outputs.source_sha }}' "$native_evidence_workflow")"
-[ "$exact_native_checkout_count" -ge 8 ] ||
-  die "Native runtime evidence does not pin every probe checkout to the resolved exact source SHA"
+# Every consumer uses the event-bound ref and verifies the exact resolved
+# identity before running source code. The PR-only producer uses PR context.
+grep -Fq 'ref: ${{ github.event.pull_request.head.sha }}' "$native_evidence_workflow" ||
+  die "Native package producer lost direct PR checkout"
+exact_native_checkout_count="$(grep -Fc 'ref: ${{ github.event_name == '\''pull_request'\'' && github.event.pull_request.head.sha || (github.event_name == '\''workflow_dispatch'\'' && inputs.target_sha || github.sha) }}' "$native_evidence_workflow")"
+[ "$exact_native_checkout_count" = 8 ] ||
+  die "Native runtime evidence does not pin every probe checkout to the event-bound source SHA"
+[ "$(grep -Fc '      - name: Verify resolved exact source checkout' "$native_evidence_workflow")" = 8 ] ||
+  die "Native runtime evidence lacks per-probe exact identity checks"
+assert_native_cache_read_only() {
+  local workflow="$1"
+  [ "$(grep -c '^cache-mode: read$' "$workflow" || true)" = 1 ] &&
+  [ "$(grep -Ec '^[[:space:]]*cache-mode:' "$workflow" || true)" = 1 ] ||
+    die "Native workflow must grant read-only cache access without job overrides: $workflow"
+}
+for workflow in "$native_evidence_workflow" .github/workflows/native-runtime-evidence-dispatch.yml; do
+  assert_native_cache_read_only "$workflow"
+  for mutation in missing write override; do
+    fixture="$trigger_fixture_dir/native-cache-$mutation.yml"
+    case "$mutation" in
+      missing) sed '/^cache-mode: read$/d' "$workflow" > "$fixture" ;;
+      write) sed 's/^cache-mode: read$/cache-mode: write/' "$workflow" > "$fixture" ;;
+      override) { cat "$workflow"; printf '\n    cache-mode: write\n'; } > "$fixture" ;;
+    esac
+    if ( assert_native_cache_read_only "$fixture" ) 2>/dev/null; then
+      die "Native cache guard accepted $mutation"
+    fi
+  done
+done
 
 
 grep -Fq 'pull-requests: read' "$native_evidence_workflow" ||
@@ -2106,7 +2132,18 @@ done
 [ "$(grep -Fc '      - name: Run dependency fast-lane checks' "$build_workflow" || true)" = "1" ] || die "Test must materialize exactly one dependency fast-lane validation path"
 grep -Fq './gradlew testWebviewDependencyContract' "$build_workflow" || die "npm fast lane does not execute the cheap dependency contract"
 grep -Fq './gradlew testClasses integrationTestClasses' "$build_workflow" || die "Gradle fast lane does not compile unit/integration test sources"
-[ "$(grep -Fc "needs.headEvidence.outputs.docs_only == 'true'" "$build_workflow" || true)" = "4" ] || die "all four product components must consume trusted head docs-only classification"
+# Scope the guard to each authoritative product job, not routing inputs.
+for component in build test inspectCode verify; do
+  docs_guard="$(awk -v job="$component" '
+    $0 == "  " job ":" { in_job=1; next }
+    in_job && /^  [A-Za-z0-9_-]+:$/ { exit }
+    in_job && $0 == "      - name: Docs-only fast path" { in_step=1; next }
+    in_step && /^      - name:/ { exit }
+    in_step && /^        if:/ { print; exit }
+  ' "$build_workflow")"
+  grep -Fq "needs.headEvidence.outputs.docs_only == 'true'" <<<"$docs_guard" ||
+    die "$component docs-only fast path must consume trusted head classification"
+done
 [ "$(grep -Fc 'needs.build.outputs.docs_only' "$build_workflow" || true)" = "0" ] || die "product validation must not use the serial Build docs-only output"
 
 step_if() {

@@ -23,6 +23,9 @@ on:
         required: false
         type: string
 
+# Cache access is enforced by GitHub, not only by Gradle's client settings.
+cache-mode: read
+
 permissions:
   contents: read
   pull-requests: read
@@ -68,8 +71,11 @@ jobs:
           set -euo pipefail
           if [ "$EVENT_NAME" = "pull_request" ]; then
             SOURCE_SHA="$PR_HEAD_SHA"
-          else
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             SOURCE_SHA="${REQUESTED_SHA:-$DISPATCH_SHA}"
+          else
+            echo "::error::Unsupported Native evidence event: $EVENT_NAME"
+            exit 1
           fi
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Recovery target is not an exact 40-hex commit SHA."; exit 1; }
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
@@ -176,7 +182,7 @@ jobs:
         if: ${{ github.event_name == 'pull_request' && ((steps.route.outputs.run_derived_renderer == 'true' || steps.route.outputs.run_owned_file_editor_runtime == 'true' || steps.route.outputs.run_no_jcef_native_editing == 'true') || (inputs.allow_local_primary && inputs.primary_artifact_id == '' && (steps.route.outputs.run_native_derived_presentation == 'true' || steps.route.outputs.run_native_editing == 'true' || steps.route.outputs.run_native_host_resources == 'true' || steps.route.outputs.run_native_image_import == 'true' || steps.route.outputs.run_native_projection == 'true'))) }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ steps.resolve.outputs.source_sha }}
+          ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
 
       - name: Setup Java for SDK-specific package
@@ -202,6 +208,7 @@ jobs:
           JAVA_LTS_MAJOR: ${{ inputs.java_lts }}
         run: |
           set -euo pipefail
+          [ "$GITHUB_EVENT_NAME" = pull_request ]
           [ "$(git rev-parse HEAD)" = "$SOURCE_SHA" ]
           python3 .github/scripts/runtime-package.py self-test
           platform="$(python3 .github/scripts/runtime-package.py platform)"
@@ -230,6 +237,7 @@ jobs:
           JAVA_LTS_MAJOR: ${{ inputs.java_lts }}
         run: |
           set -euo pipefail
+          [ "$GITHUB_EVENT_NAME" = pull_request ]
           [ "$(git rev-parse HEAD)" = "$SOURCE_SHA" ]
           python3 .github/scripts/runtime-package.py self-test
           rm -rf build/distributions
@@ -287,8 +295,17 @@ jobs:
       - name: Fetch Sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ needs.target.outputs.source_sha }}
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || (github.event_name == 'workflow_dispatch' && inputs.target_sha || github.sha) }}
           persist-credentials: false
+
+      - name: Verify resolved exact source checkout
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.target.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [ "$(git rev-parse HEAD)" = "$SOURCE_SHA" ]
 
       - name: Record dispatched validation target
         if: ${{ github.event_name == 'workflow_dispatch' }}
@@ -334,6 +351,7 @@ jobs:
           PACKAGE_PLATFORM: ${{ matrix.platform_version }}
         run: |
           set -euo pipefail
+          [ "$GITHUB_EVENT_NAME" = pull_request ]
           python3 .github/scripts/runtime-package.py consume --consumer native --source "$SOURCE_SHA" --platform "$PACKAGE_PLATFORM"
 
       - name: Start virtual display
@@ -500,8 +518,17 @@ jobs:
       - name: Fetch Sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ needs.target.outputs.source_sha }}
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || (github.event_name == 'workflow_dispatch' && inputs.target_sha || github.sha) }}
           persist-credentials: false
+
+      - name: Verify resolved exact source checkout
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.target.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [ "$(git rev-parse HEAD)" = "$SOURCE_SHA" ]
 
       - name: Setup Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
@@ -540,6 +567,7 @@ jobs:
           PACKAGE_PLATFORM: ${{ needs.target.outputs.primary_platform }}
         run: |
           set -euo pipefail
+          [ "$GITHUB_EVENT_NAME" = pull_request ]
           python3 .github/scripts/runtime-package.py consume --consumer native --source "$SOURCE_SHA" --platform "$PACKAGE_PLATFORM"
 
       - name: Start virtual display
@@ -662,8 +690,17 @@ jobs:
       - name: Fetch Sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ needs.target.outputs.source_sha }}
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || (github.event_name == 'workflow_dispatch' && inputs.target_sha || github.sha) }}
           persist-credentials: false
+
+      - name: Verify resolved exact source checkout
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.target.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [ "$(git rev-parse HEAD)" = "$SOURCE_SHA" ]
 
       - name: Setup Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
@@ -702,6 +739,7 @@ jobs:
           PACKAGE_PLATFORM: ${{ needs.target.outputs.primary_platform }}
         run: |
           set -euo pipefail
+          [ "$GITHUB_EVENT_NAME" = pull_request ]
           python3 .github/scripts/runtime-package.py consume --consumer native --source "$SOURCE_SHA" --platform "$PACKAGE_PLATFORM"
 
       - name: Reject accidental product rebuild in packaged Native mode
@@ -917,8 +955,17 @@ jobs:
       - name: Fetch Sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ needs.target.outputs.source_sha }}
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || (github.event_name == 'workflow_dispatch' && inputs.target_sha || github.sha) }}
           persist-credentials: false
+
+      - name: Verify resolved exact source checkout
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.target.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [ "$(git rev-parse HEAD)" = "$SOURCE_SHA" ]
 
       - name: Setup Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
@@ -965,6 +1012,7 @@ jobs:
           PACKAGE_PLATFORM: ${{ env.NATIVE_FLOOR_PLATFORM }}
         run: |
           set -euo pipefail
+          [ "$GITHUB_EVENT_NAME" = pull_request ]
           python3 .github/scripts/runtime-package.py consume --consumer native --source "$SOURCE_SHA" --platform "$PACKAGE_PLATFORM"
 
       - name: Start virtual display
@@ -1118,8 +1166,17 @@ jobs:
       - name: Fetch Sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ needs.target.outputs.source_sha }}
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || (github.event_name == 'workflow_dispatch' && inputs.target_sha || github.sha) }}
           persist-credentials: false
+
+      - name: Verify resolved exact source checkout
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.target.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [ "$(git rev-parse HEAD)" = "$SOURCE_SHA" ]
 
       - name: Setup Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
@@ -1173,6 +1230,7 @@ jobs:
           PACKAGE_PLATFORM: ${{ needs.target.outputs.primary_platform }}
         run: |
           set -euo pipefail
+          [ "$GITHUB_EVENT_NAME" = pull_request ]
           python3 .github/scripts/runtime-package.py consume --consumer native --source "$SOURCE_SHA" --platform "$PACKAGE_PLATFORM"
 
       - name: Start virtual display
@@ -1299,8 +1357,17 @@ jobs:
       - name: Fetch Sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ needs.target.outputs.source_sha }}
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || (github.event_name == 'workflow_dispatch' && inputs.target_sha || github.sha) }}
           persist-credentials: false
+
+      - name: Verify resolved exact source checkout
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.target.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [ "$(git rev-parse HEAD)" = "$SOURCE_SHA" ]
 
       - name: Setup Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
@@ -1366,6 +1433,7 @@ jobs:
           PACKAGE_PLATFORM: ${{ needs.target.outputs.primary_platform }}
         run: |
           set -euo pipefail
+          [ "$GITHUB_EVENT_NAME" = pull_request ]
           python3 .github/scripts/runtime-package.py consume --consumer native --source "$SOURCE_SHA" --platform "$PACKAGE_PLATFORM"
 
       - name: Start virtual display
@@ -1572,8 +1640,17 @@ jobs:
       - name: Fetch Sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ needs.target.outputs.source_sha }}
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || (github.event_name == 'workflow_dispatch' && inputs.target_sha || github.sha) }}
           persist-credentials: false
+
+      - name: Verify resolved exact source checkout
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.target.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [ "$(git rev-parse HEAD)" = "$SOURCE_SHA" ]
 
       - name: Setup Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
@@ -1612,6 +1689,7 @@ jobs:
           PACKAGE_PLATFORM: ${{ needs.target.outputs.primary_platform }}
         run: |
           set -euo pipefail
+          [ "$GITHUB_EVENT_NAME" = pull_request ]
           python3 .github/scripts/runtime-package.py consume --consumer native --source "$SOURCE_SHA" --platform "$PACKAGE_PLATFORM"
 
       - name: Start virtual display
@@ -1833,8 +1911,17 @@ jobs:
       - name: Fetch Sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ needs.target.outputs.source_sha }}
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || (github.event_name == 'workflow_dispatch' && inputs.target_sha || github.sha) }}
           persist-credentials: false
+
+      - name: Verify resolved exact source checkout
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.target.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [ "$(git rev-parse HEAD)" = "$SOURCE_SHA" ]
 
       - name: Setup Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
@@ -1873,6 +1960,7 @@ jobs:
           PACKAGE_PLATFORM: ${{ matrix.platform_version }}
         run: |
           set -euo pipefail
+          [ "$GITHUB_EVENT_NAME" = pull_request ]
           python3 .github/scripts/runtime-package.py consume --consumer native --source "$SOURCE_SHA" --platform "$PACKAGE_PLATFORM"
 
       - name: Start virtual display
