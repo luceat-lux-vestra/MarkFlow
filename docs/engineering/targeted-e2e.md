@@ -77,6 +77,21 @@ IDEA's startup and shutdown markers in the fresh cohort log directory
 For a local run, select the shared class or one individual diagnostic class
 with `--tests` rather than running both.
 
+The `core-editing` shard runs `MarkFlowStarterSharedCoreSmokeTest` (three original
+Smoke proofs: thematic break, production persistence and reference definition,
+one IDE across distinct fixture projects) and the independent
+`MarkFlowStarterHeadingRobotTest`. Shared Core restores the exact UI theme ID,
+closes the retained Editor and checks the sole project path at each boundary;
+clipboard/caret/column-mode cleanup and external reload remain in their proofs.
+The result requires exact source/package identity, ordered three claims, two
+project switches, successful session return, a matching real Starter launcher
+PID and native IDEA startup/shutdown. The Heading Robot has its own verified
+process and log directory. The original `MarkFlowStarterSmokeTest` is available
+only through explicit isolated `target_suite` diagnostics (three independent
+launches, or select one original JUnit method locally with `--tests`). Shared
+Core uses the same bounded 12-minute process limit as shared Ordinary; the
+independent diagnostic and Heading limits are unchanged.
+
 The separately named `Targeted E2E Diagnostic Gate` verifies the chosen
 shard/visual result. It must never be treated as the required
 `Starter Driver E2E Gate` or the repository's `Merge Gate`.

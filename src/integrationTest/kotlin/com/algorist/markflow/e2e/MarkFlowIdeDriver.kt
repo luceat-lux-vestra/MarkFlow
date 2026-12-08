@@ -104,6 +104,30 @@ class MarkFlowIdeDriver(private val driver: Driver) {
         }
     }
 
+    fun ideThemeId(): String {
+        val manager = driver.service<LafManagerRemote>()
+        return driver.withContext(OnDispatcher.EDT) {
+            manager.getCurrentUIThemeLookAndFeel().getId()
+        }
+    }
+
+    fun restoreIdeTheme(id: String) {
+        val manager = driver.service<LafManagerRemote>()
+        driver.withContext(OnDispatcher.EDT) {
+            if (manager.getCurrentUIThemeLookAndFeel().getId() != id) {
+                val target = checkNotNull(manager.findLaf(id)) { "Original IntelliJ theme is unavailable: $id" }
+                manager.setCurrentUIThemeLookAndFeel(target)
+                manager.updateUI()
+            }
+        }
+        waitFor(
+            message = "IntelliJ UI theme restores exact original id",
+            timeout = 20.seconds,
+            getter = { ideThemeId() },
+            checker = { actual -> actual == id },
+        )
+    }
+
     fun switchIdeTheme(dark: Boolean) {
         val manager = driver.service<LafManagerRemote>()
         driver.withContext(OnDispatcher.EDT) {
@@ -546,6 +570,7 @@ private interface FileEditorRemote
 @Remote("com.intellij.ide.ui.LafManager")
 private interface LafManagerRemote {
     fun getCurrentUIThemeLookAndFeel(): UIThemeLookAndFeelInfoRemote
+    fun findLaf(themeId: String): UIThemeLookAndFeelInfoRemote?
     fun getDefaultLightLaf(): UIThemeLookAndFeelInfoRemote?
     fun getDefaultDarkLaf(): UIThemeLookAndFeelInfoRemote?
     fun setCurrentUIThemeLookAndFeel(lookAndFeelInfo: UIThemeLookAndFeelInfoRemote)
@@ -554,6 +579,7 @@ private interface LafManagerRemote {
 
 @Remote("com.intellij.ide.ui.laf.UIThemeLookAndFeelInfo")
 private interface UIThemeLookAndFeelInfoRemote {
+    fun getId(): String
     fun isDark(): Boolean
 }
 
