@@ -59,7 +59,16 @@ The independent no-JCEF `MarkFlowStarterHeadingRobotTest` now belongs to
 `core-editing` (its retained evidence is under `core-editing/heading-robot`);
 select that shard for the OS-click proof. The `derived-content` shard retains
 both JCEF-enabled suites and the bounded Manifest phase ledger
-(`manifest-progress.tsv`). Full mode still runs every suite exactly once.
+(`manifest-progress.tsv`). Full mode runs each canonical proof once.
+The `ordinary-markdown` shard runs `MarkFlowStarterSharedOrdinaryMarkdownTest`:
+one no-JCEF IDE session with four distinct fixture projects (hard line break,
+list indent, table and task list). The existing individual test classes remain
+explicitly allowlisted for isolated `target_suite` diagnostics; they are not
+added to the full CI matrix. The shared result must record all four claims,
+exact source/package identity, one launch request, three project switches and
+successful session return; no partial cohort can satisfy the required shard.
+For a local run, select the shared class or one individual diagnostic class
+with `--tests` rather than running both.
 
 The separately named `Targeted E2E Diagnostic Gate` verifies the chosen
 shard/visual result. It must never be treated as the required

@@ -3,24 +3,30 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-REQUIRED_SUITES = {
-    "com.algorist.markflow.e2e.MarkFlowStarterDegradedPathTest",
+SHARED_ORDINARY_SUITE = "com.algorist.markflow.e2e.MarkFlowStarterSharedOrdinaryMarkdownTest"
+ORDINARY_DIAGNOSTIC_SUITES = {
+    "com.algorist.markflow.e2e.MarkFlowStarterHardLineBreakTest",
     "com.algorist.markflow.e2e.MarkFlowStarterListIndentTest",
-    "com.algorist.markflow.e2e.MarkFlowStarterSplitEditorTest",
-    "com.algorist.markflow.e2e.MarkFlowStarterSmokeTest",
     "com.algorist.markflow.e2e.MarkFlowStarterTableTest",
     "com.algorist.markflow.e2e.MarkFlowStarterTaskListTest",
+}
+ORDINARY_CLAIMS = ("hard-line-break", "list-indent", "table", "task-list")
+REQUIRED_SUITES = {
+    SHARED_ORDINARY_SUITE,
+    "com.algorist.markflow.e2e.MarkFlowStarterDegradedPathTest",
+    "com.algorist.markflow.e2e.MarkFlowStarterSplitEditorTest",
+    "com.algorist.markflow.e2e.MarkFlowStarterSmokeTest",
     "com.algorist.markflow.e2e.MarkFlowStarterSharedJcefDerivedContentTest",
     "com.algorist.markflow.e2e.MarkFlowStarterDifferentialManifestTest",
     "com.algorist.markflow.e2e.MarkFlowStarterHeadingRobotTest",
     "com.algorist.markflow.e2e.MarkFlowStarterFullProductJourneyTest",
-    "com.algorist.markflow.e2e.MarkFlowStarterHardLineBreakTest",
 }
 MARKFLOW_MARKER = "com.algorist.markflow."
 MARKFLOW_FRAME = re.compile(r"(?m)^\s*at\s+com\.algorist\.markflow\.")
@@ -65,7 +71,32 @@ def _log_records(lines: list[str]) -> list[tuple[int, list[str]]]:
     return records
 
 
-def analyze(root: Path, required_suites: set[str] | None = None) -> dict:
+def ordinary_result(root: Path, source_head: str | None, plugin_sha: str | None) -> list[str]:
+    lines = _read(root / "shared-result.txt").splitlines()
+    if len(lines) != 6 + len(ORDINARY_CLAIMS):
+        return ["shared ordinary Markdown result missing or incomplete"]
+    expected = (
+        r"schema=markflow-starter-shared-ordinary/v1",
+        r"source_head=[0-9a-f]{40}",
+        r"plugin_sha256=[0-9a-f]{64}",
+        r"ide_launch_requests=1",
+        r"project_switches=3",
+        r"session_returned=true",
+    )
+    if any(re.fullmatch(pattern, line) is None for pattern, line in zip(expected, lines[:6])):
+        return ["shared ordinary Markdown identity or lifecycle mismatch"]
+    if source_head is not None and lines[1] != "source_head=" + source_head:
+        return ["shared ordinary Markdown source HEAD mismatch"]
+    if plugin_sha is not None and lines[2] != "plugin_sha256=" + plugin_sha:
+        return ["shared ordinary Markdown plugin digest mismatch"]
+    if any(re.fullmatch(r"claim=" + re.escape(claim) + r" elapsed_ms=[0-9]+", line) is None
+           for claim, line in zip(ORDINARY_CLAIMS, lines[6:])):
+        return ["shared ordinary Markdown claim inventory mismatch"]
+    return []
+
+
+def analyze(root: Path, required_suites: set[str] | None = None, *,
+            source_head: str | None = None, plugin_sha: str | None = None) -> dict:
     required_suites = set(REQUIRED_SUITES if required_suites is None else required_suites)
     junit_files = sorted((root / "test-results").glob("TEST-*.xml"))
     discovered = set()
@@ -159,6 +190,10 @@ def analyze(root: Path, required_suites: set[str] | None = None) -> dict:
                 )
 
     reasons = []
+    if SHARED_ORDINARY_SUITE in required_suites:
+        reasons.extend(ordinary_result(root, source_head, plugin_sha))
+        if discovered & ORDINARY_DIAGNOSTIC_SUITES:
+            reasons.append("canonical ordinary proof duplicated by isolated diagnostic suite")
     if parse_errors:
         reasons.append("JUnit XML parse failure")
     if not junit_files:
@@ -214,6 +249,17 @@ def _write_required_suites(
     skipped_suite: str | None = None,
 ) -> None:
     required_suites = set(REQUIRED_SUITES if required_suites is None else required_suites)
+    if SHARED_ORDINARY_SUITE in required_suites:
+        # Self-test fixture only: production evidence is written by the actual IDE test.
+        (root / "shared-result.txt").write_text("\n".join([
+            "schema=markflow-starter-shared-ordinary/v1",
+            "source_head=" + "a" * 40,
+            "plugin_sha256=" + "b" * 64,
+            "ide_launch_requests=1",
+            "project_switches=3",
+            "session_returned=true",
+            *(f"claim={claim} elapsed_ms=1" for claim in ORDINARY_CLAIMS),
+        ]) + "\n", encoding="utf-8")
     result_dir = root / "test-results"
     result_dir.mkdir(parents=True, exist_ok=True)
     for suite in required_suites:
@@ -311,6 +357,31 @@ def self_test() -> None:
         assert result["verdict"] == "FAIL", result
         assert result["junit"]["skipped"] == 1, result
 
+    with tempfile.TemporaryDirectory(prefix="markflow-ordinary-claims-") as temp:
+        root = Path(temp)
+        required = {SHARED_ORDINARY_SUITE}
+        _write_required_suites(root, required_suites=required)
+        _write_platform_log(root)
+        result = root / "shared-result.txt"
+        correct = result.read_text(encoding="utf-8")
+        assert analyze(root, required, source_head="a" * 40, plugin_sha="b" * 64)["verdict"] == "PASS"
+        assert analyze(root, required, source_head="c" * 40)["verdict"] == "FAIL"
+        assert analyze(root, required, plugin_sha="c" * 64)["verdict"] == "FAIL"
+        for altered in (correct.replace("project_switches=3", "project_switches=2"),
+                        correct.replace("ide_launch_requests=1", "ide_launch_requests=2"),
+                        correct.replace("session_returned=true", "session_returned=false"),
+                        correct.replace("claim=task-list", "claim=table"),
+                        correct.rsplit("claim=task-list", 1)[0]):
+            result.write_text(altered, encoding="utf-8")
+            assert analyze(root, required)["verdict"] == "FAIL"
+        result.unlink()
+        assert analyze(root, required)["verdict"] == "FAIL"
+        isolated = {next(iter(ORDINARY_DIAGNOSTIC_SUITES))}
+        _write_required_suites(root, required_suites=isolated)
+        assert analyze(root, isolated)["verdict"] == "PASS"
+        result.write_text(correct, encoding="utf-8")
+        assert analyze(root, required)["verdict"] == "FAIL"
+
     print("starter-driver diagnostics self-test passed")
 
 
@@ -332,13 +403,19 @@ def main() -> int:
         return 0
 
     requested = set(args.required_suite)
-    unknown = sorted(requested - REQUIRED_SUITES)
+    unknown = sorted(requested - (REQUIRED_SUITES | ORDINARY_DIAGNOSTIC_SUITES))
     if unknown:
         parser.error("unknown required suite(s): " + ", ".join(unknown))
     required_suites = requested or set(REQUIRED_SUITES)
 
     root = Path(args.root).resolve()
-    result = analyze(root, required_suites=required_suites)
+    if SHARED_ORDINARY_SUITE in required_suites and not all(
+        os.environ.get(name) for name in ("STARTER_SOURCE_SHA", "E2E_PLUGIN_SHA256")
+    ):
+        parser.error("shared ordinary Markdown gate requires exact source and plugin identity")
+    result = analyze(root, required_suites=required_suites,
+                     source_head=os.environ.get("STARTER_SOURCE_SHA"),
+                     plugin_sha=os.environ.get("E2E_PLUGIN_SHA256"))
     payload = json.dumps(result, indent=2, sort_keys=True)
     if args.output:
         output = Path(args.output)
