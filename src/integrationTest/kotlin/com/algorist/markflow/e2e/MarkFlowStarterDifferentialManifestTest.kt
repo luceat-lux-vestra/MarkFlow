@@ -647,6 +647,15 @@ class MarkFlowStarterDifferentialManifestTest {
                     var caseFailure: Throwable? = null
                     var caseReferenceBrowserTracked = false
                     var controlledPlatformPreviewBaseline: String? = null
+                    var referencePaintAttempts = 0
+                    var referencePaintVisible = 0
+                    var referencePaintPngWrites = 0
+                    var referencePaintAnchorRecaptures = 0
+                    var referencePaintIdleNanos = 0L
+                    var referencePaintCaptureNanos = 0L
+                    var referencePaintPngNanos = 0L
+                    var referencePaintBlankPngNanos = 0L
+                    var referencePaintPredicateNanos = 0L
                     try {
                         val editor = markFlow.openMarkdown(entry.id + ".md")
                         caseEditor = editor
@@ -1457,12 +1466,31 @@ class MarkFlowStarterDifferentialManifestTest {
                                 )
                             }
                             fun captureReferencePaint(): Boolean {
+                                // Measure the existing proof path without changing the raster,
+                                // write order, polling, failure diagnostics or readiness predicate.
+                                referencePaintAttempts++
+                                val idleStart = System.nanoTime()
                                 robot.waitForIdle()
+                                val captureStart = System.nanoTime()
+                                referencePaintIdleNanos += captureStart - idleStart
                                 val image = robot.createScreenCapture(requireNotNull(reference))
+                                val pngStart = System.nanoTime()
+                                referencePaintCaptureNanos += pngStart - captureStart
                                 check(ImageIO.write(
                                     image, "png", dest.resolve("intellij-preview.png").toFile()
                                 ))
-                                return diagnostics.referenceHasVisibleContent(image)
+                                val predicateStart = System.nanoTime()
+                                val pngElapsed = predicateStart - pngStart
+                                referencePaintPngNanos += pngElapsed
+                                referencePaintPngWrites++
+                                val visible = diagnostics.referenceHasVisibleContent(image)
+                                referencePaintPredicateNanos += System.nanoTime() - predicateStart
+                                if (visible) {
+                                    referencePaintVisible++
+                                } else {
+                                    referencePaintBlankPngNanos += pngElapsed
+                                }
+                                return visible
                             }
                             if (contract == "acceptance") {
                                 // FULL_CORPUS_REFERENCE_BLANK_RECOVERY_ONCE:
@@ -1824,6 +1852,7 @@ class MarkFlowStarterDifferentialManifestTest {
                                 } && anchored.lineSequence().any {
                                     it == "target_visible=true"
                                 }) { "#498 bundled Preview exact source range drifted before screenshot" }
+                                referencePaintAnchorRecaptures++
                                 check(captureReferencePaint()) {
                                     "#498 reviewed bundled Preview source-range capture is blank"
                                 }
@@ -1883,6 +1912,7 @@ class MarkFlowStarterDifferentialManifestTest {
                                 check(anchored.lineSequence().any {
                                     it == "target_visible=true"
                                 }) { "Bundled Preview source anchor drifted before screenshot" }
+                                referencePaintAnchorRecaptures++
                                 check(captureReferencePaint()) {
                                     "Reviewed bundled Preview source-anchor capture is blank"
                                 }
@@ -2483,6 +2513,23 @@ class MarkFlowStarterDifferentialManifestTest {
                             cause.javaClass.name + ": " + cause.message + "\n")
                         deferredDriverFailure = cause
                     } finally {
+                        if (referencePaintAttempts > 0) {
+                            // One bounded diagnostic record per attempted case; nanoseconds
+                            // measure completed operations, not waitFor sleep or DOM probes.
+                            println(
+                                "MARKFLOW_REFERENCE_PAINT_TIMING schema=markflow-reference-paint-timing/v1" +
+                                    " source_head=" + sourceHead + " case_id=" + entry.id +
+                                    " attempts=" + referencePaintAttempts +
+                                    " visible=" + referencePaintVisible +
+                                    " png_writes=" + referencePaintPngWrites +
+                                    " anchor_recaptures=" + referencePaintAnchorRecaptures +
+                                    " idle_ns=" + referencePaintIdleNanos +
+                                    " capture_ns=" + referencePaintCaptureNanos +
+                                    " png_ns=" + referencePaintPngNanos +
+                                    " blank_png_ns=" + referencePaintBlankPngNanos +
+                                    " predicate_ns=" + referencePaintPredicateNanos
+                            )
+                        }
                         // FULL_CORPUS_CASE_EDITOR_LIFECYCLE_CLOSE:
                         // Every manifest case owns a TextEditorWithPreview. Leaving
                         // prior cases open accumulates bundled JCEF clients until the
