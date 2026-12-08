@@ -80,9 +80,12 @@ with `--tests` rather than running both.
 The `core-editing` shard runs `MarkFlowStarterSharedCoreSmokeTest` (three original
 Smoke proofs: thematic break, production persistence and reference definition,
 one IDE across distinct fixture projects) and the independent
-`MarkFlowStarterHeadingRobotTest`. Shared Core restores the exact UI theme ID,
+`MarkFlowStarterHeadingRobotTest`. Shared Core restores the exact UI theme ID using the original descriptor,
 closes the retained Editor and checks the sole project path at each boundary;
 clipboard/caret/column-mode cleanup and external reload remain in their proofs.
+Each next fixture opens in a new frame in the same IDE process; the previous
+project is explicitly closed and disposed before its successor's proof. No
+application-wide project-opening preference is written.
 The result requires exact source/package identity, ordered three claims, two
 project switches, successful session return, a matching real Starter launcher
 PID and native IDEA startup/shutdown. The Heading Robot has its own verified

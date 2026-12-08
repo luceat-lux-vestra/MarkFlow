@@ -111,21 +111,27 @@ class MarkFlowIdeDriver(private val driver: Driver) {
         }
     }
 
-    fun restoreIdeTheme(id: String) {
+    /** Capture the original descriptor, avoiding internal theme lookup APIs. */
+    fun captureIdeThemeRestorer(): () -> Unit {
         val manager = driver.service<LafManagerRemote>()
-        driver.withContext(OnDispatcher.EDT) {
-            if (manager.getCurrentUIThemeLookAndFeel().getId() != id) {
-                val target = checkNotNull(manager.findLaf(id)) { "Original IntelliJ theme is unavailable: $id" }
-                manager.setCurrentUIThemeLookAndFeel(target)
-                manager.updateUI()
-            }
+        val original = driver.withContext(OnDispatcher.EDT) {
+            manager.getCurrentUIThemeLookAndFeel()
         }
-        waitFor(
-            message = "IntelliJ UI theme restores exact original id",
-            timeout = 20.seconds,
-            getter = { ideThemeId() },
-            checker = { actual -> actual == id },
-        )
+        val id = driver.withContext(OnDispatcher.EDT) { original.getId() }
+        return {
+            driver.withContext(OnDispatcher.EDT) {
+                if (manager.getCurrentUIThemeLookAndFeel().getId() != id) {
+                    manager.setCurrentUIThemeLookAndFeel(original)
+                    manager.updateUI()
+                }
+            }
+            waitFor(
+                message = "IntelliJ UI theme restores exact original id",
+                timeout = 20.seconds,
+                getter = { ideThemeId() },
+                checker = { actual -> actual == id },
+            )
+        }
     }
 
     fun switchIdeTheme(dark: Boolean) {
@@ -570,7 +576,6 @@ private interface FileEditorRemote
 @Remote("com.intellij.ide.ui.LafManager")
 private interface LafManagerRemote {
     fun getCurrentUIThemeLookAndFeel(): UIThemeLookAndFeelInfoRemote
-    fun findLaf(themeId: String): UIThemeLookAndFeelInfoRemote?
     fun getDefaultLightLaf(): UIThemeLookAndFeelInfoRemote?
     fun getDefaultDarkLaf(): UIThemeLookAndFeelInfoRemote?
     fun setCurrentUIThemeLookAndFeel(lookAndFeelInfo: UIThemeLookAndFeelInfoRemote)

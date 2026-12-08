@@ -386,6 +386,8 @@ def analyze(root: Path, required_suites: set[str] | None = None, *,
         reasons.extend(process_reasons)
         if discovered & ORDINARY_DIAGNOSTIC_SUITES:
             reasons.append("canonical ordinary proof duplicated by isolated diagnostic suite")
+    if {SHARED_CORE_SUITE, CORE_DIAGNOSTIC_SUITE} <= discovered:
+        reasons.append("mixed canonical and isolated Core Smoke suite evidence")
     core_process = None
     if SHARED_CORE_SUITE in required_suites:
         core_process, core_reasons = core_process_gate(root, required_suites, discovered, source_head, plugin_sha)
@@ -717,6 +719,9 @@ def self_test() -> None:
         assert analyze(root, required)["verdict"] == "PASS"
         _write_required_suites(root, required_suites={CORE_DIAGNOSTIC_SUITE})
         assert analyze(root, required)["verdict"] == "FAIL"
+        isolated_request = analyze(root, {CORE_DIAGNOSTIC_SUITE})
+        assert isolated_request["verdict"] == "FAIL", isolated_request
+        assert "mixed canonical and isolated Core Smoke suite evidence" in isolated_request["reasons"]
 
     with tempfile.TemporaryDirectory(prefix="markflow-core-targeted-") as temp:
         root = Path(temp)

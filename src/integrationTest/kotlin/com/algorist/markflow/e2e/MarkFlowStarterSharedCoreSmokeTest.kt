@@ -3,6 +3,7 @@ package com.algorist.markflow.e2e
 import com.intellij.driver.client.Driver
 import com.intellij.driver.client.Remote
 import com.intellij.driver.client.service
+import com.intellij.driver.model.OnDispatcher
 import com.intellij.driver.sdk.Project
 import com.intellij.driver.sdk.ProjectManager
 import com.intellij.driver.sdk.singleProject
@@ -68,17 +69,24 @@ class MarkFlowStarterSharedCoreSmokeTest {
                     val project = projects.getValue(claim)
                     if (index > 0) {
                         val switchStart = System.nanoTime()
-                        val settings = service<CoreGeneralSettingsRemote>()
-                        val baselineOpenMode = settings.getConfirmOpenNewProject()
-                        try {
-                            settings.setConfirmOpenNewProject(CORE_OPEN_PROJECT_SAME_WINDOW)
-                            val opened = utility(CoreProjectUtilRemote::class).openOrImport(
-                                project.toString(), previous, false,
-                            )
-                            checkNotNull(opened) { "Cannot open Core Smoke fixture: " + claim.id }
-                        } finally {
-                            settings.setConfirmOpenNewProject(baselineOpenMode)
-                            check(settings.getConfirmOpenNewProject() == baselineOpenMode)
+                        // Never mutate the application-wide project-opening preference:
+                        // its effective value cannot distinguish unset from explicit Ask.
+                        // Open the next fixture in this IDE, then close the old project.
+                        // On open failure, preserve that failure and let the owner tear down.
+                        val opened = checkNotNull(
+                            utility(CoreProjectUtilRemote::class).openOrImport(project.toString(), null, true),
+                        ) { "Cannot open Core Smoke fixture in current IDE: " + claim.id }
+                        check(Path.of(opened.getBasePath()).toAbsolutePath().normalize() == project) {
+                            "Unexpected newly opened Core Smoke fixture: " + claim.id
+                        }
+                        val manager = service<CoreProjectManagerRemote>()
+                        val previousProject = previous
+                        val previousState = cast(previousProject, CoreProjectStateRemote::class)
+                        check(withContext(OnDispatcher.EDT) { manager.closeAndDispose(previousProject) }) {
+                            "Cannot close and dispose previous Core Smoke project: " + claim.id
+                        }
+                        check(withContext(OnDispatcher.EDT) { previousState.isDisposed() }) {
+                            "Previous Core Smoke project was not disposed: " + claim.id
                         }
                         waitFor(
                             message = "previous Core Smoke project closes and next fixture becomes sole open project",
@@ -148,10 +156,12 @@ private interface CoreProjectUtilRemote {
     fun openOrImport(path: String, projectToClose: Project?, forceOpenInNewFrame: Boolean): Project?
 }
 
-@Remote("com.intellij.ide.GeneralSettings")
-private interface CoreGeneralSettingsRemote {
-    fun getConfirmOpenNewProject(): Int
-    fun setConfirmOpenNewProject(mode: Int)
+@Remote("com.intellij.openapi.project.ProjectManager")
+private interface CoreProjectManagerRemote {
+    fun closeAndDispose(project: Project): Boolean
 }
 
-private const val CORE_OPEN_PROJECT_SAME_WINDOW = 1
+@Remote("com.intellij.openapi.project.Project")
+private interface CoreProjectStateRemote {
+    fun isDisposed(): Boolean
+}

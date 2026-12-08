@@ -640,6 +640,7 @@ class MarkFlowStarterSmokeTest {
         val themeStampBefore = markFlow.modificationStamp(reopened)
         val initialDarkTheme = markFlow.isIdeThemeDark()
         val initialThemeId = markFlow.ideThemeId()
+        val restoreTheme = markFlow.captureIdeThemeRestorer()
         try {
             markFlow.switchIdeTheme(dark = !initialDarkTheme)
             waitFor(
@@ -672,7 +673,7 @@ class MarkFlowStarterSmokeTest {
             }
             markFlow.assertProductionProjectionStillAttached(reopened)
 
-            markFlow.restoreIdeTheme(initialThemeId)
+            restoreTheme()
             waitFor(
                 message = "reference-definition fold survives restored IDE theme",
                 timeout = 20.seconds,
@@ -696,7 +697,7 @@ class MarkFlowStarterSmokeTest {
             }
         } finally {
             if (markFlow.ideThemeId() != initialThemeId) {
-                markFlow.restoreIdeTheme(initialThemeId)
+                restoreTheme()
             }
         }
 
@@ -929,6 +930,7 @@ class MarkFlowStarterSmokeTest {
         val themeStampBefore = markFlow.modificationStamp(reopened)
         val initialDarkTheme = markFlow.isIdeThemeDark()
         val initialThemeId = markFlow.ideThemeId()
+        val restoreTheme = markFlow.captureIdeThemeRestorer()
         try {
             markFlow.switchIdeTheme(dark = !initialDarkTheme)
             waitFor(
@@ -949,7 +951,7 @@ class MarkFlowStarterSmokeTest {
             markFlow.assertProductionProjectionStillAttached(reopened)
         } finally {
             if (markFlow.ideThemeId() != initialThemeId) {
-                markFlow.restoreIdeTheme(initialThemeId)
+                restoreTheme()
             }
         }
         waitFor(
