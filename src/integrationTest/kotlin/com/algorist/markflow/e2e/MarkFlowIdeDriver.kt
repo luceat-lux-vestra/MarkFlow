@@ -125,7 +125,8 @@ class MarkFlowIdeDriver(private val driver: Driver) {
                     manager.updateUI()
                 }
             }
-            waitFor(
+            // The enclosing () -> Unit must not infer Unit as the SDK value type.
+            waitFor<String>(
                 message = "IntelliJ UI theme restores exact original id",
                 timeout = 20.seconds,
                 getter = { ideThemeId() },
