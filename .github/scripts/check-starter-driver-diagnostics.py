@@ -18,6 +18,24 @@ ORDINARY_DIAGNOSTIC_SUITES = {
     "com.algorist.markflow.e2e.MarkFlowStarterTaskListTest",
 }
 ORDINARY_CLAIMS = ("hard-line-break", "list-indent", "table", "task-list")
+ORDINARY_CONTEXT = "markflow-shared-ordinary-markdown"
+ORDINARY_TEST = "fourOrdinaryMarkdownProofsShareOneIdeAcrossDistinctProjects()"
+# Pinned Starter external-process log and IDEA AppStarter records, observed in
+# the real #676 JUnit XML/idea.log. Match the launcher rather than installer,
+# git or Java version-check subprocesses. No test-owned launch counter here.
+STARTER_PROCESS_START = re.compile(
+    r"^\[\d{2}:\d{2}:\d{2}\]:\s+\.\.\. started external process "
+    r"`(run-ide-[^`]+)` with process ID = ([1-9]\d*)\s*$"
+)
+STARTER_PROCESS_EXIT = re.compile(
+    r"^\[\d{2}:\d{2}:\d{2}\]:\s+\.\.\. process "
+    r"`(run-ide-[^`]+)` \(pid=([1-9]\d*)\) exited on its own with code "
+    r"(-?\d+) before the \d+s timeout\.\s*$"
+)
+APP_STARTER_RECORD = re.compile(
+    r"^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2},\d{3}\s+"
+    r"\[\s*\d+\]\s+INFO - #c\.i\.p\.i\.b\.AppStarter - (.*)$"
+)
 REQUIRED_SUITES = {
     SHARED_ORDINARY_SUITE,
     "com.algorist.markflow.e2e.MarkFlowStarterDegradedPathTest",
@@ -93,6 +111,93 @@ def ordinary_result(root: Path, source_head: str | None, plugin_sha: str | None)
            for claim, line in zip(ORDINARY_CLAIMS, lines[6:])):
         return ["shared ordinary Markdown claim inventory mismatch"]
     return []
+
+
+def ordinary_process_evidence(root: Path, *, only_shared: bool) -> tuple[dict, list[str]]:
+    """Cross-check the actual Starter launcher and native IDEA lifecycle, not requests."""
+    evidence: dict = {
+        "starterLaunches": [], "starterExits": [], "ideaEvents": [], "ideaLogs": [],
+    }
+    reasons: list[str] = []
+    try:
+        suite = ET.parse(root / "test-results" / f"TEST-{SHARED_ORDINARY_SUITE}.xml").getroot()
+        cases = suite.findall("testcase")
+        if (suite.get("name") != SHARED_ORDINARY_SUITE or suite.get("tests") != "1"
+                or len(cases) != 1 or cases[0].get("name") != ORDINARY_TEST
+                or cases[0].get("classname") != SHARED_ORDINARY_SUITE):
+            reasons.append("shared ordinary Markdown JUnit test identity mismatch")
+        output = suite.findtext("system-out") or ""
+    except (ET.ParseError, OSError):
+        output = ""
+        reasons.append("shared ordinary Markdown process stdout missing")
+
+    launches = []
+    exits = []
+    for index, line in enumerate(output.splitlines()):
+        if match := STARTER_PROCESS_START.fullmatch(line):
+            launches.append((index, *match.groups()))
+        if match := STARTER_PROCESS_EXIT.fullmatch(line):
+            exits.append((index, *match.groups()))
+    evidence["starterLaunches"] = [{"name": name, "pid": pid} for _, name, pid in launches]
+    evidence["starterExits"] = [
+        {"name": name, "pid": pid, "code": int(code)} for _, name, pid, code in exits
+    ]
+    launcher = "run-ide-" + ORDINARY_CONTEXT
+    pid = None
+    if len(launches) == len(exits) == 1:
+        start_index, start_name, start_pid = launches[0]
+        exit_index, exit_name, exit_pid, code = exits[0]
+        if (start_name == exit_name == launcher and start_pid == exit_pid
+                and code == "0" and start_index < exit_index):
+            pid = start_pid
+    if pid is None:
+        reasons.append("shared ordinary Markdown requires one actual Starter launch and matching normal exit")
+
+    # The workflow starts with a fresh evidence directory, then copies fresh log
+    # directories after the run. Count every IDEA log in the dedicated shard;
+    # for aggregate diagnostics select only the named cohort's directory.
+    logs = [
+        path for path in (root / "logs").rglob("idea.log*")
+        if path.is_file() and (only_shared or ORDINARY_CONTEXT in path.parts)
+    ]
+    evidence["ideaLogs"] = sorted(str(path.relative_to(root)) for path in logs)
+    directories = {path.parent for path in logs}
+    if (len(directories) != 1 or not logs
+            or any(ORDINARY_CONTEXT not in path.parts for path in logs)
+            or not any(path.name == "idea.log" for path in logs)):
+        reasons.append("shared ordinary Markdown requires one fresh cohort IDEA log directory")
+    # IDEA rotates idea.log to idea.log.N. Read oldest to newest so a
+    # rollover cannot conceal a second launch or satisfy shutdown before start.
+    rotations = []
+    for path in logs:
+        match = re.fullmatch(r"idea\.log(?:\.([1-9]\d*))?", path.name)
+        if match is None:
+            reasons.append("shared ordinary Markdown unsupported IDEA log rotation")
+        else:
+            rotations.append((int(match.group(1) or 0), path))
+    events = []
+    for _, path in sorted(rotations, reverse=True):
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeError):
+            reasons.append("shared ordinary Markdown unreadable IDEA log")
+            continue
+        for line in lines:
+            match = APP_STARTER_RECORD.fullmatch(line)
+            if match is None:
+                continue
+            message = match.group(1)
+            if re.fullmatch(r"-+ IDE STARTED -+", message):
+                events.append(("started", None))
+            elif match := re.fullmatch(r"PID: ([1-9]\d*)", message):
+                events.append(("pid", match.group(1)))
+            elif re.fullmatch(r"-+ IDE SHUTDOWN -+", message):
+                events.append(("shutdown", None))
+    evidence["ideaEvents"] = [{"event": event, "pid": value} for event, value in events]
+    if pid is None or events != [("started", None), ("pid", pid), ("shutdown", None)]:
+        reasons.append("shared ordinary Markdown IDEA startup/PID/shutdown does not match the actual Starter process")
+    evidence["verified"] = not reasons
+    return evidence, reasons
 
 
 def analyze(root: Path, required_suites: set[str] | None = None, *,
@@ -190,8 +295,13 @@ def analyze(root: Path, required_suites: set[str] | None = None, *,
                 )
 
     reasons = []
+    ordinary_process = None
     if SHARED_ORDINARY_SUITE in required_suites:
         reasons.extend(ordinary_result(root, source_head, plugin_sha))
+        ordinary_process, process_reasons = ordinary_process_evidence(
+            root, only_shared=required_suites == {SHARED_ORDINARY_SUITE},
+        )
+        reasons.extend(process_reasons)
         if discovered & ORDINARY_DIAGNOSTIC_SUITES:
             reasons.append("canonical ordinary proof duplicated by isolated diagnostic suite")
     if parse_errors:
@@ -230,6 +340,7 @@ def analyze(root: Path, required_suites: set[str] | None = None, *,
         },
         "ide": {
             "ideaLogs": len(idea_logs),
+            "sharedOrdinaryProcess": ordinary_process,
             "errorCaptures": len(captures),
             "markflowErrorCaptures": len(markflow_captures),
             "platformOnlyErrorCaptures": len(captures) - len(markflow_captures),
@@ -264,10 +375,24 @@ def _write_required_suites(
     result_dir.mkdir(parents=True, exist_ok=True)
     for suite in required_suites:
         skipped = "1" if suite == skipped_suite else "0"
-        (result_dir / f"TEST-{suite}.xml").write_text(
-            f'<testsuite name="{suite}" tests="1" failures="0" errors="0" skipped="{skipped}"></testsuite>',
-            encoding="utf-8",
-        )
+        xml = ET.Element("testsuite", name=suite, tests="1", failures="0", errors="0", skipped=skipped)
+        if suite == SHARED_ORDINARY_SUITE:
+            ET.SubElement(xml, "testcase", name=ORDINARY_TEST, classname=suite)
+            ET.SubElement(xml, "system-out").text = (
+                "[06:00:00]:   ... started external process `run-ide-" + ORDINARY_CONTEXT +
+                "` with process ID = 1234\n"
+                "[06:00:01]:    ... process `run-ide-" + ORDINARY_CONTEXT +
+                "` (pid=1234) exited on its own with code 0 before the 720s timeout.\n"
+            )
+            log_dir = root / "logs/out/ide-tests" / ORDINARY_CONTEXT / "log"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            (log_dir / "idea.log").write_text(
+                "2026-01-01 06:00:00,000 [      1] INFO - #c.i.p.i.b.AppStarter - --- IDE STARTED ---\n"
+                "2026-01-01 06:00:00,001 [      2] INFO - #c.i.p.i.b.AppStarter - PID: 1234\n"
+                "2026-01-01 06:00:01,000 [   1001] INFO - #c.i.p.i.b.AppStarter - --- IDE SHUTDOWN ---\n",
+                encoding="utf-8",
+            )
+        ET.ElementTree(xml).write(result_dir / f"TEST-{suite}.xml", encoding="utf-8")
 
 
 def _write_platform_log(root: Path) -> Path:
@@ -361,7 +486,6 @@ def self_test() -> None:
         root = Path(temp)
         required = {SHARED_ORDINARY_SUITE}
         _write_required_suites(root, required_suites=required)
-        _write_platform_log(root)
         result = root / "shared-result.txt"
         correct = result.read_text(encoding="utf-8")
         assert analyze(root, required, source_head="a" * 40, plugin_sha="b" * 64)["verdict"] == "PASS"
@@ -376,6 +500,51 @@ def self_test() -> None:
             assert analyze(root, required)["verdict"] == "FAIL"
         result.unlink()
         assert analyze(root, required)["verdict"] == "FAIL"
+        result.write_text(correct, encoding="utf-8")
+        xml = root / "test-results" / f"TEST-{SHARED_ORDINARY_SUITE}.xml"
+        xml_correct = xml.read_text(encoding="utf-8")
+        log = next((root / "logs").rglob("idea.log"))
+        log_correct = log.read_text(encoding="utf-8")
+        for altered_xml in (
+            xml_correct.replace("with process ID = 1234", "with process ID = 9876"),
+            xml_correct.replace("exited on its own with code 0", "exited on its own with code 1"),
+            xml_correct.replace("exited on its own", "was killed"),
+            xml_correct.replace("started external process", "requested external process"),
+            xml_correct.replace(ORDINARY_TEST, "wrongTest()"),
+            xml_correct.replace("run-ide-" + ORDINARY_CONTEXT, "run-ide-unexpected"),
+            xml_correct.replace("</system-out>", xml_correct.split("<system-out>", 1)[1].split("</system-out>", 1)[0] + "</system-out>"),
+        ):
+            xml.write_text(altered_xml, encoding="utf-8")
+            rejected = analyze(root, required)
+            assert rejected["verdict"] == "FAIL" and not rejected["ide"]["sharedOrdinaryProcess"]["verified"], rejected
+        xml.write_text(xml_correct, encoding="utf-8")
+        for altered_log in (
+            log_correct.replace("IDE STARTED", "IDE REQUESTED"),
+            log_correct.replace("PID: 1234", "PID: 9876"),
+            log_correct.replace("IDE SHUTDOWN", "IDE STILL RUNNING"),
+            log_correct + log_correct,
+        ):
+            log.write_text(altered_log, encoding="utf-8")
+            rejected = analyze(root, required)
+            assert rejected["verdict"] == "FAIL" and not rejected["ide"]["sharedOrdinaryProcess"]["verified"], rejected
+        # A normal rotation passes; a hidden duplicate launch in rotation does not.
+        rotated = log.with_name("idea.log.1")
+        first, *rest = log_correct.splitlines(keepends=True)
+        rotated.write_text(first, encoding="utf-8")
+        log.write_text("".join(rest), encoding="utf-8")
+        assert analyze(root, required)["verdict"] == "PASS"
+        rotated.write_text(log_correct + first, encoding="utf-8")
+        assert analyze(root, required)["verdict"] == "FAIL"
+        rotated.unlink()
+        log.write_text(log_correct, encoding="utf-8")
+        invalid_rotation = log.with_name("idea.log.1.gz")
+        invalid_rotation.write_bytes(b"unreadable rotation")
+        assert analyze(root, required)["verdict"] == "FAIL"
+        invalid_rotation.unlink()
+        extra = _write_platform_log(root)
+        assert analyze(root, required)["verdict"] == "FAIL"
+        extra.unlink()
+        assert analyze(root, required)["verdict"] == "PASS"
         isolated = {next(iter(ORDINARY_DIAGNOSTIC_SUITES))}
         _write_required_suites(root, required_suites=isolated)
         assert analyze(root, isolated)["verdict"] == "PASS"

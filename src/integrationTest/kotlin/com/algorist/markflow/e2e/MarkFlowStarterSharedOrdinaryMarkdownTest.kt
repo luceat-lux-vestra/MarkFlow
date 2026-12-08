@@ -15,6 +15,7 @@ import org.junit.jupiter.api.Test
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.minutes
 
 /**
@@ -56,7 +57,14 @@ class MarkFlowStarterSharedOrdinaryMarkdownTest {
             }
             timer.begin()
             launches++
-            runOrdinarySession("markflow-shared-ordinary-markdown", projects.getValue(claims.first())) {
+            // The four proofs now share one process deadline. Use the existing bounded
+            // Manifest's 12-minute budget, leaving headroom under the unchanged 24-minute
+            // Gradle command limit. Isolated diagnostics retain Starter's 10-minute default.
+            runOrdinarySession(
+                "markflow-shared-ordinary-markdown",
+                projects.getValue(claims.first()),
+                runTimeout = 12.minutes,
+            ) {
                 waitForIndicators(5.minutes)
                 timer.ideReady()
                 val baselineTheme = MarkFlowIdeDriver(this).isIdeThemeDark()
@@ -162,7 +170,12 @@ internal fun runIsolatedOrdinaryProof(
 }
 
 /** One launch owner for both canonical and deliberately isolated diagnostic proofs. */
-internal fun runOrdinarySession(name: String, project: Path, body: Driver.() -> Unit) {
+internal fun runOrdinarySession(
+    name: String,
+    project: Path,
+    runTimeout: Duration = 10.minutes,
+    body: Driver.() -> Unit,
+) {
     val plugin = System.getProperty("path.to.build.plugin")
         ?.takeIf(String::isNotBlank)?.let(Path::of)
         ?: error("path.to.build.plugin is required by the Starter/Driver integration-test task")
@@ -179,7 +192,7 @@ internal fun runOrdinarySession(name: String, project: Path, body: Driver.() -> 
         addSystemProperty("ide.browser.jcef.testMode.enabled", true)
         addSystemProperty("idea.trust.all.projects", true)
         addSystemProperty("jb.consents.confirmation.enabled", false)
-    }.runIdeWithDriver().useDriverAndCloseIde {
+    }.runIdeWithDriver(runTimeout = runTimeout).useDriverAndCloseIde {
         body(this)
     }
 }
