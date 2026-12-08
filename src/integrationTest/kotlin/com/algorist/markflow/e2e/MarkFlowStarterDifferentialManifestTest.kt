@@ -25,6 +25,38 @@ import kotlin.time.Duration.Companion.seconds
 
 /** Stage D: capture proof only. Missing captures and visual acceptance never become PASS. */
 class MarkFlowStarterDifferentialManifestTest {
+    // Keep #646's exact native-close predicate and deadline. A timeout remains
+    // fatal even if the browser closes during this diagnostic observation.
+    private fun awaitBundledReferenceClose(
+        message: String,
+        evidence: Path,
+        closed: () -> Boolean,
+        snapshot: () -> String,
+    ) {
+        try {
+            waitFor(
+                message = message,
+                timeout = 20.seconds,
+                getter = closed,
+                checker = { it },
+            )
+        } catch (failure: WaitForException) {
+            runCatching {
+                Files.writeString(
+                    evidence,
+                    "phase=native-close-timeout\n" +
+                        "observed_at_ms=" + System.currentTimeMillis() + "\n" +
+                        snapshot(),
+                    StandardCharsets.UTF_8,
+                    java.nio.file.StandardOpenOption.APPEND,
+                )
+            }.exceptionOrNull()?.let { diagnosticFailure ->
+                failure.addSuppressed(diagnosticFailure)
+            }
+            throw failure
+        }
+    }
+
     private data class ReviewedSourceTarget(
         val sourceSha256: String,
         val line: Int,
@@ -1562,14 +1594,16 @@ class MarkFlowStarterDifferentialManifestTest {
                                             StandardCharsets.UTF_8,
                                             java.nio.file.StandardOpenOption.APPEND
                                         )
-                                        waitFor(
+                                        awaitBundledReferenceClose(
                                             message = "Bundled Preview native browser closed for recovery: " +
                                                 entry.id,
-                                            timeout = 20.seconds,
-                                            getter = { driver.withContext(OnDispatcher.EDT) {
+                                            evidence = dest.resolve("reference-recovery.txt"),
+                                            closed = { driver.withContext(OnDispatcher.EDT) {
                                                 preview.detachedReferenceBrowserClosed()
                                             } },
-                                            checker = { it }
+                                            snapshot = { driver.withContext(OnDispatcher.EDT) {
+                                                preview.detachedReferenceBrowserEvidence()
+                                            } },
                                         )
                                         heartbeat("case-reference-browser-closed", entry.id)
                                         Files.writeString(
@@ -2645,14 +2679,16 @@ class MarkFlowStarterDifferentialManifestTest {
                                         StandardCharsets.UTF_8,
                                         java.nio.file.StandardOpenOption.APPEND
                                     )
-                                    waitFor(
+                                    awaitBundledReferenceClose(
                                         message = "Bundled Preview native browser closed before next case: " +
                                             entry.id,
-                                        timeout = 20.seconds,
-                                        getter = { driver.withContext(OnDispatcher.EDT) {
+                                        evidence = dest.resolve("reference-lifecycle.txt"),
+                                        closed = { driver.withContext(OnDispatcher.EDT) {
                                             preview.detachedReferenceBrowserClosed()
                                         } },
-                                        checker = { it }
+                                        snapshot = { driver.withContext(OnDispatcher.EDT) {
+                                            preview.detachedReferenceBrowserEvidence()
+                                        } },
                                     )
                                     heartbeat("case-reference-native-close-complete", entry.id)
                                     Files.writeString(
