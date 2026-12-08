@@ -275,6 +275,30 @@ class MarkFlowStarterDifferentialManifestTest {
             "visual_reference_expectation\treview_result\tevidence_source_head\t" +
             "evidence_run_id\treview_note"
 
+    // Observational only: keep proof order and original readiness predicates/deadlines.
+    // Counts distinguish attempted and normally returned calls; elapsed includes failures.
+    private class ReadinessTimings {
+        private data class Sample(var calls: Int = 0, var returned: Int = 0, var nanos: Long = 0)
+        private val phases = linkedMapOf<String, Sample>()
+
+        fun <T> measure(phase: String, action: () -> T): T {
+            val sample = phases.getOrPut(phase) { Sample() }
+            sample.calls++
+            val start = System.nanoTime()
+            try {
+                val result = action()
+                sample.returned++
+                return result
+            } finally {
+                sample.nanos += System.nanoTime() - start
+            }
+        }
+
+        fun fields(): String = phases.entries.joinToString(" ") { (phase, sample) ->
+            "${phase}_calls=${sample.calls} ${phase}_returned=${sample.returned} ${phase}_ns=${sample.nanos}"
+        }
+    }
+
     @Test
     fun boundedManifestCasesCaptureActualReferenceAndNative() {
         val root = Path.of("").toAbsolutePath().normalize()
@@ -576,6 +600,7 @@ class MarkFlowStarterDifferentialManifestTest {
                 addSystemProperty("ide.ui.scale", "1.0")
             }
             val expectedIdeaExecutable = starterIdeExecutable(context)
+            val driverLaunchStart = System.nanoTime()
             context.runIdeWithDriver(
                 // IDEA Starter defaults the whole IDE process to 10 minutes. That is appropriate
                 // for the bounded PR capture, but the complete 89-case acceptance corpus cannot
@@ -593,7 +618,18 @@ class MarkFlowStarterDifferentialManifestTest {
                     }
                 }
             }.useDriverAndCloseIde {
-                waitForIndicators(5.minutes)
+                val driverCallbackNanos = System.nanoTime() - driverLaunchStart
+                val startupTimings = ReadinessTimings()
+                try {
+                    startupTimings.measure("initial_indicators") { waitForIndicators(5.minutes) }
+                } finally {
+                    println(
+                        "MARKFLOW_MANIFEST_STARTUP_TIMING schema=markflow-manifest-startup-timing/v1" +
+                            " source_head=" + sourceHead + " contract=" + contract +
+                            " launch_to_driver_callback_ns=" + driverCallbackNanos +
+                            " " + startupTimings.fields()
+                    )
+                }
                 heartbeat("ide-ready")
                 val driver = this
                 val markFlow = MarkFlowIdeDriver(driver)
@@ -615,33 +651,40 @@ class MarkFlowStarterDifferentialManifestTest {
                     editor: Editor,
                     caseId: String,
                     boundary: String,
+                    timings: ReadinessTimings,
                 ): Rectangle {
                     var lastObserved: Rectangle? = null
                     for (attempt in 1..3) {
-                        driver.withContext(OnDispatcher.EDT) {
-                            visual.normalizeViewportForCapture(editor)
+                        timings.measure("${boundary}_normalize") {
+                            driver.withContext(OnDispatcher.EDT) {
+                                visual.normalizeViewportForCapture(editor)
+                            }
                         }
-                        robot.waitForIdle()
-                        val first = driver.withContext(OnDispatcher.EDT) {
-                            Rectangle(
-                                visual.contentScreenX(editor),
-                                visual.contentScreenY(editor),
-                                visual.contentWidth(editor),
-                                visual.contentHeight(editor),
-                            )
-                        }
-                        lastObserved = first
-                        if (first.width == 1200 && first.height == 760) {
-                            // Require the normalized viewport to survive another idle/layout
-                            // boundary before accepting it as evidence/capture geometry.
-                            robot.waitForIdle()
-                            val confirmed = driver.withContext(OnDispatcher.EDT) {
+                        timings.measure("${boundary}_idle") { robot.waitForIdle() }
+                        val first = timings.measure("${boundary}_geometry") {
+                            driver.withContext(OnDispatcher.EDT) {
                                 Rectangle(
                                     visual.contentScreenX(editor),
                                     visual.contentScreenY(editor),
                                     visual.contentWidth(editor),
                                     visual.contentHeight(editor),
                                 )
+                            }
+                        }
+                        lastObserved = first
+                        if (first.width == 1200 && first.height == 760) {
+                            // Require the normalized viewport to survive another idle/layout
+                            // boundary before accepting it as evidence/capture geometry.
+                            timings.measure("${boundary}_idle") { robot.waitForIdle() }
+                            val confirmed = timings.measure("${boundary}_geometry") {
+                                driver.withContext(OnDispatcher.EDT) {
+                                    Rectangle(
+                                        visual.contentScreenX(editor),
+                                        visual.contentScreenY(editor),
+                                        visual.contentWidth(editor),
+                                        visual.contentHeight(editor),
+                                    )
+                                }
                             }
                             lastObserved = confirmed
                             if (confirmed.width == 1200 && confirmed.height == 760) {
@@ -672,6 +715,7 @@ class MarkFlowStarterDifferentialManifestTest {
                     val dest = output.resolve(entry.id)
                     states[entry.id] = "CAPTURE_FAILED"
                     heartbeat("case-start", entry.id)
+                    val caseTimings = ReadinessTimings()
                     var caseEditor:
                         com.intellij.driver.sdk.ui.components.common.JEditorUiComponent? = null
                     var caseRemoteEditor: Editor? = null
@@ -709,7 +753,9 @@ class MarkFlowStarterDifferentialManifestTest {
                         check(starterAppArmorProfileMatches(runtime, expectedIdeaExecutable)) {
                             "IDE runtime is not confined by the exact Starter-resolved AppArmor profile"
                         }
-                        driver.withContext(OnDispatcher.EDT) { visual.prepare(remoteEditor) }
+                        caseTimings.measure("native_prepare") {
+                            driver.withContext(OnDispatcher.EDT) { visual.prepare(remoteEditor) }
+                        }
                         // Caret outside the Mermaid fence avoids hiding its rendered inlay.
                         markFlow.resetToSingleCaret(editor, source.length)
                         driver.withContext(OnDispatcher.EDT) {
@@ -733,35 +779,39 @@ class MarkFlowStarterDifferentialManifestTest {
                             }
                             controlledPlatformPreviewBaseline = before
                         }
-                        waitFor(
-                            message = "Native derived capture readiness: " + entry.id,
-                            timeout = 50.seconds,
-                            getter = { driver.withContext(OnDispatcher.EDT) {
-                                visual.visualEvidence(remoteEditor)
-                            } },
-                            checker = { evidence ->
-                                val values = evidence.split(';').mapNotNull { token ->
-                                    val pieces = token.split('=')
-                                    if (pieces.size == 2) pieces[1].toIntOrNull()?.let {
-                                        pieces[0] to it
-                                    } else null
-                                }.toMap()
-                                values["derivedPending"] == 0 &&
-                                    (entry.domain != "mermaid" ||
-                                        (values["derivedDecoded"] ?: 0) > 0)
-                            }
-                        )
-                        targetMermaidClosingLine?.let { closingLine ->
+                        caseTimings.measure("native_derived_ready") {
                             waitFor(
-                                message = "Native source-owned Mermaid raster readiness: " + entry.id,
-                                timeout = 20.seconds,
+                                message = "Native derived capture readiness: " + entry.id,
+                                timeout = 50.seconds,
                                 getter = { driver.withContext(OnDispatcher.EDT) {
-                                    preview.nativeRasterGeometry(remoteEditor)
+                                    visual.visualEvidence(remoteEditor)
                                 } },
-                                checker = { geometry ->
-                                    nativeRasterGeometryOwnsSourceLine(geometry, closingLine)
+                                checker = { evidence ->
+                                    val values = evidence.split(';').mapNotNull { token ->
+                                        val pieces = token.split('=')
+                                        if (pieces.size == 2) pieces[1].toIntOrNull()?.let {
+                                            pieces[0] to it
+                                        } else null
+                                    }.toMap()
+                                    values["derivedPending"] == 0 &&
+                                        (entry.domain != "mermaid" ||
+                                            (values["derivedDecoded"] ?: 0) > 0)
                                 }
                             )
+                        }
+                        targetMermaidClosingLine?.let { closingLine ->
+                            caseTimings.measure("native_mermaid_ready") {
+                                waitFor(
+                                    message = "Native source-owned Mermaid raster readiness: " + entry.id,
+                                    timeout = 20.seconds,
+                                    getter = { driver.withContext(OnDispatcher.EDT) {
+                                        preview.nativeRasterGeometry(remoteEditor)
+                                    } },
+                                    checker = { geometry ->
+                                        nativeRasterGeometryOwnsSourceLine(geometry, closingLine)
+                                    }
+                                )
+                            }
                         }
                         heartbeat("case-native-ready", entry.id)
                         driver.withContext(OnDispatcher.EDT) {
@@ -776,16 +826,18 @@ class MarkFlowStarterDifferentialManifestTest {
                             driver.withContext(OnDispatcher.EDT) {
                                 preview.showNativeAtSourceLine(remoteEditor, reviewAnchorLine)
                             }
-                            waitFor(
-                                message = "Native reviewed source anchor visible: " + entry.id,
-                                timeout = 15.seconds,
-                                getter = { driver.withContext(OnDispatcher.EDT) {
-                                    preview.nativeSourceAnchorViewport(remoteEditor, reviewAnchorLine)
-                                } },
-                                checker = { it.lineSequence().any { line ->
-                                    line == "anchor_visible=true"
-                                } }
-                            )
+                            caseTimings.measure("native_anchor_ready") {
+                                waitFor(
+                                    message = "Native reviewed source anchor visible: " + entry.id,
+                                    timeout = 15.seconds,
+                                    getter = { driver.withContext(OnDispatcher.EDT) {
+                                        preview.nativeSourceAnchorViewport(remoteEditor, reviewAnchorLine)
+                                    } },
+                                    checker = { it.lineSequence().any { line ->
+                                        line == "anchor_visible=true"
+                                    } }
+                                )
+                            }
                             val anchorViewport = driver.withContext(OnDispatcher.EDT) {
                                 preview.nativeSourceAnchorViewport(remoteEditor, reviewAnchorLine)
                             }
@@ -801,6 +853,7 @@ class MarkFlowStarterDifferentialManifestTest {
                             remoteEditor,
                             entry.id,
                             "before-native-evidence",
+                            caseTimings,
                         )
                         val nativeEnvironment = driver.withContext(OnDispatcher.EDT) {
                             visual.environmentIdentity(remoteEditor)
@@ -902,6 +955,7 @@ class MarkFlowStarterDifferentialManifestTest {
                             remoteEditor,
                             entry.id,
                             "before-native-screenshot",
+                            caseTimings,
                         )
                         if (reviewAnchorLine != null) {
                             // Recheck at the actual screenshot boundary; prior inlay
@@ -958,7 +1012,7 @@ class MarkFlowStarterDifferentialManifestTest {
                                         dest.resolve("native-scroll-" + edge.lowercase() + ".txt"),
                                         ledger, StandardCharsets.UTF_8
                                     )
-                                    robot.waitForIdle()
+                                    caseTimings.measure("native_scroll_idle") { robot.waitForIdle() }
                                     check(ImageIO.write(
                                         robot.createScreenCapture(native), "png",
                                         dest.resolve("native-scroll-" + edge.lowercase() + ".png").toFile()
@@ -2547,6 +2601,12 @@ class MarkFlowStarterDifferentialManifestTest {
                             cause.javaClass.name + ": " + cause.message + "\n")
                         deferredDriverFailure = cause
                     } finally {
+                        println(
+                            "MARKFLOW_MANIFEST_READINESS_TIMING schema=markflow-manifest-readiness-timing/v1" +
+                                " source_head=" + sourceHead + " contract=" + contract +
+                                " case_id=" + entry.id + " body_returned=" + (caseFailure == null) +
+                                " " + caseTimings.fields()
+                        )
                         if (referencePaintAttempts > 0) {
                             // One bounded diagnostic record per attempted case; nanoseconds
                             // measure completed operations, not waitFor sleep or DOM probes.
