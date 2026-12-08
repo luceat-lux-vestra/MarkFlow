@@ -11,6 +11,7 @@ on:
 permissions:
   contents: read
   pull-requests: read
+  actions: read
 
 concurrency:
   group: native-runtime-evidence-manual-entry-${{ github.run_id }}
@@ -31,3 +32,4 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
+      actions: read

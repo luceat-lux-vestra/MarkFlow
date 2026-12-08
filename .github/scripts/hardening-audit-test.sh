@@ -79,7 +79,7 @@ PY
 # Reusable job callers cannot set timeout-minutes; their real callee jobs must.
 unbounded_native_callee="$TMP/unbounded-native-callee"
 copy_root "$unbounded_native_callee"
-remove_job_timeout "$unbounded_native_callee/.github/workflows/native-runtime-evidence.yml" target 5
+remove_job_timeout "$unbounded_native_callee/.github/workflows/native-runtime-evidence.yml" target 30
 expect_fail "$unbounded_native_callee" workflow_security "reusable call 'nativeEvidence' callee job 'target' has no positive timeout-minutes"
 
 unbounded_starter_callee="$TMP/unbounded-starter-callee"
@@ -167,7 +167,7 @@ expect_fail "$missing_component" policy_producers "needs do not exactly match au
 
 unrouted_native="$TMP/unrouted-native"
 copy_root "$unrouted_native"
-perl -0pi -e "s/needs\.headEvidence\.outputs\.run_native == 'true'/true/" "$unrouted_native/.github/workflows/build.yml"
+perl -0pi -e "s/(^    if: [^\n]*?)needs\.headEvidence\.outputs\.run_native == 'true'/\${1}true/m" "$unrouted_native/.github/workflows/build.yml"
 expect_fail "$unrouted_native" policy_producers "conditional evidence 'nativeEvidence' is not gated by trusted-base route"
 
 missing_self_repository_waiver="$TMP/missing-self-repository-waiver"
