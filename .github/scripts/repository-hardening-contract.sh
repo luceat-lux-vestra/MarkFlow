@@ -668,9 +668,35 @@ for semantic_probe in \
   grep -Fq "$semantic_probe" "$native_evidence_workflow" || die "Native runtime evidence lost semantic probe: $semantic_probe"
 done
 
-exact_native_checkout_count="$(grep -Fc 'ref: ${{ needs.target.outputs.source_sha }}' "$native_evidence_workflow")"
-[ "$exact_native_checkout_count" -ge 8 ] ||
-  die "Native runtime evidence does not pin every probe checkout to the resolved exact source SHA"
+# Every consumer uses the event-bound ref and verifies the exact resolved
+# identity before running source code. The PR-only producer uses PR context.
+grep -Fq 'ref: ${{ github.event.pull_request.head.sha }}' "$native_evidence_workflow" ||
+  die "Native package producer lost direct PR checkout"
+exact_native_checkout_count="$(grep -Fc 'ref: ${{ github.event_name == '\''pull_request'\'' && github.event.pull_request.head.sha || (github.event_name == '\''workflow_dispatch'\'' && inputs.target_sha || github.sha) }}' "$native_evidence_workflow")"
+[ "$exact_native_checkout_count" = 8 ] ||
+  die "Native runtime evidence does not pin every probe checkout to the event-bound source SHA"
+[ "$(grep -Fc '      - name: Verify resolved exact source checkout' "$native_evidence_workflow")" = 8 ] ||
+  die "Native runtime evidence lacks per-probe exact identity checks"
+assert_native_cache_read_only() {
+  local workflow="$1"
+  [ "$(grep -c '^cache-mode: read$' "$workflow" || true)" = 1 ] &&
+  [ "$(grep -Ec '^[[:space:]]*cache-mode:' "$workflow" || true)" = 1 ] ||
+    die "Native workflow must grant read-only cache access without job overrides: $workflow"
+}
+for workflow in "$native_evidence_workflow" .github/workflows/native-runtime-evidence-dispatch.yml; do
+  assert_native_cache_read_only "$workflow"
+  for mutation in missing write override; do
+    fixture="$trigger_fixture_dir/native-cache-$mutation.yml"
+    case "$mutation" in
+      missing) sed '/^cache-mode: read$/d' "$workflow" > "$fixture" ;;
+      write) sed 's/^cache-mode: read$/cache-mode: write/' "$workflow" > "$fixture" ;;
+      override) { cat "$workflow"; printf '\n    cache-mode: write\n'; } > "$fixture" ;;
+    esac
+    if ( assert_native_cache_read_only "$fixture" ) 2>/dev/null; then
+      die "Native cache guard accepted $mutation"
+    fi
+  done
+done
 
 
 grep -Fq 'pull-requests: read' "$native_evidence_workflow" ||
@@ -678,6 +704,7 @@ grep -Fq 'pull-requests: read' "$native_evidence_workflow" ||
 grep -Fq 'pulls/$PR_NUMBER/files?per_page=100' "$native_evidence_workflow" ||
   die "Native runtime evidence no longer routes from the complete PR changed-file list"
 for topology_path in \
+  ".github/scripts/runtime-package.py" \
   ".github/workflows/build.yml" \
   ".github/scripts/pr-ci-evidence-scope.py" \
   ".github/scripts/replacement-head-evidence-reuse.py" \
@@ -836,8 +863,8 @@ if grep -Eq '263\.4732\.28|eap2|EAP2' "$starter_workflow"; then
 fi
 [ "$(grep -Fc './gradlew buildPlugin ' "$starter_workflow" || true)" = "1" ] || die "Starter workflow must package the candidate plugin exactly once"
 [ "$(grep -Fc -- '-x buildPlugin' "$starter_workflow" || true)" -ge "2" ] || die "Starter shard/repeat jobs must explicitly forbid packaged-plugin rebuilds"
-immutable_action_pin 'actions/download-artifact' 3 "$starter_workflow" >/dev/null || die "Starter workflow must use a consistent immutable exact-artifact download action pin"
-grep -Fq 'scenario_sets=canonical,core-editing,ordinary-markdown,derived-content,lifecycle,visual-acceptance' "$starter_workflow" || die "Starter package manifest does not freeze the maintained semantic and visual acceptance sets"
+immutable_action_pin 'actions/download-artifact' 4 "$starter_workflow" >/dev/null || die "Starter workflow must use a consistent immutable exact-artifact download action pin"
+grep -Fq "STARTER_SCENARIO_SETS: 'canonical,core-editing,ordinary-markdown,derived-content,lifecycle,visual-acceptance,full-differential-acceptance'" "$starter_workflow" || die "Starter package manifest does not freeze the maintained semantic and visual acceptance sets"
 starter_selector=".github/scripts/targeted-e2e-selection.py"
 [ -f "$starter_selector" ] || die "Starter validated matrix selector is missing"
 grep -Fq 'test_matrix: ${{ steps.selection.outputs.test_matrix }}' "$starter_workflow" ||
@@ -2030,8 +2057,8 @@ assert_head_evidence_dependencies() {
       on && /^    needs:/ { print; exit }
     ' "$workflow")"
     case "$job" in
-      build) expected='    needs: [ headEvidence, java-lts, starterEvidence ]' ;;
-      test|inspectCode|verify|dependencySubmissionValidation|nativeEvidence|starterEvidence) expected='    needs: [ headEvidence, java-lts ]' ;;
+      build|test|inspectCode|verify|dependencySubmissionValidation) expected='    needs: [ headEvidence, java-lts ]' ;;
+      nativeEvidence|starterEvidence) expected='    needs: [ headEvidence, java-lts, build ]' ;;
       *) expected='    needs: [ headEvidence ]' ;;
     esac
     [ "$dependency" = "$expected" ] ||
@@ -2041,20 +2068,23 @@ assert_head_evidence_dependencies() {
 
 assert_head_evidence_dependencies "$build_workflow"
 
-# Shared package route must bind canonical checks and exact same-run proof.
-grep -Fq "SHARED_STARTER_PACKAGE: \${{ github.event_name == 'pull_request' && github.event.action != 'edited' && github.event.pull_request.draft == false && needs.headEvidence.outputs.reuse_product_evidence != 'true' && needs.headEvidence.outputs.run_starter == 'true' }}" "$build_workflow" || die "shared package route diverges from Starter authority"
-grep -Fq 'PACKAGE_SHA: ${{ needs.starterEvidence.outputs.canonical_package_sha }}' "$build_workflow" || die "Build does not consume shared package proof"
-grep -Fq '[ "$STARTER_RESULT" = success ] || exit 1' "$build_workflow" || die "Build accepts failed Starter evidence"
-grep -Fq '[ "$PACKAGE_SHA" = "$EXPECTED_SHA" ] || exit 1' "$build_workflow" || die "Build accepts mismatched shared source identity"
-grep -Fq 'value: ${{ jobs.package.outputs.canonical_package_sha }}' "$starter_workflow" || die "Starter does not export package proof"
-grep -Fq 'canonical_package_sha: ${{ steps.canonical_proof.outputs.source_sha }}' "$starter_workflow" || die "Starter proof is not bound to package validation"
-grep -Fq 'export MARKFLOW_EXPECTED_CANONICAL_PLATFORM="$STARTER_PLATFORM_VERSION"' "$starter_workflow" || die "shared package lacks effective platform assertion"
-grep -Fq './gradlew buildPlugin "${platform_args[@]}" --stacktrace' "$starter_workflow" || die "shared package does not use route-specific arguments"
+# Canonical Build owns the primary package, both runtime authorities consume it.
+grep -Fq 'runtime_package_id: ${{ steps.runtime_upload.outputs.artifact-id }}' "$build_workflow" || die "Build lost exact package artifact identity"
+[ "$(grep -Fc 'primary_artifact_id: ${{ needs.build.outputs.runtime_package_id }}' "$build_workflow")" = 2 ] || die "Both runtime authorities must consume the same canonical package"
+grep -Fq 'artifact-ids: ${{ inputs.primary_artifact_id }}' "$starter_workflow" || die "Starter lost exact canonical artifact download"
+grep -Fq 'runtime-package.py consume --consumer starter' "$starter_workflow" || die "Starter does not verify the common package"
+grep -Fq "github.event_name != 'pull_request' && steps.reuse_verify.outputs.reused != 'true'" "$starter_workflow" || die "Starter PR must not rebuild"
+grep -Fq 'floor_package_id: ${{ steps.floor_upload.outputs.artifact-id }}' "$native_evidence_workflow" || die "Native compatibility producer identity missing"
+[ "$(grep -Fc 'runtime-package.py consume --consumer native' "$native_evidence_workflow")" = 8 ] || die "Every Native route must verify its SDK package"
+[ "$(grep -Fc 'artifact-ids: ${{ needs.target.outputs.primary_package_id }}' "$native_evidence_workflow")" = 5 ] || die "Native primary consumers must bind exact artifact identity"
+[ "$(grep -Fc 'artifact-ids: ${{ needs.target.outputs.floor_package_id }}' "$native_evidence_workflow")" = 3 ] || die "Native floor consumers must bind exact artifact identity"
+grep -Fq 'check(expected.isNotEmpty() && installed == expected)' build.gradle.kts || die "Native sandbox package bytes are not verified"
+grep -Fq 'PACKAGED_NATIVE_REBUILD_FORBIDDEN' build.gradle.kts || die "Native packaged graph does not reject rebuilds"
+python3 .github/scripts/runtime-package.py self-test || die "Runtime package negative controls failed"
 grep -Fq 'val resolvedPlatformVersion = providers.gradleProperty("platformVersion")' build.gradle.kts || die "canonical platform must come from Gradle"
 grep -Fq 'providers.environmentVariable("MARKFLOW_EXPECTED_CANONICAL_PLATFORM").orNull?.let { expected ->' build.gradle.kts || die "canonical platform assertion missing"
 grep -Fq 'check(expected.isNotBlank() && actual == expected)' build.gradle.kts || die "canonical platform assertion must fail closed"
 grep -Fq 'intellijIdea(resolvedPlatformVersion)' build.gradle.kts || die "package dependency must use the checked platform provider"
-grep -Fq 'run: bash .github/scripts/validate-ci-package.sh' "$starter_workflow" || die "Starter package producer lacks canonical validation"
 grep -Fq 'bash .github/scripts/validate-ci-package.sh' "$build_workflow" || die "standalone PR Build lacks canonical validation"
 grep -Fq 'WORKFLOW_SHA: ${{ github.workflow_sha }}' "$build_workflow" || die "dispatch validator lacks exact workflow identity"
 grep -Fq 'contents/.github/scripts/validate-ci-package.sh?ref=$WORKFLOW_SHA' "$build_workflow" || die "dispatch validator is not fetched from executing workflow"
@@ -2081,9 +2111,9 @@ if len(start_matches) != 1:
 start = start_matches[0]
 stop = next((i for i in range(start + 1, len(lines))
              if re.fullmatch(r"  [A-Za-z0-9_-]+:\r?\n?", lines[i])), len(lines))
-expected = ("    needs: [ headEvidence, java-lts, starterEvidence ]" if job == "build"
+expected = ("    needs: [ headEvidence, java-lts, build ]" if job in {"nativeEvidence", "starterEvidence"}
             else "    needs: [ headEvidence, java-lts ]"
-            if job in {"test", "inspectCode", "verify", "dependencySubmissionValidation", "nativeEvidence", "starterEvidence"}
+            if job in {"build", "test", "inspectCode", "verify", "dependencySubmissionValidation"}
             else "    needs: [ headEvidence ]")
 needs = [i for i in range(start + 1, stop)
          if lines[i].rstrip("\r\n") == expected]
@@ -2102,7 +2132,18 @@ done
 [ "$(grep -Fc '      - name: Run dependency fast-lane checks' "$build_workflow" || true)" = "1" ] || die "Test must materialize exactly one dependency fast-lane validation path"
 grep -Fq './gradlew testWebviewDependencyContract' "$build_workflow" || die "npm fast lane does not execute the cheap dependency contract"
 grep -Fq './gradlew testClasses integrationTestClasses' "$build_workflow" || die "Gradle fast lane does not compile unit/integration test sources"
-[ "$(grep -Fc "needs.headEvidence.outputs.docs_only == 'true'" "$build_workflow" || true)" = "4" ] || die "all four product components must consume trusted head docs-only classification"
+# Scope the guard to each authoritative product job, not routing inputs.
+for component in build test inspectCode verify; do
+  docs_guard="$(awk -v job="$component" '
+    $0 == "  " job ":" { in_job=1; next }
+    in_job && /^  [A-Za-z0-9_-]+:$/ { exit }
+    in_job && $0 == "      - name: Docs-only fast path" { in_step=1; next }
+    in_step && /^      - name:/ { exit }
+    in_step && /^        if:/ { print; exit }
+  ' "$build_workflow")"
+  grep -Fq "needs.headEvidence.outputs.docs_only == 'true'" <<<"$docs_guard" ||
+    die "$component docs-only fast path must consume trusted head classification"
+done
 [ "$(grep -Fc 'needs.build.outputs.docs_only' "$build_workflow" || true)" = "0" ] || die "product validation must not use the serial Build docs-only output"
 
 step_if() {
@@ -2115,7 +2156,7 @@ step_if() {
 }
 build_plugin_if="$(step_if "Build plugin")"
 [ -n "$build_plugin_if" ] || die "Build plugin has no step-level guard"
-grep -Fq "env.SHARED_STARTER_PACKAGE != 'true'" <<<"$build_plugin_if" || die "Build duplicates shared package production"
+grep -Fq "env.SHARED_RUNTIME_PACKAGE == 'true'" <<<"$build_plugin_if" || die "Build omits shared package production"
 grep -Fq "needs.headEvidence.outputs.docs_only != 'true'" <<<"$build_plugin_if" || die "Build plugin is not guarded by head-evidence docs-only classification"
 grep -Fq "github.event.action != 'edited'" <<<"$build_plugin_if" || die "Build plugin is not suppressed on metadata-only events"
 if grep -Fq "needs.headEvidence.outputs.dependency_fast_lane != 'true'" <<<"$build_plugin_if"; then

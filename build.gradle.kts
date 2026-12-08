@@ -2,6 +2,9 @@ import org.jetbrains.changelog.Changelog
 import org.jetbrains.changelog.markdownToHTML
 import org.jetbrains.intellij.platform.gradle.IntelliJPlatformType
 import org.jetbrains.intellij.platform.gradle.TestFrameworkType
+import org.jetbrains.intellij.platform.gradle.tasks.PrepareSandboxTask
+import java.util.zip.ZipFile
+import java.io.InputStream
 import org.gradle.api.tasks.Sync
 import org.gradle.api.tasks.compile.JavaCompile
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
@@ -140,6 +143,8 @@ tasks.named("buildPlugin").configure { dependsOn(verifyPluginBytecodeTarget) }
 // against the installed plugin binary, not a second build of the product source.
 // Default local/ordinary Gradle builds retain their original source-set graph.
 val starterPackagedPlugin = providers.gradleProperty("starterPackagedPlugin").orNull == "true"
+val nativePackagedPlugin = providers.gradleProperty("nativePackagedPlugin").orNull == "true"
+check(!(starterPackagedPlugin && nativePackagedPlugin)) { "Packaged Starter and Native modes are exclusive" }
 val starterPackageZip = layout.buildDirectory.file("e2e-package/plugin.zip")
 val starterExtractDir = layout.buildDirectory.dir("e2e-package/compiled-plugin")
 val starterCompiledJar = starterExtractDir.map { it.file("MarkFlow/lib/MarkFlow-0.0.0-dev.jar") }
@@ -569,7 +574,7 @@ tasks.named<ProcessResources>("processResources") {
 }
 
 tasks.named("runIde") {
-    dependsOn(buildWebview)
+    if (!nativePackagedPlugin) dependsOn(buildWebview)
     if (this is JavaForkOptions) {
         jvmArgs("-D$diagnosticsJvmProperty=true")
     }
@@ -592,6 +597,72 @@ if (starterPackagedPlugin) {
             throw GradleException(
                 "Starter packaged-plugin consumer must not rebuild/overwrite the verified plugin ZIP"
             )
+        }
+    }
+}
+
+// Native PR probes retain the vendor RunIde/PrepareSandbox tasks and independent
+// sandboxes, while installing every JAR of the exact SDK-specific distribution.
+if (nativePackagedPlugin) {
+    val archive = layout.buildDirectory.file("runtime-package/plugin.zip")
+    val extracted = layout.buildDirectory.dir("runtime-package/extracted/MarkFlow/lib")
+    val expectedDigest = providers.environmentVariable("NATIVE_PACKAGE_SHA256").get()
+    val mainJarName = providers.environmentVariable("NATIVE_PACKAGE_MAIN_JAR").get()
+    check(Regex("[0-9a-f]{64}").matches(expectedDigest))
+    check(Regex("[A-Za-z0-9_.+-]+\\.jar").matches(mainJarName))
+    check(resolvedPluginVersion.get() == "0.0.0-dev")
+    check(providers.environmentVariable("MARKFLOW_EXPECTED_CANONICAL_PLATFORM").isPresent)
+    fun digest(stream: InputStream): String = stream.use { input ->
+        val hash = MessageDigest.getInstance("SHA-256")
+        val buffer = ByteArray(64 * 1024)
+        while (true) {
+            val count = input.read(buffer)
+            if (count < 0) break
+            hash.update(buffer, 0, count)
+        }
+        hash.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
+    }
+
+    tasks.withType<PrepareSandboxTask>().configureEach {
+        pluginJar.set(extracted.map { it.file(mainJarName) })
+        runtimeClasspath.setFrom(fileTree(extracted.get().asFile) { exclude(mainJarName) })
+        outputs.upToDateWhen { false }
+        doLast {
+            val zip = archive.get().asFile
+            check(digest(zip.inputStream()) == expectedDigest) { "Native package ZIP digest changed" }
+            val expected = ZipFile(zip).use { source ->
+                source.entries().asSequence().filterNot { it.isDirectory }.associate { entry ->
+                    check(entry.name.startsWith("MarkFlow/lib/"))
+                    entry.name.removePrefix("MarkFlow/") to digest(source.getInputStream(entry))
+                }
+            }
+            val root = pluginDirectory.get().asFile
+            val installed = root.walkTopDown().filter { it.isFile }.associate {
+                it.relativeTo(root).invariantSeparatorsPath to digest(it.inputStream())
+            }
+            check(expected.isNotEmpty() && installed == expected) {
+                "Native sandbox does not contain the exact complete package: expected=" +
+                    expected.keys + " installed=" + installed.keys
+            }
+            layout.buildDirectory.file("runtime-package/installed-manifest.txt").get().asFile.writeText(
+                "plugin_sha256=" + expectedDigest + "\n" + installed.toSortedMap().entries.joinToString("\n", postfix = "\n") {
+                    it.key + "=" + it.value
+                }
+            )
+            logger.lifecycle("MARKFLOW_NATIVE_PACKAGE verified_sha256=" + expectedDigest + " files=" + installed.size)
+        }
+    }
+    // Fail even if an accidental producer task would be cached or skipped.
+    gradle.taskGraph.whenReady {
+        val forbidden = allTasks.filter {
+            it.name in setOf("classes", "jar", "instrumentCode", "instrumentedJar", "composedJar",
+                "buildPlugin", "buildWebview", "npmInstallWebview", "processResources",
+                "verifyPluginBytecodeTarget", "buildSearchableOptions", "jarSearchableOptions") ||
+                it.name.startsWith("compile") || it.name.startsWith("preparePluginVariant")
+        }
+        check(forbidden.isEmpty()) { "PACKAGED_NATIVE_REBUILD_FORBIDDEN: " + forbidden.map { it.path } }
+        check(allTasks.count { it is PrepareSandboxTask } == 1) {
+            "Packaged Native requires exactly one independent sandbox producer"
         }
     }
 }

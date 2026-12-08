@@ -130,7 +130,7 @@
       "context": "Build",
       "workflow": ".github/workflows/build.yml",
       "job": "build",
-      "covers": "Kotlin/Gradle compile, webview TypeScript production build and canonical package validation, either locally or through exact same-run Starter package proof; conservative docs-only and metadata-only fast paths retain the required job identity."
+      "covers": "Kotlin/Gradle compile, webview TypeScript production build and canonical package validation; supplies the exact primary SDK package to routed runtime authorities. Conservative docs-only and metadata-only fast paths retain the required job identity."
     },
     {
       "context": "Test",
@@ -191,7 +191,7 @@
       "job": "nativeEvidence",
       "callee": ".github/workflows/native-runtime-evidence.yml",
       "route_output": "run_native",
-      "covers": "8 selectively routed real IDEA/JCEF/no-JCEF probes; called by the canonical PR DAG."
+      "covers": "8 selectively routed real IDEA/JCEF/no-JCEF proof groups (9 independent IDE probes), consuming exact same-run SDK-specific distributions on PRs; called by the canonical PR DAG."
     },
     {
       "context": "Starter Driver E2E",
@@ -199,7 +199,7 @@
       "job": "starterEvidence",
       "callee": ".github/workflows/starter-driver-e2e.yml",
       "route_output": "run_starter",
-      "covers": "Exact-SHA package once, stable real-IDE shards and x64 visual acceptance."
+      "covers": "Exact-SHA primary SDK package from canonical Build on PRs, stable real-IDE shards and x64 visual acceptance; standalone manual package production retained."
     }
   ]
 }

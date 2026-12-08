@@ -545,33 +545,21 @@ jobs:
 
   build:
     name: Build
-    # Starter owns the package on its active route; Build binds its proof.
-    needs: [ headEvidence, java-lts, starterEvidence ]
+    # Canonical Build owns the shared primary SDK distribution.
+    needs: [ headEvidence, java-lts ]
     if: ${{ !cancelled() && needs.headEvidence.result == 'success' && needs.java-lts.result == 'success' && needs.headEvidence.outputs.reuse_product_evidence != 'true' }}
     env:
       JAVA_LTS_MAJOR: ${{ needs.java-lts.outputs.major }}
-      SHARED_STARTER_PACKAGE: ${{ github.event_name == 'pull_request' && github.event.action != 'edited' && github.event.pull_request.draft == false && needs.headEvidence.outputs.reuse_product_evidence != 'true' && needs.headEvidence.outputs.run_starter == 'true' }}
+      SHARED_RUNTIME_PACKAGE: ${{ github.event_name == 'pull_request' && github.event.action != 'edited' && github.event.pull_request.draft == false && needs.headEvidence.outputs.reuse_product_evidence != 'true' && (needs.headEvidence.outputs.run_starter == 'true' || (needs.headEvidence.outputs.run_native == 'true' && needs.headEvidence.outputs.docs_only != 'true')) }}
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 30
     outputs:
       docs_only: ${{ needs.headEvidence.outputs.docs_only }}
+      runtime_package_id: ${{ steps.runtime_upload.outputs.artifact-id }}
+      runtime_platform: ${{ steps.runtime_platform.outputs.platform }}
     steps:
-      - name: Require shared canonical package proof
-        if: env.SHARED_STARTER_PACKAGE == 'true'
-        env:
-          STARTER_RESULT: ${{ needs.starterEvidence.result }}
-          PACKAGE_SHA: ${{ needs.starterEvidence.outputs.canonical_package_sha }}
-          EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          [ "$STARTER_RESULT" = success ] || exit 1
-          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
-          [ "$PACKAGE_SHA" = "$EXPECTED_SHA" ] || exit 1
-          echo "Canonical package checks passed on the exact Starter archive for $PACKAGE_SHA."
-
       - name: Docs-only fast path
-        if: ${{ needs.headEvidence.outputs.docs_only == 'true' }}
+        if: ${{ needs.headEvidence.outputs.docs_only == 'true' && env.SHARED_RUNTIME_PACKAGE != 'true' }}
         run: echo "Trusted-base changed-file classification proved this PR is documentation-only; heavy product validation is skipped."
 
       - name: Metadata-only event fast path
@@ -580,7 +568,7 @@ jobs:
 
       - name: Reuse exact-SHA Fast evidence
         id: fast-evidence
-        if: ${{ env.SHARED_STARTER_PACKAGE != 'true' && github.event.action != 'edited' && needs.headEvidence.outputs.docs_only != 'true' && github.event_name == 'pull_request' && github.event.action == 'ready_for_review' }}
+        if: ${{ env.SHARED_RUNTIME_PACKAGE != 'true' && github.event.action != 'edited' && needs.headEvidence.outputs.docs_only != 'true' && github.event_name == 'pull_request' && github.event.action == 'ready_for_review' }}
         env:
           GH_TOKEN: ${{ github.token }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -656,7 +644,7 @@ jobs:
 
 
       - name: Validate dispatched target
-        if: ${{ env.SHARED_STARTER_PACKAGE != 'true' && github.event.action != 'edited' && needs.headEvidence.outputs.docs_only != 'true' && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') && github.event_name == 'workflow_dispatch' }}
+        if: ${{ github.event.action != 'edited' && (needs.headEvidence.outputs.docs_only != 'true' || env.SHARED_RUNTIME_PACKAGE == 'true') && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') && github.event_name == 'workflow_dispatch' }}
         env:
           GH_TOKEN: ${{ github.token }}
           TARGET_SHA: ${{ inputs.target_sha || github.sha }}
@@ -675,7 +663,7 @@ jobs:
           printf 'Validated main-history target: %s\n' "$TARGET_SHA"
 
       - name: Fetch Sources
-        if: ${{ env.SHARED_STARTER_PACKAGE != 'true' && github.event.action != 'edited' && needs.headEvidence.outputs.docs_only != 'true' && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
+        if: ${{ github.event.action != 'edited' && (needs.headEvidence.outputs.docs_only != 'true' || env.SHARED_RUNTIME_PACKAGE == 'true') && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event_name == 'workflow_dispatch' && inputs.target_sha || github.sha }}
@@ -683,14 +671,14 @@ jobs:
 
 
       - name: Record dispatched validation target
-        if: ${{ env.SHARED_STARTER_PACKAGE != 'true' && github.event.action != 'edited' && needs.headEvidence.outputs.docs_only != 'true' && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') && github.event_name == 'workflow_dispatch' }}
+        if: ${{ github.event.action != 'edited' && (needs.headEvidence.outputs.docs_only != 'true' || env.SHARED_RUNTIME_PACKAGE == 'true') && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') && github.event_name == 'workflow_dispatch' }}
         env:
           TARGET_SHA: ${{ inputs.target_sha || github.sha }}
         run: |
           printf 'Validation target: %s\n' "$TARGET_SHA"
 
       - name: Setup Java
-        if: ${{ env.SHARED_STARTER_PACKAGE != 'true' && github.event.action != 'edited' && needs.headEvidence.outputs.docs_only != 'true' && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
+        if: ${{ github.event.action != 'edited' && (needs.headEvidence.outputs.docs_only != 'true' || env.SHARED_RUNTIME_PACKAGE == 'true') && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
@@ -699,16 +687,27 @@ jobs:
 
 
       - name: Setup Gradle
-        if: ${{ env.SHARED_STARTER_PACKAGE != 'true' && github.event.action != 'edited' && needs.headEvidence.outputs.docs_only != 'true' && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
+        if: ${{ github.event.action != 'edited' && (needs.headEvidence.outputs.docs_only != 'true' || env.SHARED_RUNTIME_PACKAGE == 'true') && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
 
+      - name: Resolve primary runtime package SDK
+        if: env.SHARED_RUNTIME_PACKAGE == 'true'
+        id: runtime_platform
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/runtime-package.py self-test
+          platform="$(python3 .github/scripts/runtime-package.py platform)"
+          printf 'platform=%s\n' "$platform" >> "$GITHUB_OUTPUT"
+          printf 'MARKFLOW_EXPECTED_CANONICAL_PLATFORM=%s\n' "$platform" >> "$GITHUB_ENV"
+
       - name: Build plugin
-        if: ${{ env.SHARED_STARTER_PACKAGE != 'true' && github.event.action != 'edited' && needs.headEvidence.outputs.docs_only != 'true' && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
+        if: ${{ github.event.action != 'edited' && (needs.headEvidence.outputs.docs_only != 'true' || env.SHARED_RUNTIME_PACKAGE == 'true') && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
         run: ./gradlew buildPlugin
 
       # Recovery targets can predate the shared validator; use the executing workflow's revision.
       - name: Fetch validator for dispatched target
-        if: ${{ env.SHARED_STARTER_PACKAGE != 'true' && github.event.action != 'edited' && needs.headEvidence.outputs.docs_only != 'true' && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') && github.event_name == 'workflow_dispatch' }}
+        if: ${{ github.event.action != 'edited' && (needs.headEvidence.outputs.docs_only != 'true' || env.SHARED_RUNTIME_PACKAGE == 'true') && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') && github.event_name == 'workflow_dispatch' }}
         id: dispatch-validator
         env:
           GH_TOKEN: ${{ github.token }}
@@ -723,7 +722,7 @@ jobs:
           printf 'path=%s\n' "$validator" >> "$GITHUB_OUTPUT"
 
       - name: Validate canonical package
-        if: ${{ env.SHARED_STARTER_PACKAGE != 'true' && github.event.action != 'edited' && needs.headEvidence.outputs.docs_only != 'true' && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
+        if: ${{ github.event.action != 'edited' && (needs.headEvidence.outputs.docs_only != 'true' || env.SHARED_RUNTIME_PACKAGE == 'true') && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
         id: artifact
         env:
           DISPATCH_VALIDATOR: ${{ steps.dispatch-validator.outputs.path }}
@@ -738,19 +737,41 @@ jobs:
           fi
 
       - name: Upload artifact
-        if: ${{ env.SHARED_STARTER_PACKAGE != 'true' && github.event.action != 'edited' && needs.headEvidence.outputs.docs_only != 'true' && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
+        if: ${{ github.event.action != 'edited' && (needs.headEvidence.outputs.docs_only != 'true' || env.SHARED_RUNTIME_PACKAGE == 'true') && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ steps.artifact.outputs.filename }}
           path: ./build/distributions/content/*/*
 
       - name: Upload renderer bundle budget
-        if: ${{ env.SHARED_STARTER_PACKAGE != 'true' && github.event.action != 'edited' && needs.headEvidence.outputs.docs_only != 'true' && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
+        if: ${{ github.event.action != 'edited' && (needs.headEvidence.outputs.docs_only != 'true' || env.SHARED_RUNTIME_PACKAGE == 'true') && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: renderer-bundle-budget
           path: build/reports/renderer-bundle-budget.json
           if-no-files-found: error
+
+      - name: Stage exact primary SDK package
+        if: env.SHARED_RUNTIME_PACKAGE == 'true'
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+          PACKAGE_PLATFORM: ${{ steps.runtime_platform.outputs.platform }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/runtime-package.py produce --source "$SOURCE_SHA" --platform "$PACKAGE_PLATFORM"
+
+      - name: Upload exact primary SDK package
+        if: env.SHARED_RUNTIME_PACKAGE == 'true'
+        id: runtime_upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: runtime-primary-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            build/runtime-package/plugin.zip
+            build/runtime-package/manifest.json
+          if-no-files-found: error
+          retention-days: 14
 
   test:
     name: Test
@@ -1355,7 +1376,7 @@ jobs:
 
   nativeEvidence:
     name: Native Runtime Evidence
-    needs: [ headEvidence, java-lts ]
+    needs: [ headEvidence, java-lts, build ]
     if: ${{ github.event_name == 'pull_request' && github.event.action != 'edited' && github.event.pull_request.draft == false && needs.headEvidence.outputs.reuse_product_evidence != 'true' && needs.headEvidence.outputs.run_native == 'true' }}
     # Compatibility: actionlint v1.7.12 rejects GitHub's new `$/` syntax.
     # See rhysd/actionlint#711; preserve local reusable workflow validation.
@@ -1363,13 +1384,17 @@ jobs:
     uses: ./.github/workflows/native-runtime-evidence.yml # zizmor: ignore[self-repository]
     with:
       java_lts: ${{ needs.java-lts.outputs.major }}
+      primary_artifact_id: ${{ needs.build.outputs.runtime_package_id }}
+      primary_platform: ${{ needs.build.outputs.runtime_platform }}
+      allow_local_primary: ${{ needs.headEvidence.outputs.docs_only == 'true' && needs.headEvidence.outputs.run_starter != 'true' }}
     permissions:
       contents: read
       pull-requests: read
+      actions: read
 
   starterEvidence:
     name: Starter Driver E2E
-    needs: [ headEvidence, java-lts ]
+    needs: [ headEvidence, java-lts, build ]
     if: ${{ github.event_name == 'pull_request' && github.event.action != 'edited' && github.event.pull_request.draft == false && needs.headEvidence.outputs.reuse_product_evidence != 'true' && needs.headEvidence.outputs.run_starter == 'true' }}
     # Compatibility: actionlint v1.7.12 rejects GitHub's new `$/` syntax.
     # See rhysd/actionlint#711; preserve local reusable workflow validation.
@@ -1377,6 +1402,7 @@ jobs:
     uses: ./.github/workflows/starter-driver-e2e.yml # zizmor: ignore[self-repository]
     with:
       java_lts: ${{ needs.java-lts.outputs.major }}
+      primary_artifact_id: ${{ needs.build.outputs.runtime_package_id }}
     permissions:
       contents: read
       actions: read

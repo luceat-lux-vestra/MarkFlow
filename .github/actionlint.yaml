@@ -3,3 +3,14 @@
 self-hosted-runner:
   labels:
     - ubuntu-26.04-arm
+
+# actionlint 1.7.x predates GitHub's GA cache-mode key. The repository
+# hardening contract independently requires literal read mode and rejects
+# job overrides for these two workflows. No security diagnostic is ignored.
+paths:
+  ".github/workflows/native-runtime-evidence.yml":
+    ignore:
+      - '^unexpected key "cache-mode" for "workflow" section\.'
+  ".github/workflows/native-runtime-evidence-dispatch.yml":
+    ignore:
+      - '^unexpected key "cache-mode" for "workflow" section\.'
