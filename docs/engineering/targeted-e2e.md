@@ -83,9 +83,11 @@ one IDE across distinct fixture projects) and the independent
 `MarkFlowStarterHeadingRobotTest`. Shared Core restores the exact UI theme ID using the original descriptor,
 closes the retained Editor and checks the sole project path at each boundary;
 clipboard/caret/column-mode cleanup and external reload remain in their proofs.
-Each next fixture opens in a new frame in the same IDE process; the previous
-project is explicitly closed and disposed before its successor's proof. No
-application-wide project-opening preference is written.
+Each next fixture opens in a new frame in the same IDE process. The SDK invokes
+the platform CloseProject action on the exact previous frame (not the currently
+focused window); the action owns its required write-intent lock. The existing
+bounded project transition waits for disposal and the sole successor project
+before its proof. No application-wide project-opening preference is written.
 The result requires exact source/package identity, ordered three claims, two
 project switches, successful session return, a matching real Starter launcher
 PID and native IDEA startup/shutdown. The Heading Robot has its own verified

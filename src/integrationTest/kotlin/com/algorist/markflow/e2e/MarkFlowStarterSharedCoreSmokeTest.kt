@@ -6,6 +6,8 @@ import com.intellij.driver.client.service
 import com.intellij.driver.model.OnDispatcher
 import com.intellij.driver.sdk.Project
 import com.intellij.driver.sdk.ProjectManager
+import com.intellij.driver.sdk.WindowManager
+import com.intellij.driver.sdk.invokeAction
 import com.intellij.driver.sdk.singleProject
 import com.intellij.driver.sdk.waitFor
 import com.intellij.driver.sdk.waitForIndicators
@@ -79,24 +81,37 @@ class MarkFlowStarterSharedCoreSmokeTest {
                         check(Path.of(opened.getBasePath()).toAbsolutePath().normalize() == project) {
                             "Unexpected newly opened Core Smoke fixture: " + claim.id
                         }
-                        val manager = service<CoreProjectManagerRemote>()
                         val previousProject = previous
                         val previousState = cast(previousProject, CoreProjectStateRemote::class)
-                        check(withContext(OnDispatcher.EDT) { manager.closeAndDispose(previousProject) }) {
-                            "Cannot close and dispose previous Core Smoke project: " + claim.id
+                        val previousPath = projects.getValue(claims[index - 1])
+                        // The platform CloseProject action owns the WriteIntentReadAction
+                        // needed for closing. Driver's EDT/NO_LOCK is not sufficient,
+                        // and WRITE_ACTION is explicitly forbidden by ProjectManagerImpl.
+                        // Resolve the exact old frame, not the focused (new) window.
+                        val previousComponent = withContext(OnDispatcher.EDT) {
+                            val frame = checkNotNull(service<WindowManager>().getIdeFrame(previousProject)) {
+                                "Previous Core Smoke project frame is missing: " + previousPath
+                            }
+                            check(frame.getProject()?.getBasePath()?.let { Path.of(it).toAbsolutePath().normalize() } == previousPath) {
+                                "Unexpected Core Smoke close-action target: " + previousPath
+                            }
+                            checkNotNull(frame.getComponent()) {
+                                "Previous Core Smoke project frame has no component: " + previousPath
+                            }
                         }
-                        check(withContext(OnDispatcher.EDT) { previousState.isDisposed() }) {
-                            "Previous Core Smoke project was not disposed: " + claim.id
-                        }
+                        // Schedule through the action system, outside the Driver RPC's lock.
+                        invokeAction("CloseProject", now = false, component = previousComponent)
                         waitFor(
-                            message = "previous Core Smoke project closes and next fixture becomes sole open project",
+                            message = "previous Core Smoke project is disposed and next fixture becomes sole open project",
                             timeout = 2.minutes,
                             getter = {
-                                service<ProjectManager>().getOpenProjects().map {
+                                val disposed = withContext(OnDispatcher.EDT) { previousState.isDisposed() }
+                                val paths = service<ProjectManager>().getOpenProjects().map {
                                     Path.of(it.getBasePath()).toAbsolutePath().normalize()
                                 }
+                                disposed to paths
                             },
-                            checker = { it == listOf(project) },
+                            checker = { (disposed, paths) -> disposed && paths == listOf(project) },
                         )
                         previous = singleProject()
                         switches++
@@ -154,11 +169,6 @@ class MarkFlowStarterSharedCoreSmokeTest {
 @Remote("com.intellij.ide.impl.ProjectUtil")
 private interface CoreProjectUtilRemote {
     fun openOrImport(path: String, projectToClose: Project?, forceOpenInNewFrame: Boolean): Project?
-}
-
-@Remote("com.intellij.openapi.project.ProjectManager")
-private interface CoreProjectManagerRemote {
-    fun closeAndDispose(project: Project): Boolean
 }
 
 @Remote("com.intellij.openapi.project.Project")
