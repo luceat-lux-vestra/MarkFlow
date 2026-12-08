@@ -59,7 +59,23 @@ The independent no-JCEF `MarkFlowStarterHeadingRobotTest` now belongs to
 `core-editing` (its retained evidence is under `core-editing/heading-robot`);
 select that shard for the OS-click proof. The `derived-content` shard retains
 both JCEF-enabled suites and the bounded Manifest phase ledger
-(`manifest-progress.tsv`). Full mode still runs every suite exactly once.
+(`manifest-progress.tsv`). Full mode runs each canonical proof once.
+The `ordinary-markdown` shard runs `MarkFlowStarterSharedOrdinaryMarkdownTest`:
+one no-JCEF IDE session with four distinct fixture projects (hard line break,
+list indent, table and task list). The existing individual test classes remain
+explicitly allowlisted for isolated `target_suite` diagnostics; they are not
+added to the full CI matrix. The shared result must record all four claims,
+exact source/package identity, one launch request, three project switches and
+successful session return; no partial cohort can satisfy the required shard.
+The shared process has an explicit 12-minute limit (the existing bounded
+Manifest budget), within the unchanged 24-minute Gradle and 40-minute shard
+limits. Individual isolated diagnostics retain the 10-minute Starter default.
+The diagnostics gate independently requires one actual Starter IDE process
+start and matching normal exit from JUnit stdout, plus the same PID between
+IDEA's startup and shutdown markers in the fresh cohort log directory
+(including numbered rotations). A launch-request counter alone is not proof.
+For a local run, select the shared class or one individual diagnostic class
+with `--tests` rather than running both.
 
 The separately named `Targeted E2E Diagnostic Gate` verifies the chosen
 shard/visual result. It must never be treated as the required

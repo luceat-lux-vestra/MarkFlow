@@ -19,12 +19,7 @@ SHARDS = {
         "MarkFlowStarterSmokeTest",
         "MarkFlowStarterHeadingRobotTest",
     ),
-    "ordinary-markdown": (
-        "MarkFlowStarterTableTest",
-        "MarkFlowStarterTaskListTest",
-        "MarkFlowStarterListIndentTest",
-        "MarkFlowStarterHardLineBreakTest",
-    ),
+    "ordinary-markdown": ("MarkFlowStarterSharedOrdinaryMarkdownTest",),
     "derived-content": (
         "MarkFlowStarterSharedJcefDerivedContentTest",
         "MarkFlowStarterDifferentialManifestTest",
@@ -34,6 +29,13 @@ SHARDS = {
         "MarkFlowStarterDegradedPathTest",
     ),
 }
+# Explicit isolated diagnostics remain available, never part of the canonical matrix.
+ORDINARY_DIAGNOSTIC_SUITES = (
+    "MarkFlowStarterHardLineBreakTest",
+    "MarkFlowStarterListIndentTest",
+    "MarkFlowStarterTableTest",
+    "MarkFlowStarterTaskListTest",
+)
 CASE_PATTERN = re.compile(r"[a-z0-9]+(?:-+[a-z0-9]+)*")
 FENCE_OPEN = re.compile(r"^ {0,3}(\x60{3,}|~{3,})mermaid[ \t]*$")
 SHA_PATTERN = re.compile(r"[0-9a-f]{40}")
@@ -133,7 +135,8 @@ def selection(root: Path, workflow: str, mode: str, shard: str, suite: str,
         return {"test_matrix": json.dumps({"include": entries}, separators=(",", ":")),
                 "case_ids": "", "case_count": "0"}
     allowed = [PREFIX + name for name in SHARDS[shard]]
-    demand(not suite or suite in allowed, "Test suite is not in the selected shard")
+    diagnostic = [PREFIX + name for name in ORDINARY_DIAGNOSTIC_SUITES] if shard == "ordinary-markdown" else []
+    demand(not suite or suite in allowed + diagnostic, "Test suite is not in the selected shard")
     chosen = [suite] if suite else allowed
     if case_ids:
         demand(shard == "derived-content" and
@@ -155,6 +158,13 @@ def self_test(root: Path) -> None:
                      "mermaid-flowchart-large--block-01,mermaid-flowchart-large--block-02")["case_count"] == "2"
     full = json.loads(selection(root, "starter", "full", "", "", "")["test_matrix"])["include"]
     assert len(full) == 5
+    ordinary = PREFIX + "MarkFlowStarterSharedOrdinaryMarkdownTest"
+    assert [entry["suites"] for entry in full if entry["shard"] == "ordinary-markdown"] == [ordinary]
+    assert all(PREFIX + name not in entry["suites"].split("|") for name in ORDINARY_DIAGNOSTIC_SUITES for entry in full)
+    assert json.loads(selection(root, "starter", "targeted", "ordinary-markdown", "", "")["test_matrix"])["include"] == [{"shard": "ordinary-markdown", "suites": ordinary}]
+    for name in ORDINARY_DIAGNOSTIC_SUITES:
+        isolated = PREFIX + name
+        assert json.loads(selection(root, "starter", "targeted", "ordinary-markdown", isolated, "")["test_matrix"])["include"] == [{"shard": "ordinary-markdown", "suites": isolated}]
     assert all(set(entry) == {"shard", "suites"} for entry in full)
     robot = PREFIX + "MarkFlowStarterHeadingRobotTest"
     assert [entry["shard"] for entry in full if robot in entry["suites"].split("|")] == ["core-editing"]
@@ -174,6 +184,8 @@ def self_test(root: Path) -> None:
         ("starter", "full", "derived-content", "", ""),
         ("starter", "targeted", "core-editing", suite, ""),
         ("starter", "targeted", "derived-content", robot, ""),
+        ("starter", "targeted", "core-editing", PREFIX + ORDINARY_DIAGNOSTIC_SUITES[0], ""),
+        ("starter", "full", "", PREFIX + ORDINARY_DIAGNOSTIC_SUITES[0], ""),
         ("starter", "targeted", "derived-content", "", "mermaid-info"),
         ("starter", "targeted", "visual", "", "mermaid-info"),
     ]:

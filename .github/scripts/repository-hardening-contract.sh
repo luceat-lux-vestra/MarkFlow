@@ -895,12 +895,7 @@ expected = {
         ]),
     },
     "ordinary-markdown": {
-        "suites": "|".join([
-            prefix + "MarkFlowStarterTableTest",
-            prefix + "MarkFlowStarterTaskListTest",
-            prefix + "MarkFlowStarterListIndentTest",
-            prefix + "MarkFlowStarterHardLineBreakTest",
-        ]),
+        "suites": prefix + "MarkFlowStarterSharedOrdinaryMarkdownTest",
     },
     "derived-content": {
         "suites": "|".join([
@@ -944,6 +939,14 @@ PY
 then
   die "Starter validated/generated full matrix contract drifted"
 fi
+# #669: the existing ordinary shard must execute every original proof under one owner.
+ordinary_shared_test="src/integrationTest/kotlin/com/algorist/markflow/e2e/MarkFlowStarterSharedOrdinaryMarkdownTest.kt"
+[ -f "$ordinary_shared_test" ] || die "Shared ordinary Markdown suite missing"
+grep -Fq 'MarkFlowStarterHardLineBreakTest()::proveInOpenProject' "$ordinary_shared_test" || die "Shared ordinary suite lost hard-line-break proof"
+grep -Fq 'MarkFlowStarterListIndentTest()::proveInOpenProject' "$ordinary_shared_test" || die "Shared ordinary suite lost list-indent proof"
+grep -Fq 'MarkFlowStarterTableTest()::proveInOpenProject' "$ordinary_shared_test" || die "Shared ordinary suite lost table proof"
+grep -Fq 'MarkFlowStarterTaskListTest()::proveInOpenProject' "$ordinary_shared_test" || die "Shared ordinary suite lost task-list proof"
+grep -Fq 'markflow-starter-shared-ordinary/v1' "$starter_diagnostics" || die "Shared ordinary exact-cover diagnostic gate missing"
 heading_robot_test="src/integrationTest/kotlin/com/algorist/markflow/e2e/MarkFlowStarterHeadingRobotTest.kt"
 grep -Fq 'build/e2e-evidence/core-editing/heading-robot' "$heading_robot_test" || die "Heading Robot evidence must be retained by its owning shard"
 grep -Fq 'addSystemProperty("ide.browser.jcef.enabled", false)' "$heading_robot_test" || die "Heading Robot must retain independent no-JCEF IDE lifecycle"
