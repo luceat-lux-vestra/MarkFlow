@@ -103,4 +103,134 @@ if ( assert_trusted_main_cache_seed "$fixtures/missing-product-build.yml" ) 2>/d
   die "seed unexpectedly accepted without production plugin build"
 fi
 
-echo "trusted protected-main Gradle cache seed contract passed (9 negative controls)"
+# Enhanced caching prefers same-job parent entries over other jobs' newer
+# seeds. An implicit default-branch writer can therefore shadow the seed
+# indefinitely. Check each Gradle action step, not a workflow-wide grep.
+# This contract deliberately requires the repository's canonical block
+# step/input layout; actionlint independently validates workflow YAML.
+assert_gradle_cache_step_policy() {
+  local workflow="$1" writer="$2"
+  awk -v writer="$writer" '
+    function fail(message) {
+      print FILENAME ":" action_line ": " message > "/dev/stderr"
+      bad=1
+    }
+    function finish() {
+      if (action_count == 0) return
+      seen++
+      if (action_count != 1 || !canonical_action) fail("unsupported Gradle action step layout")
+      if (with_count != 1) fail("expected exactly one canonical with mapping")
+      if (read_count > 1 || disabled_count > 1 || write_count > 1) fail("duplicate cache inputs")
+      if (write_count && write_value != "false") fail("cache-write-only must not enable writes")
+      if (writer == "yes") {
+        if (action != "setup-gradle" || read_count != 1 || read_value != "false" || disabled_count) fail("seed must be the explicit enabled writer")
+      } else if (!((read_count == 1 && read_value == "true") || (disabled_count == 1 && disabled_value == "true"))) {
+        fail("Gradle consumer must explicitly be read-only or cache-disabled")
+      }
+    }
+    function reset() {
+      action_count=canonical_action=read_count=disabled_count=write_count=with_count=in_with=0
+      action=read_value=disabled_value=write_value=""
+    }
+    /^[[:space:]]*#/ { next }
+    /^      - / || /^  [^ ]/ { finish(); reset() }
+    /gradle\/actions\/(setup-gradle|dependency-submission)@/ {
+      action_count++; action_line=NR
+      if ($0 ~ /^        uses: gradle\/actions\/(setup-gradle|dependency-submission)@[^[:space:]]+/ ||
+          $0 ~ /^      - uses: gradle\/actions\/(setup-gradle|dependency-submission)@[^[:space:]]+/) canonical_action=1
+      action=($0 ~ /gradle\/actions\/setup-gradle@/ ? "setup-gradle" : "dependency-submission")
+    }
+    /^        [^ ]/ { in_with=0 }
+    /^        with:[[:space:]]*$/ { with_count++; in_with=1 }
+    in_with && /^          [^ ]/ && /cache-(read-only|disabled|write-only)["\047]?[[:space:]]*:/ {
+      if ($0 ~ /cache-read-only["\047]?[[:space:]]*:/) { read_count++; read_value=($0 ~ /^          cache-read-only: true[[:space:]]*$/ && with_count == 1 ? "true" : ($0 ~ /^          cache-read-only: false[[:space:]]*$/ && with_count == 1 ? "false" : "invalid")) }
+      if ($0 ~ /cache-disabled["\047]?[[:space:]]*:/) { disabled_count++; disabled_value=($0 ~ /^          cache-disabled: true[[:space:]]*$/ && with_count == 1 ? "true" : "invalid") }
+      if ($0 ~ /cache-write-only["\047]?[[:space:]]*:/) { write_count++; write_value=($0 ~ /^          cache-write-only: false[[:space:]]*$/ && with_count == 1 ? "false" : "invalid") }
+    }
+    END { finish(); if (writer == "yes" && seen != 1) fail("expected exactly one seed writer action"); exit bad ? 1 : 0 }
+  ' "$workflow" || die "Gradle cache writer policy violation: $workflow"
+}
+
+for workflow in .github/workflows/*.yml .github/workflows/*.yaml; do
+  [ -f "$workflow" ] || continue
+  writer=no
+  if [ "$workflow" = "$seed" ]; then writer=yes; fi
+  assert_gradle_cache_step_policy "$workflow" "$writer"
+done
+
+# Fixtures exercise implicit main writes, explicit writes and accidental
+# cross-step matching, including the dependency-submission action.
+cat > "$fixtures/cache-consumer.yml" <<'EOF'
+jobs:
+  build:
+    steps:
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@fixture
+        with:
+          cache-read-only: true
+      - name: Other step
+        uses: actions/setup-java@fixture
+        with:
+          cache-read-only: false
+      - uses: gradle/actions/dependency-submission@fixture
+        with:
+          cache-read-only: true
+      - name: Release
+        uses: gradle/actions/setup-gradle@fixture
+        with:
+          cache-disabled: true
+EOF
+assert_gradle_cache_step_policy "$fixtures/cache-consumer.yml" no
+
+# Use the actual protected seed as positive control; add a second writer
+# within its steps for the cardinality negative control.
+for mutation in missing false write-only wrong-step expression duplicate seed-extra; do
+  fixture="$fixtures/cache-$mutation.yml"
+  writer=no
+  case "$mutation" in
+    missing) sed '/cache-read-only: true/d' "$fixtures/cache-consumer.yml" > "$fixture" ;;
+    false) sed 's/cache-read-only: true/cache-read-only: false/' "$fixtures/cache-consumer.yml" > "$fixture" ;;
+    write-only) sed '/cache-read-only: true/a\          cache-write-only: true' "$fixtures/cache-consumer.yml" > "$fixture" ;;
+    wrong-step) sed '/cache-read-only: true/d; s/cache-read-only: false/cache-read-only: true/' "$fixtures/cache-consumer.yml" > "$fixture" ;;
+    expression) sed 's/cache-read-only: true/cache-read-only: conditional/' "$fixtures/cache-consumer.yml" > "$fixture" ;;
+    duplicate) sed '/cache-read-only: true/a\          cache-read-only: false' "$fixtures/cache-consumer.yml" > "$fixture" ;;
+    seed-extra)
+      writer=yes
+      { cat "$seed"; printf '\n      - uses: gradle/actions/setup-gradle@fixture\n        with:\n          cache-read-only: false\n'; } > "$fixture"
+      ;;
+  esac
+  if ( assert_gradle_cache_step_policy "$fixture" "$writer" ) 2>/dev/null; then
+    die "Gradle cache writer guard accepted $mutation"
+  fi
+done
+
+# Only direct children of the action's with mapping are input values.
+# Sibling env and nested scalar content must not masquerade as cache inputs.
+cat > "$fixtures/cache-env-read.yml" <<'EOF'
+jobs:
+  build:
+    steps:
+      - uses: gradle/actions/setup-gradle@fixture
+        with:
+          gradle-version: wrapper
+        env:
+          cache-read-only: true
+EOF
+sed 's/cache-read-only: true/cache-disabled: true/' "$fixtures/cache-env-read.yml" > "$fixtures/cache-env-disabled.yml"
+sed 's/cache-read-only: true/cache-read-only: false/' "$fixtures/cache-env-read.yml" > "$fixtures/cache-env-seed.yml"
+sed 's/^        env:$/        with:/' "$fixtures/cache-env-read.yml" > "$fixtures/cache-duplicate-with.yml"
+sed '/^        env:$/d; s/gradle-version: wrapper/gradle-version: |/; s/^          cache-read-only:/            cache-read-only:/' "$fixtures/cache-env-read.yml" > "$fixtures/cache-nested-value.yml"
+for mutation in env-read env-disabled env-seed duplicate-with nested-value; do
+  writer=no
+  if [ "$mutation" = env-seed ]; then writer=yes; fi
+  if ( assert_gradle_cache_step_policy "$fixtures/cache-$mutation.yml" "$writer" ) 2>/dev/null; then
+    die "Gradle cache writer guard accepted $mutation"
+  fi
+done
+
+# A real read-only input stays authoritative even when a sibling env
+# mapping contains similarly named variables.
+sed 's/gradle-version: wrapper/cache-read-only: true/; /^        env:$/,$s/cache-read-only: true/cache-read-only: false/' "$fixtures/cache-env-read.yml" > "$fixtures/cache-env-positive.yml"
+assert_gradle_cache_step_policy "$fixtures/cache-env-positive.yml" no
+
+echo "trusted protected-main Gradle cache seed and sole-writer contract passed (21 negative controls)"
