@@ -68,5 +68,5 @@ jobs:
         with:
           cache-read-only: false
 
-      - name: Populate production plugin cache
-        run: ./gradlew buildPlugin
+      - name: Populate production plugin and Starter dependency cache
+        run: ./gradlew buildPlugin resolveStarterDependencies

@@ -48,7 +48,7 @@ assert_trusted_main_cache_seed() {
   grep -Fq '          persist-credentials: false' "$workflow" || die "checkout credentials must not persist"
   grep -Fq '          ref: ${{ github.sha }}' "$workflow" || die "seed must checkout exact trigger SHA"
   grep -Fq '        run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"' "$workflow" || die "exact SHA verification missing"
-  grep -Fxq '        run: ./gradlew buildPlugin' "$workflow" || die "seed must build actual plugin"
+  grep -Fxq '        run: ./gradlew buildPlugin resolveStarterDependencies' "$workflow" || die "seed must build actual plugin and resolve Starter dependency artifacts"
 }
 
 seed=".github/workflows/gradle-cache-seed.yml"
@@ -93,4 +93,14 @@ fi
 sed '\|\.github/workflows/java-lts.yml|d' "$seed" > "$fixtures/missing-java-input.yml"
 if ( assert_trusted_main_cache_seed "$fixtures/missing-java-input.yml" ) 2>/dev/null; then die "Java selector no longer triggers cache seed"; fi
 
-echo "trusted protected-main Gradle cache seed contract passed (7 negative controls)"
+sed 's/ buildPlugin resolveStarterDependencies$/ buildPlugin/' "$seed" > "$fixtures/missing-starter-resolution.yml"
+if ( assert_trusted_main_cache_seed "$fixtures/missing-starter-resolution.yml" ) 2>/dev/null; then
+  die "seed unexpectedly accepted without Starter artifact resolution"
+fi
+
+sed 's/ buildPlugin resolveStarterDependencies$/ resolveStarterDependencies/' "$seed" > "$fixtures/missing-product-build.yml"
+if ( assert_trusted_main_cache_seed "$fixtures/missing-product-build.yml" ) 2>/dev/null; then
+  die "seed unexpectedly accepted without production plugin build"
+fi
+
+echo "trusted protected-main Gradle cache seed contract passed (9 negative controls)"

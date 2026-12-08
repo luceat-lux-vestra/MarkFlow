@@ -263,6 +263,32 @@ dependencies {
     }
 }
 
+// Warm the external Starter classpaths without compiling tests or launching an IDE.
+// Resolve the actual artifacts (not just a dependency graph report) in the execution phase.
+val resolveStarterDependencies = tasks.register("resolveStarterDependencies") {
+    group = "verification"
+    description = "Resolve external Starter compile and runtime dependency artifacts"
+    val integrationTest = sourceSets.getByName("integrationTest")
+    val classpaths = listOf(
+        configurations.named(integrationTest.compileClasspathConfigurationName),
+        configurations.named(integrationTest.runtimeClasspathConfigurationName),
+    )
+    doLast {
+        classpaths.forEach { provider ->
+            val configuration = provider.get()
+            val start = System.nanoTime()
+            val artifacts = configuration.files
+            check(artifacts.isNotEmpty() && artifacts.all { it.exists() }) {
+                "Incomplete Starter dependency artifacts: ${configuration.name}"
+            }
+            logger.lifecycle(
+                "MARKFLOW_STARTER_DEPENDENCIES configuration=${configuration.name} " +
+                    "artifacts=${artifacts.size} elapsed_ms=${(System.nanoTime() - start) / 1_000_000}",
+            )
+        }
+    }
+}
+
 val starterWorkerJvmArgs = listOf("--add-exports=java.base/sun.nio.fs=ALL-UNNAMED")
 val starterIdeMetadata = layout.buildDirectory.file("starter-ide/installed-ide.properties")
 tasks.register<JavaExec>("provisionStarterIde") {
@@ -270,7 +296,8 @@ tasks.register<JavaExec>("provisionStarterIde") {
     description = "Resolve the exact Starter IDE and record its canonical executable before launch"
 
     val integrationTestSourceSet = sourceSets.getByName("integrationTest")
-    dependsOn(integrationTestSourceSet.classesTaskName)
+    // Exercise the same artifact-resolution task in the existing read-only PR provisioning path.
+    dependsOn(resolveStarterDependencies, integrationTestSourceSet.classesTaskName)
     classpath = integrationTestSourceSet.runtimeClasspath
     jvmArgs(starterWorkerJvmArgs)
     mainClass.set("com.algorist.markflow.e2e.StarterIdeProvisionerKt")
