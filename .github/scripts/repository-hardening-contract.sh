@@ -890,7 +890,7 @@ expected = {
     },
     "core-editing": {
         "suites": "|".join([
-            prefix + "MarkFlowStarterSmokeTest",
+            prefix + "MarkFlowStarterSharedCoreSmokeTest",
             prefix + "MarkFlowStarterHeadingRobotTest",
         ]),
     },
@@ -947,6 +947,12 @@ grep -Fq 'MarkFlowStarterListIndentTest()::proveInOpenProject' "$ordinary_shared
 grep -Fq 'MarkFlowStarterTableTest()::proveInOpenProject' "$ordinary_shared_test" || die "Shared ordinary suite lost table proof"
 grep -Fq 'MarkFlowStarterTaskListTest()::proveInOpenProject' "$ordinary_shared_test" || die "Shared ordinary suite lost task-list proof"
 grep -Fq 'markflow-starter-shared-ordinary/v1' "$starter_diagnostics" || die "Shared ordinary exact-cover diagnostic gate missing"
+core_shared_test="src/integrationTest/kotlin/com/algorist/markflow/e2e/MarkFlowStarterSharedCoreSmokeTest.kt"
+[ -f "$core_shared_test" ] || die "Shared Core Smoke suite missing"
+grep -Fq 'MarkFlowStarterSmokeTest()::proveThematicBreakInOpenProject' "$core_shared_test" || die "Shared Core Smoke lost thematic-break proof"
+grep -Fq 'MarkFlowStarterSmokeTest()::provePersistenceInOpenProject' "$core_shared_test" || die "Shared Core Smoke lost persistence proof"
+grep -Fq 'MarkFlowStarterSmokeTest()::proveReferenceDefinitionInOpenProject' "$core_shared_test" || die "Shared Core Smoke lost reference-definition proof"
+grep -Fq 'markflow-starter-shared-core/v1' "$starter_diagnostics" || die "Shared Core Smoke exact-cover diagnostic gate missing"
 heading_robot_test="src/integrationTest/kotlin/com/algorist/markflow/e2e/MarkFlowStarterHeadingRobotTest.kt"
 grep -Fq 'build/e2e-evidence/core-editing/heading-robot' "$heading_robot_test" || die "Heading Robot evidence must be retained by its owning shard"
 grep -Fq 'addSystemProperty("ide.browser.jcef.enabled", false)' "$heading_robot_test" || die "Heading Robot must retain independent no-JCEF IDE lifecycle"

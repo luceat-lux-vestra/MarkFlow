@@ -104,6 +104,37 @@ class MarkFlowIdeDriver(private val driver: Driver) {
         }
     }
 
+    fun ideThemeId(): String {
+        val manager = driver.service<LafManagerRemote>()
+        return driver.withContext(OnDispatcher.EDT) {
+            manager.getCurrentUIThemeLookAndFeel().getId()
+        }
+    }
+
+    /** Capture the original descriptor, avoiding internal theme lookup APIs. */
+    fun captureIdeThemeRestorer(): () -> Unit {
+        val manager = driver.service<LafManagerRemote>()
+        val original = driver.withContext(OnDispatcher.EDT) {
+            manager.getCurrentUIThemeLookAndFeel()
+        }
+        val id = driver.withContext(OnDispatcher.EDT) { original.getId() }
+        return {
+            driver.withContext(OnDispatcher.EDT) {
+                if (manager.getCurrentUIThemeLookAndFeel().getId() != id) {
+                    manager.setCurrentUIThemeLookAndFeel(original)
+                    manager.updateUI()
+                }
+            }
+            // The enclosing () -> Unit must not infer Unit as the SDK value type.
+            waitFor<String>(
+                message = "IntelliJ UI theme restores exact original id",
+                timeout = 20.seconds,
+                getter = { ideThemeId() },
+                checker = { actual -> actual == id },
+            )
+        }
+    }
+
     fun switchIdeTheme(dark: Boolean) {
         val manager = driver.service<LafManagerRemote>()
         driver.withContext(OnDispatcher.EDT) {
@@ -554,6 +585,7 @@ private interface LafManagerRemote {
 
 @Remote("com.intellij.ide.ui.laf.UIThemeLookAndFeelInfo")
 private interface UIThemeLookAndFeelInfoRemote {
+    fun getId(): String
     fun isDark(): Boolean
 }
 
