@@ -689,6 +689,9 @@ jobs:
       - name: Setup Gradle
         if: ${{ github.event.action != 'edited' && (needs.headEvidence.outputs.docs_only != 'true' || env.SHARED_RUNTIME_PACKAGE == 'true') && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          # Only the protected-main seed may write, including on manual main builds.
+          cache-read-only: true
 
       - name: Resolve primary runtime package SDK
         if: env.SHARED_RUNTIME_PACKAGE == 'true'
