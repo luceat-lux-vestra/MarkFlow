@@ -74,7 +74,7 @@ def verify(folder, output, sha, platform, producer, consumer):
     require(re.fullmatch(r"[0-9a-f]{40}", sha) is not None and values["source_sha"] == sha,
             "Source identity mismatch")
     require(values["platform_version"] == platform and
-            re.fullmatch(r"[0-9]{4}\.[0-9]+\.[0-9]+", platform) is not None,
+            re.fullmatch(r"[0-9]{4}\.[0-9]+(?:\.[0-9]+)?", platform) is not None,
             "Pinned platform mismatch")
     require(re.fullmatch(r"[A-Za-z0-9_.-]+\.zip", values["plugin_archive"]) is not None
             and ".." not in values["plugin_archive"], "Unsafe archive name")
@@ -142,6 +142,34 @@ def self_test():
             else:
                 raise AssertionError("Invalid artifact accepted")
         assert not (root / "invalid").exists()
+        # Cover both release shapes and every producer/consumer pairing. An
+        # identical but malformed version must still fail, not only mismatches.
+        for platform in ("2026.3", "2026.2.3"):
+            for producer, (_, _, key) in WORKFLOWS.items():
+                scenarios = STARTER_SETS if producer == "starter" else "full-differential-acceptance"
+                text = (f"source_sha={sha}\nplugin_archive=MarkFlow.zip\n"
+                        f"plugin_sha256={digest}\nplatform_version={platform}\n"
+                        f"{key}={scenarios}\n")
+                (src / "manifest.txt").write_text(text, encoding="utf-8")
+                for consumer, (_, _, target_key) in WORKFLOWS.items():
+                    target = root / f"{platform}-{producer}-{consumer}"
+                    verify(src, target, sha, platform, producer, consumer)
+                    assert (target / "plugin.zip").read_bytes() == (src / "plugin.zip").read_bytes()
+                    expected = STARTER_SETS if consumer == "starter" else "full-differential-acceptance"
+                    assert (target / "manifest.txt").read_text(encoding="utf-8") == (
+                        f"source_sha={sha}\nplugin_archive=MarkFlow.zip\n"
+                        f"plugin_sha256={digest}\nplatform_version={platform}\n"
+                        f"{target_key}={expected}\n")
+        for index, platform in enumerate(("2026", "2026.3.", "2026.3.1.2", "2026.3-EAP", "263.7307.200")):
+            (src / "manifest.txt").write_text(manifest.replace("2026.3", platform), encoding="utf-8")
+            invalid = root / f"invalid-platform-{index}"
+            try:
+                verify(src, invalid, sha, platform, "starter", "starter")
+            except ValueError as exc:
+                assert str(exc) == "Pinned platform mismatch"
+            else:
+                raise AssertionError("Malformed platform accepted")
+            assert not invalid.exists()
     print("Same-SHA plugin reuse negative controls: PASS")
 
 

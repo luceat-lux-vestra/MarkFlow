@@ -118,6 +118,7 @@ class MarkFlowStarterSharedCoreSmokeTest {
                         waitForIndicators(5.minutes)
                         println("MARKFLOW_CORE_SWITCH claim=${claim.id} elapsed_ms=${(System.nanoTime() - switchStart) / 1_000_000}")
                     }
+                    verifyMarkdownFixtureProject(this, project)
                     check(Path.of(previous.getBasePath()).toAbsolutePath().normalize() == project) {
                         "Wrong project for Core Smoke proof: " + claim.id
                     }

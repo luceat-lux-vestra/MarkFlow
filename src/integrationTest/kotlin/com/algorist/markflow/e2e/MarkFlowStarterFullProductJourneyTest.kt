@@ -40,6 +40,7 @@ class MarkFlowStarterFullProductJourneyTest {
             "canonical full-product acceptance is authoritative only on stable IDEA 2026.3, got $platformVersion"
         }
 
+        checkMarkdownFixtureProjectControls()
         val fixtureProject = Path.of("src/integrationTest/resources/projects/markdown-smoke")
             .toAbsolutePath()
             .normalize()
@@ -50,6 +51,7 @@ class MarkFlowStarterFullProductJourneyTest {
         }
 
         val readmePath = projectPath.resolve("README.md")
+        prepareMarkdownFixtureProject(projectPath)
         val tasksPath = projectPath.resolve("TASKS.md")
         val productionPath = projectPath.resolve("PRODUCTION.md")
         val listIndentPath = projectPath.resolve("LIST-INDENT.md")
@@ -72,6 +74,7 @@ class MarkFlowStarterFullProductJourneyTest {
                 addSystemProperty("jb.consents.confirmation.enabled", false)
             }.runIdeWithDriver().useDriverAndCloseIde {
                 waitForIndicators(5.minutes)
+                verifyMarkdownFixtureProject(this, projectPath)
                 val driver = this
                 val markFlow = MarkFlowIdeDriver(driver)
                 val bridge = driver.utility(FullProductProjectionBridgeRemote::class)

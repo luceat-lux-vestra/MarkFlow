@@ -579,6 +579,7 @@ class MarkFlowStarterDifferentialManifestTest {
                     "\nsource_head=" + sourceHead +
                     "\nmanifest_sha256=" + sha(manifest) + "\n")
             }
+            prepareMarkdownFixtureProject(project)
             heartbeat("starter-launch")
             val context = Starter.newContext(
                 testName = when (contract) {
@@ -616,6 +617,7 @@ class MarkFlowStarterDifferentialManifestTest {
                             " " + startupTimings.fields()
                     )
                 }
+                verifyMarkdownFixtureProject(this, project)
                 heartbeat("ide-ready")
                 val driver = this
                 val markFlow = MarkFlowIdeDriver(driver)

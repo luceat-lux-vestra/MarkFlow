@@ -36,6 +36,7 @@ class MarkFlowStarterProductionWiringTest {
             "failed to copy deterministic Starter/Driver fixture project"
         }
         val fixturePath = projectPath.resolve("PRODUCTION.md")
+        prepareMarkdownFixtureProject(projectPath)
         val expectedSource = Files.readString(fixturePath)
         val platformVersion = System.getProperty("markflow.test.platformVersion")
             ?.trim()
@@ -68,6 +69,7 @@ class MarkFlowStarterProductionWiringTest {
                 addSystemProperty("jb.consents.confirmation.enabled", false)
             }.runIdeWithDriver().useDriverAndCloseIde {
                 waitForIndicators(5.minutes)
+                verifyMarkdownFixtureProject(this, projectPath)
                 timing.ideReady()
                 proveInOpenProject(this, fixturePath, expectedSource)
                 timing.scenarioComplete()

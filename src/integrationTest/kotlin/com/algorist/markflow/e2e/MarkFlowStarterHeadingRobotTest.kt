@@ -51,6 +51,7 @@ class MarkFlowStarterHeadingRobotTest {
             check(Path.of("src/integrationTest/resources/projects/markdown-smoke")
                 .toAbsolutePath().toFile().copyRecursively(project.toFile(), overwrite = true))
             Files.writeString(fixture, source, StandardCharsets.UTF_8)
+            prepareMarkdownFixtureProject(project)
             timing.begin()
             Starter.newContext(
                 testName = "markflow-350-real-os-heading-fold-click",
@@ -64,6 +65,7 @@ class MarkFlowStarterHeadingRobotTest {
                 addSystemProperty("jb.consents.confirmation.enabled", false)
             }.runIdeWithDriver().useDriverAndCloseIde {
                 waitForIndicators(5.minutes)
+                verifyMarkdownFixtureProject(this, project)
                 timing.ideReady()
                 val driver = this
                 val markFlow = MarkFlowIdeDriver(driver)

@@ -39,6 +39,7 @@ class MarkFlowStarterSplitEditorTest {
             "failed to copy deterministic Starter/Driver split-editor fixture project"
         }
         val fixturePath = projectPath.resolve("README.md")
+        prepareMarkdownFixtureProject(projectPath)
         val expectedSource = Files.readString(fixturePath)
 
         val revealSource = "*emphasis*"
@@ -87,6 +88,7 @@ class MarkFlowStarterSplitEditorTest {
                 addSystemProperty("jb.consents.confirmation.enabled", false)
             }.runIdeWithDriver().useDriverAndCloseIde {
                 waitForIndicators(5.minutes)
+                verifyMarkdownFixtureProject(this, projectPath)
                 val markFlow = MarkFlowIdeDriver(this)
                 val split = SplitEditorDriver(this)
                 val original = markFlow.openMarkdown("README.md")

@@ -63,6 +63,7 @@ class MarkFlowStarterSharedJcefDerivedContentTest {
                 check(sourceProject.toFile().copyRecursively(project.toFile(), overwrite = true)) {
                     "Cannot prepare fixture project: $project"
                 }
+                prepareMarkdownFixtureProject(project)
             }
 
             val productionFile = productionProject.resolve("PRODUCTION.md")
@@ -96,6 +97,7 @@ class MarkFlowStarterSharedJcefDerivedContentTest {
             val expectedIdeaExecutable = starterIdeExecutable(context)
             context.runIdeWithDriver().useDriverAndCloseIde {
                 waitForIndicators(5.minutes)
+                verifyMarkdownFixtureProject(this, productionProject)
                 timer.ideReady()
 
                 val initialProject = singleProject()
@@ -144,6 +146,7 @@ class MarkFlowStarterSharedJcefDerivedContentTest {
                 projectSwitchMs = (System.nanoTime() - switchStart) / 1_000_000
                 waitForIndicators(5.minutes)
 
+                verifyMarkdownFixtureProject(this, previewProject)
                 phase = "differential-preview-smoke"
                 val previewStart = System.nanoTime()
                 MarkFlowStarterDifferentialPreviewSmokeTest().proveInOpenProject(

@@ -725,6 +725,8 @@ intellijPlatformTesting {
             // same explicit export expected by the IntelliJ platform runtime/tooling.
             jvmArgs(starterWorkerJvmArgs)
             systemProperty("markflow.test.platformVersion", providers.gradleProperty("platformVersion").get())
+            systemProperty("markflow.starter.fixtureSdkMode",
+                providers.gradleProperty("starterFixtureSdkMode").orNull ?: "sdk-free")
             providers.gradleProperty("differentialCaseIds").orNull?.let { ids ->
                 systemProperty("markflow.differential.caseIds", ids)
             }

@@ -44,6 +44,7 @@ class MarkFlowStarterDifferentialPreviewSmokeTest {
         val project = sandbox.resolve("project")
         check(fixtureProject.toFile().copyRecursively(project.toFile(), overwrite = true))
         val file = project.resolve("VISUAL-DERIVED.md")
+        prepareMarkdownFixtureProject(project)
         val expectedBytes = Files.readAllBytes(file)
         val expectedSource = String(expectedBytes, StandardCharsets.UTF_8)
         check(expectedSource.toByteArray(StandardCharsets.UTF_8).contentEquals(expectedBytes))
@@ -74,6 +75,7 @@ class MarkFlowStarterDifferentialPreviewSmokeTest {
             val expectedIdeaExecutable = starterIdeExecutable(context)
             context.runIdeWithDriver().useDriverAndCloseIde {
                 waitForIndicators(5.minutes)
+                verifyMarkdownFixtureProject(this, project)
                 timing.ideReady()
                 proveInOpenProject(
                     this,

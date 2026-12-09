@@ -93,6 +93,7 @@ class MarkFlowStarterSharedOrdinaryMarkdownTest {
                         waitForIndicators(5.minutes)
                         println("MARKFLOW_ORDINARY_SWITCH claim=${claim.id} elapsed_ms=${(System.nanoTime() - switchStart) / 1_000_000}")
                     }
+                    verifyMarkdownFixtureProject(this, project)
                     check(Path.of(previous.getBasePath()).toAbsolutePath().normalize() == project) {
                         "Wrong project for ordinary proof: " + claim.id
                     }
@@ -146,6 +147,7 @@ internal fun copyOrdinaryFixture(destination: Path): Path {
     check(fixture.toFile().copyRecursively(destination.toFile(), overwrite = false)) {
         "Cannot copy ordinary Markdown fixture: $destination"
     }
+    prepareMarkdownFixtureProject(destination)
     return destination.toRealPath()
 }
 
@@ -161,6 +163,7 @@ internal fun runIsolatedOrdinaryProof(
         val source = Files.readString(file, StandardCharsets.UTF_8)
         runOrdinarySession(name, project) {
             waitForIndicators(5.minutes)
+            verifyMarkdownFixtureProject(this, project)
             check(Path.of(singleProject().getBasePath()).toAbsolutePath().normalize() == project)
             proof(this, file, source)
         }

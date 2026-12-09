@@ -32,6 +32,7 @@ class MarkFlowStarterDegradedPathTest {
             "failed to copy deterministic Starter/Driver degraded-path fixture project"
         }
         val fixturePath = projectPath.resolve("DEGRADED.md")
+        prepareMarkdownFixtureProject(projectPath)
         val expectedSource = Files.readString(fixturePath)
 
         val rendererTarget = "renderer-edit"
@@ -85,6 +86,7 @@ class MarkFlowStarterDegradedPathTest {
                 addSystemProperty("jb.consents.confirmation.enabled", false)
             }.runIdeWithDriver().useDriverAndCloseIde {
                 waitForIndicators(5.minutes)
+                verifyMarkdownFixtureProject(this, projectPath)
                 val markFlow = MarkFlowIdeDriver(this)
                 val degradation = NativeDegradationE2EDriver(this)
                 val editor = markFlow.openMarkdown("DEGRADED.md")

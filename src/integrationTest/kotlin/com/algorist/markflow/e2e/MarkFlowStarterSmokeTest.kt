@@ -1009,6 +1009,7 @@ private fun runIsolatedCoreProof(
         val source = Files.readString(file, StandardCharsets.UTF_8)
         runOrdinarySession(name, project) {
             waitForIndicators(5.minutes)
+            verifyMarkdownFixtureProject(this, project)
             check(Path.of(singleProject().getBasePath()).toAbsolutePath().normalize() == project)
             proof(this, file, source)
         }

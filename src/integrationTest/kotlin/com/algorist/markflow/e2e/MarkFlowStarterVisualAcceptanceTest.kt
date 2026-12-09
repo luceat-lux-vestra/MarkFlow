@@ -97,6 +97,7 @@ class MarkFlowStarterVisualAcceptanceTest {
             "failed to copy deterministic visual fixture project"
         }
         writeDeterministicLocalImage(projectPath.resolve("visual-proof.png"))
+        prepareMarkdownFixtureProject(projectPath)
 
         val captures = linkedMapOf<String, Path>()
         var observedEnvironment: String? = null
@@ -122,6 +123,7 @@ class MarkFlowStarterVisualAcceptanceTest {
                 addSystemProperty("ide.ui.scale", "1.0")
             }.runIdeWithDriver().useDriverAndCloseIde {
                 waitForIndicators(5.minutes)
+                verifyMarkdownFixtureProject(this, projectPath)
                 val driver = this
                 val markFlow = MarkFlowIdeDriver(driver)
                 val visual = driver.utility(NativeVisualAcceptanceE2EBridgeRemote::class)
