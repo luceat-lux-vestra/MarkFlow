@@ -12,7 +12,6 @@ import com.intellij.driver.sdk.getModules
 import com.intellij.driver.sdk.getOpenProjects
 import com.intellij.driver.client.service
 import com.intellij.driver.sdk.DumbService
-import java.nio.file.Files
 import java.nio.file.Path
 
 /** Validate the actual project model after the existing readiness barrier, not just the fixture XML. */
@@ -28,9 +27,11 @@ internal fun verifyMarkdownFixtureProject(driver: Driver, expectedProject: Path)
         val moduleRoots = driver.utility(MarkdownFixtureModuleRootManager::class).getInstance(module)
         val exactContent = roots.getContentRoots().map { Path.of(it.getPath()).toRealPath() } == listOf(root) &&
             moduleRoots.getContentRoots().map { Path.of(it.getPath()).toRealPath() } == listOf(root)
-        val projectSdk = roots.getProjectSdk() != null
+        val projectSdkName = roots.getProjectSdk()?.getName()
+        val projectSdk = projectSdkName != null
         val namedSdk = roots.getProjectSdkName() != null
-        val moduleSdk = moduleRoots.getSdk() != null
+        val moduleSdkName = moduleRoots.getSdk()?.getName()
+        val moduleSdk = moduleSdkName != null
         val inherited = moduleRoots.isSdkInherited()
         val entries = moduleRoots.getOrderEntries().size
         val general = driver.utility(MarkdownFixtureModuleType::class).get(module).getId() == "GENERAL_MODULE"
@@ -42,7 +43,8 @@ internal fun verifyMarkdownFixtureProject(driver: Driver, expectedProject: Path)
             check(!projectSdk && !namedSdk && !moduleSdk && !inherited &&
                 entries == 1 && general && expectedModule) { "SDK-free Markdown fixture model drifted" }
         }
-        "smart=$smart project_sdk=$projectSdk named_sdk=$namedSdk module_sdk=$moduleSdk inherited_sdk=$inherited " +
+        "smart=true project_sdk=$projectSdk named_sdk=$namedSdk module_sdk=$moduleSdk inherited_sdk=$inherited " +
+            "project_sdk_name=${projectSdkName ?: "none"} module_sdk_name=${moduleSdkName ?: "none"} " +
             "order_entries=$entries general_module=$general expected_module=$expectedModule"
     }
     println("MARKFLOW_MARKDOWN_FIXTURE_SDK mode=$mode project=${root.fileName} $model result=PASS")
