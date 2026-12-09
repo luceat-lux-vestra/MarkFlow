@@ -70,3 +70,56 @@ jobs:
 
       - name: Populate production plugin and Starter dependency cache
         run: ./gradlew buildPlugin resolveStarterDependencies
+
+      # Warm dependency classpath snapshots using the same verified package
+      # and compile-only graph proven in #669. Test-class cache hits are
+      # opportunistic; product/test input changes can invalidate their keys.
+      # No IDE/test runtime, extra product build, or new source-triggered seed.
+      - name: Warm packaged Starter compile snapshots
+        shell: bash
+        run: |
+          set -euo pipefail
+          source_sha="$(git rev-parse HEAD)"
+          test "$source_sha" = "$GITHUB_SHA"
+          platform="$(python3 .github/scripts/runtime-package.py platform)"
+          scenarios="$(sed -n "s/^  STARTER_SCENARIO_SETS: '\(.*\)'$/\1/p" .github/workflows/starter-driver-e2e.yml)"
+          [[ "$scenarios" =~ ^[a-z0-9-]+(,[a-z0-9-]+)*$ ]]
+          python3 .github/scripts/runtime-package.py self-test
+          python3 .github/scripts/runtime-package.py produce --source "$source_sha" --platform "$platform"
+
+          root="$(mktemp -d "$RUNNER_TEMP/markflow-starter-seed.XXXXXX")"
+          workspace="$root/compile"
+          git worktree add --detach "$workspace" "$source_sha"
+          (
+            cd "$workspace"
+            test "$(git rev-parse HEAD)" = "$source_sha"
+            test -z "$(git status --porcelain=v1 --untracked-files=all)"
+            for generated in build .gradle .intellijPlatform; do
+              test ! -e "$generated" && test ! -L "$generated"
+            done
+            mkdir -p build/runtime-package
+            cp "$GITHUB_WORKSPACE/build/runtime-package/"{plugin.zip,manifest.json} build/runtime-package/
+            python3 .github/scripts/runtime-package.py consume --consumer starter --source "$source_sha" --platform "$platform" --scenarios "$scenarios"
+            E2E_PLUGIN_SHA256="$(sha256sum build/e2e-package/plugin.zip | cut -d ' ' -f1)"
+            export E2E_PLUGIN_SHA256
+            [[ "$E2E_PLUGIN_SHA256" =~ ^[0-9a-f]{64}$ ]]
+            time ./gradlew --no-daemon integrationTestClasses -x buildPlugin -PplatformVersion="$platform" -PstarterPackagedPlugin=true --info --stacktrace 2>&1 | tee "$root/compile.log"
+            test "$(sha256sum build/e2e-package/plugin.zip | cut -d ' ' -f1)" = "$E2E_PLUGIN_SHA256"
+            test ! -e build/test-results/integrationTest
+            test ! -e build/reports/tests/integrationTest
+          )
+          python3 - "$root/compile.log" <<'PY'
+          import re, sys
+          from pathlib import Path
+          log = Path(sys.argv[1]).read_text()
+          keys = set(re.findall(r"Build cache key for task ':compileIntegrationTestKotlin' is ([0-9a-f]{32})", log))
+          outcomes = re.findall(r'^> Task :compileIntegrationTestKotlin(?: (FROM-CACHE|UP-TO-DATE|NO-SOURCE|SKIPPED|FAILED))?[ \t]*$', log, re.M)
+          if len(keys) != 1 or not outcomes or any(x not in ('', 'FROM-CACHE') for x in outcomes):
+              raise SystemExit('Missing fresh Starter compilation/cache evidence')
+          if re.search(r'^> Task :(?:integrationTest|runIde\S*|provisionStarterIde|buildPlugin|compileKotlin|compileJava|composedJar|instrumentCode|instrumentedJar)(?:\s|$)', log, re.M):
+              raise SystemExit('Unexpected runtime or production rebuild in Starter cache seed')
+          if not re.search(r'^> Task :verifyAndExtractStarterJar[ \t]*$', log, re.M):
+              raise SystemExit('Exact package extraction not executed')
+          print(f"MARKFLOW_STARTER_SEED key={next(iter(keys))} outcomes={outcomes} snapshots_stored={log.count('Stored cache entry for ClasspathEntrySnapshotTransform')} snapshots_loaded={log.count('Loaded cache entry for ClasspathEntrySnapshotTransform')}")
+          PY
+          git worktree remove --force "$workspace"
