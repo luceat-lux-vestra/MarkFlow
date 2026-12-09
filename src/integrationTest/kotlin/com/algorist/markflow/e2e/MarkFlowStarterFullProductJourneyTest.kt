@@ -51,7 +51,6 @@ class MarkFlowStarterFullProductJourneyTest {
         }
 
         val readmePath = projectPath.resolve("README.md")
-        prepareMarkdownFixtureProject(projectPath)
         val tasksPath = projectPath.resolve("TASKS.md")
         val productionPath = projectPath.resolve("PRODUCTION.md")
         val listIndentPath = projectPath.resolve("LIST-INDENT.md")
@@ -61,6 +60,7 @@ class MarkFlowStarterFullProductJourneyTest {
         val listIndentSource = Files.readString(listIndentPath)
 
         try {
+            prepareMarkdownFixtureProject(projectPath)
             Starter.newContext(
                 testName = "markflow-starter-full-product-journey",
                 testCase = TestCase(IdeInfo.IdeaUltimate, LocalProjectInfo(projectPath))

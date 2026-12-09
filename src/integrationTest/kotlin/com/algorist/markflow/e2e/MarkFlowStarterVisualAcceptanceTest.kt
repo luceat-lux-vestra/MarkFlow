@@ -97,12 +97,12 @@ class MarkFlowStarterVisualAcceptanceTest {
             "failed to copy deterministic visual fixture project"
         }
         writeDeterministicLocalImage(projectPath.resolve("visual-proof.png"))
-        prepareMarkdownFixtureProject(projectPath)
 
         val captures = linkedMapOf<String, Path>()
         var observedEnvironment: String? = null
 
         try {
+            prepareMarkdownFixtureProject(projectPath)
             Starter.newContext(
                 testName = "markflow-starter-visual-acceptance",
                 testCase = TestCase(IdeInfo.IdeaUltimate, LocalProjectInfo(projectPath))

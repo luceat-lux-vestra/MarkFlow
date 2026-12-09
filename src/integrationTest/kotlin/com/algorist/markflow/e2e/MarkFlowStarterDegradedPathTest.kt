@@ -32,7 +32,6 @@ class MarkFlowStarterDegradedPathTest {
             "failed to copy deterministic Starter/Driver degraded-path fixture project"
         }
         val fixturePath = projectPath.resolve("DEGRADED.md")
-        prepareMarkdownFixtureProject(projectPath)
         val expectedSource = Files.readString(fixturePath)
 
         val rendererTarget = "renderer-edit"
@@ -63,16 +62,17 @@ class MarkFlowStarterDegradedPathTest {
             ?.trim()
             ?.takeIf(String::isNotEmpty)
             ?: error("markflow.test.platformVersion must be supplied by the Gradle integrationTest task")
-        // Starter resolves stable release versions and EAP build numbers through different metadata fields.
-        val targetTestCase = TestCase(IdeInfo.IdeaUltimate, LocalProjectInfo(projectPath)).let { testCase ->
-            if (isStarterEapBuildNumber(platformVersion)) {
-                testCase.useEAP(platformVersion)
-            } else {
-                testCase.useRelease(platformVersion)
-            }
-        }
 
         try {
+            prepareMarkdownFixtureProject(projectPath)
+            // Starter resolves stable release versions and EAP build numbers through different metadata fields.
+            val targetTestCase = TestCase(IdeInfo.IdeaUltimate, LocalProjectInfo(projectPath)).let { testCase ->
+                if (isStarterEapBuildNumber(platformVersion)) {
+                    testCase.useEAP(platformVersion)
+                } else {
+                    testCase.useRelease(platformVersion)
+                }
+            }
             Starter.newContext(
                 testName = "markflow-starter-driver-degraded-paths",
                 testCase = targetTestCase,

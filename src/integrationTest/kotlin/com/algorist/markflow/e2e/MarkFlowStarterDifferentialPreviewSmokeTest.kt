@@ -44,7 +44,6 @@ class MarkFlowStarterDifferentialPreviewSmokeTest {
         val project = sandbox.resolve("project")
         check(fixtureProject.toFile().copyRecursively(project.toFile(), overwrite = true))
         val file = project.resolve("VISUAL-DERIVED.md")
-        prepareMarkdownFixtureProject(project)
         val expectedBytes = Files.readAllBytes(file)
         val expectedSource = String(expectedBytes, StandardCharsets.UTF_8)
         check(expectedSource.toByteArray(StandardCharsets.UTF_8).contentEquals(expectedBytes))
@@ -58,6 +57,7 @@ class MarkFlowStarterDifferentialPreviewSmokeTest {
         val timing = StarterLifecycleTimingProbe("differential-preview-smoke",
             Path.of("build/e2e-evidence/derived-content/differential-preview-smoke"))
         try {
+            prepareMarkdownFixtureProject(project)
             timing.begin()
             val context = Starter.newContext(
                 testName = "markflow-353-platform-preview-raw-pair",

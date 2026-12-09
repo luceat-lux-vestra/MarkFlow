@@ -36,24 +36,24 @@ class MarkFlowStarterProductionWiringTest {
             "failed to copy deterministic Starter/Driver fixture project"
         }
         val fixturePath = projectPath.resolve("PRODUCTION.md")
-        prepareMarkdownFixtureProject(projectPath)
         val expectedSource = Files.readString(fixturePath)
         val platformVersion = System.getProperty("markflow.test.platformVersion")
             ?.trim()
             ?.takeIf(String::isNotEmpty)
             ?: error("markflow.test.platformVersion must be supplied by the Gradle integrationTest task")
-        // Starter resolves stable release versions and EAP build numbers through different metadata fields.
-        val targetTestCase = TestCase(IdeInfo.IdeaUltimate, LocalProjectInfo(projectPath)).let { testCase ->
-            if (isStarterEapBuildNumber(platformVersion)) {
-                testCase.useEAP(platformVersion)
-            } else {
-                testCase.useRelease(platformVersion)
-            }
-        }
 
         val timing = StarterLifecycleTimingProbe("production-wiring",
             Path.of("build/e2e-evidence/derived-content/production-wiring"))
         try {
+            prepareMarkdownFixtureProject(projectPath)
+            // Starter resolves stable release versions and EAP build numbers through different metadata fields.
+            val targetTestCase = TestCase(IdeInfo.IdeaUltimate, LocalProjectInfo(projectPath)).let { testCase ->
+                if (isStarterEapBuildNumber(platformVersion)) {
+                    testCase.useEAP(platformVersion)
+                } else {
+                    testCase.useRelease(platformVersion)
+                }
+            }
             timing.begin()
             Starter.newContext(
                 testName = "markflow-starter-driver-production-wiring",

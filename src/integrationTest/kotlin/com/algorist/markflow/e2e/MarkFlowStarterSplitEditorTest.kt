@@ -39,7 +39,6 @@ class MarkFlowStarterSplitEditorTest {
             "failed to copy deterministic Starter/Driver split-editor fixture project"
         }
         val fixturePath = projectPath.resolve("README.md")
-        prepareMarkdownFixtureProject(projectPath)
         val expectedSource = Files.readString(fixturePath)
 
         val revealSource = "*emphasis*"
@@ -66,16 +65,17 @@ class MarkFlowStarterSplitEditorTest {
             ?.trim()
             ?.takeIf(String::isNotEmpty)
             ?: error("markflow.test.platformVersion must be supplied by the Gradle integrationTest task")
-        // Starter resolves stable release versions and EAP build numbers through different metadata fields.
-        val targetTestCase = TestCase(IdeInfo.IdeaUltimate, LocalProjectInfo(projectPath)).let { testCase ->
-            if (isStarterEapBuildNumber(platformVersion)) {
-                testCase.useEAP(platformVersion)
-            } else {
-                testCase.useRelease(platformVersion)
-            }
-        }
 
         try {
+            prepareMarkdownFixtureProject(projectPath)
+            // Starter resolves stable release versions and EAP build numbers through different metadata fields.
+            val targetTestCase = TestCase(IdeInfo.IdeaUltimate, LocalProjectInfo(projectPath)).let { testCase ->
+                if (isStarterEapBuildNumber(platformVersion)) {
+                    testCase.useEAP(platformVersion)
+                } else {
+                    testCase.useRelease(platformVersion)
+                }
+            }
             Starter.newContext(
                 testName = "markflow-starter-driver-split-editor",
                 testCase = targetTestCase,
