@@ -727,6 +727,9 @@ intellijPlatformTesting {
             systemProperty("markflow.test.platformVersion", providers.gradleProperty("platformVersion").get())
             systemProperty("markflow.starter.fixtureSdkMode",
                 providers.gradleProperty("starterFixtureSdkMode").orNull ?: "sdk-free")
+            providers.gradleProperty("differentialNativeReadinessPollMode").orNull?.let { mode ->
+                systemProperty("markflow.differential.nativeReadinessPollMode", mode)
+            }
             providers.gradleProperty("differentialCaseIds").orNull?.let { ids ->
                 systemProperty("markflow.differential.caseIds", ids)
             }

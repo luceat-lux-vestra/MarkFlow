@@ -23,6 +23,12 @@ on:
         description: 'Comma-separated exact supported/comparable case IDs (targeted only)'
         required: false
         type: string
+      native_readiness_poll:
+        description: 'Temporary #669 targeted native readiness A/B'
+        required: false
+        type: choice
+        options: [baseline, fast]
+        default: baseline
   # Temporary stabilization health check. Remove this schedule once the
   # full-corpus path has proven stable; manual exact-SHA execution remains.
   schedule:
@@ -546,6 +552,7 @@ jobs:
           RUN_MODE: ${{ needs.policy.outputs.run_mode }}
           TARGETED_CASE_IDS: ${{ needs.policy.outputs.case_ids }}
           TARGETED_CASE_COUNT: ${{ needs.policy.outputs.case_count }}
+          NATIVE_READINESS_POLL_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.native_readiness_poll || 'baseline' }}
         run: |
           set -euo pipefail
           pass_dir="build/e2e-evidence/derived-content/differential-manifest"
@@ -561,6 +568,14 @@ jobs:
             contract=controlled-capture
           fi
 
+          case "$NATIVE_READINESS_POLL_MODE" in
+            baseline) ;;
+            fast)
+              [ "$contract" = capture ] || { echo "::error::Fast readiness experiment requires targeted capture"; exit 1; }
+              ;;
+            *) echo "::error::Invalid native readiness poll mode"; exit 1 ;;
+          esac
+
           test_status=0
           set +e
           if [ "$contract" = "capture" ]; then
@@ -569,7 +584,8 @@ jobs:
                 "$progress_file" "$watchdog_file" -- \
                 ./gradlew integrationTest -x buildPlugin \
                   -PplatformVersion="$STARTER_PLATFORM_VERSION" -PstarterPackagedPlugin=true \
-                  -PdifferentialContract=capture "-PdifferentialCaseIds=$TARGETED_CASE_IDS" --stacktrace \
+                  -PdifferentialContract=capture "-PdifferentialCaseIds=$TARGETED_CASE_IDS" \
+                  "-PdifferentialNativeReadinessPollMode=$NATIVE_READINESS_POLL_MODE" --stacktrace \
                   --tests com.algorist.markflow.e2e.MarkFlowStarterDifferentialManifestTest
           elif [ "$contract" = "controlled-capture" ]; then
             MARKFLOW_DIFFERENTIAL_PROGRESS_FILE="$progress_file" \
@@ -601,6 +617,7 @@ jobs:
           printf 'source_sha=%s\ncontract=%s\ntrigger=%s\npolicy_reason=%s\nmode=%s\ncase_ids=%s\n' \
             "$STARTER_SOURCE_SHA" "$contract" "$GITHUB_EVENT_NAME" "$POLICY_REASON" \
             "$RUN_MODE" "$TARGETED_CASE_IDS" > "$pass_dir/run-contract.txt"
+          printf 'native_readiness_poll=%s\n' "$NATIVE_READINESS_POLL_MODE" >> "$pass_dir/run-contract.txt"
 
           if [ "$test_status" -ne 0 ]; then
             if [ -f "$pass_dir/summary.json" ]; then

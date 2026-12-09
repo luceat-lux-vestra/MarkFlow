@@ -21,6 +21,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.security.MessageDigest
 import javax.imageio.ImageIO
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 
@@ -347,6 +348,24 @@ class MarkFlowStarterDifferentialManifestTest {
             ",mermaid-class,mermaid-state,mermaid-flowchart-large--block-01" +
             ",mermaid-flowchart-large--block-02"
         val explicitCaseIds = System.getProperty("markflow.differential.caseIds")
+        // Temporary #669 same-HEAD diagnostic: change only the polling delay.
+        // Neither readiness predicate, remote getter, timeout nor paint barriers change.
+        val nativeReadinessPollMode =
+            System.getProperty("markflow.differential.nativeReadinessPollMode") ?: "baseline"
+        val nativeReadinessPollInterval = when (nativeReadinessPollMode) {
+            "baseline" -> 1.seconds
+            "fast" -> {
+                check(contract == "capture" && explicitCaseIds != null) {
+                    "#669 fast readiness experiment requires explicit targeted capture"
+                }
+                250.milliseconds
+            }
+            else -> error("Unknown native readiness poll mode: " + nativeReadinessPollMode)
+        }
+        println(
+            "MARKFLOW_NATIVE_READINESS_POLL_MODE mode=" + nativeReadinessPollMode +
+                " interval_ms=" + nativeReadinessPollInterval.inWholeMilliseconds
+        )
         val selectedIds = if (contract == "acceptance" || contract == "controlled-capture") {
             check(explicitCaseIds == null) {
                 "Full #353 acceptance cannot be reduced with differentialCaseIds"
@@ -771,9 +790,14 @@ class MarkFlowStarterDifferentialManifestTest {
                             waitFor(
                                 message = "Native derived capture readiness: " + entry.id,
                                 timeout = 50.seconds,
-                                getter = { driver.withContext(OnDispatcher.EDT) {
-                                    visual.visualEvidence(remoteEditor)
-                                } },
+                                interval = nativeReadinessPollInterval,
+                                getter = {
+                                    caseTimings.measure("native_derived_poll") {
+                                        driver.withContext(OnDispatcher.EDT) {
+                                            visual.visualEvidence(remoteEditor)
+                                        }
+                                    }
+                                },
                                 checker = { evidence ->
                                     val values = evidence.split(';').mapNotNull { token ->
                                         val pieces = token.split('=')
