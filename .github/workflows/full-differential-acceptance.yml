@@ -266,6 +266,60 @@ jobs:
               printf '%s\n' "$relevant"
             } | tee -a "$GITHUB_STEP_SUMMARY"
           fi
+
+      # Reject invalid review provenance before the expensive package/IDE jobs.
+      # Candidate ledger is inert data; the full Kotlin acceptance parser stays authoritative.
+      - name: Preflight reviewed acceptance provenance
+        if: ${{ steps.decision.outputs.run_full == 'true' && (github.event_name != 'workflow_dispatch' || (inputs.mode == 'full' && !inputs.controlled_reference)) }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ steps.source.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          ledger="$(mktemp "$RUNNER_TEMP/reviewed-ledger.XXXXXX")"
+          trap 'rm -f "$ledger"' EXIT
+          gh api --method GET "repos/${GITHUB_REPOSITORY}/contents/fixtures/differential-acceptance/acceptance-ledger.tsv" \
+            -f ref="$SOURCE_SHA" --jq '.content' | tr -d '\n' | base64 --decode > "$ledger"
+          python3 - "$ledger" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+
+          def validate(raw):
+              header = (
+                  "case_id\tmanifest_case_id\tsource_sha256\tblock_sha256\tclassification\t"
+                  "visual_reference_expectation\treview_result\tevidence_source_head\t"
+                  "evidence_run_id\treview_note"
+              )
+              if not raw.endswith("\n") or "\r" in raw:
+                  raise ValueError("Reviewed acceptance ledger must use complete LF lines")
+              rows = raw.rstrip("\n").split("\n")
+              if rows[0] != header or len(rows) < 2:
+                  raise ValueError("Reviewed acceptance ledger is empty or has an invalid schema")
+              provenance = set()
+              for row in rows[1:]:
+                  fields = row.split("\t")
+                  if len(fields) != 10 or not fields[9].strip():
+                      raise ValueError("Malformed reviewed acceptance ledger row")
+                  if fields[6] != "ACCEPT":
+                      raise ValueError("Reviewed acceptance ledger contains a non-ACCEPT decision")
+                  if not re.fullmatch(r"[0-9a-f]{40}", fields[7]) or not re.fullmatch(r"[1-9][0-9]*", fields[8]):
+                      raise ValueError("Malformed reviewed acceptance evidence provenance")
+                  provenance.add((fields[7], fields[8]))
+              if len({head for head, _ in provenance}) != 1:
+                  raise ValueError("Reviewed acceptance ledger must bind one evidence source HEAD")
+              if len({run for _, run in provenance}) != 1:
+                  raise ValueError("Reviewed acceptance ledger must bind one evidence workflow run")
+
+
+          try:
+              validate(Path(sys.argv[1]).read_bytes().decode("utf-8"))
+          except (OSError, ValueError) as error:
+              sys.exit(str(error))
+          print("Reviewed acceptance provenance preflight PASS; full capture and ledger checks remain required.")
+          PY
   package:
     if: needs.policy.outputs.run_full == 'true'
     needs: [policy, java-lts]
