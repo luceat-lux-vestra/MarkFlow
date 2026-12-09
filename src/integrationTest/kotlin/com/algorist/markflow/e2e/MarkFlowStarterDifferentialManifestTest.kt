@@ -2406,6 +2406,108 @@ class MarkFlowStarterDifferentialManifestTest {
                                         ledger, StandardCharsets.UTF_8
                                     )
                                 }
+                                // #685: explicit targeted diagnostics retain readable detail
+                                // from the actual editor, not a screenshot at a stale scroll offset.
+                                // Ordinary PR/full acceptance has no extra capture work.
+                                if (contract == "capture" && explicitCaseIds != null) {
+                                    fun geometryInt(geometry: String, key: String): Int =
+                                        geometry.lineSequence().single { it.startsWith("$key=") }
+                                            .substringAfter('=').toInt()
+                                    fun axisTiles(start: Int, extent: Int, viewport: Int): List<Int> {
+                                        check(start >= 0 && extent > 0 && viewport > 64)
+                                        val last = start + (extent - viewport).coerceAtLeast(0)
+                                        val offsets = mutableListOf(start)
+                                        while (offsets.last() < last) {
+                                            offsets.add(minOf(last, offsets.last() + viewport - 64))
+                                        }
+                                        return offsets
+                                    }
+                                    val rasterBounds = Rectangle(
+                                        actualTarget.getValue("bounds_x").toInt(),
+                                        actualTarget.getValue("bounds_y").toInt(),
+                                        actualTarget.getValue("bounds_width").toInt(),
+                                        actualTarget.getValue("bounds_height").toInt(),
+                                    )
+                                    val viewportWidth = geometryInt(actualGeometry, "visible_width")
+                                    val viewportHeight = geometryInt(actualGeometry, "visible_height")
+                                    check(viewportWidth == native.width && viewportHeight == native.height)
+                                    check(rasterBounds.width == actualTarget.getValue("intrinsic_width").toInt() &&
+                                        rasterBounds.height == actualTarget.getValue("intrinsic_height").toInt())
+                                    val xs = axisTiles(rasterBounds.x, rasterBounds.width, viewportWidth)
+                                    val ys = axisTiles(rasterBounds.y, rasterBounds.height, viewportHeight)
+                                    fun ownsTile(geometry: String, required: Rectangle): Boolean {
+                                        val target = actualRecords(geometry).single {
+                                            it["source_line_zero_based"]?.toIntOrNull() == targetSourceLine
+                                        }
+                                        val viewport = Rectangle(
+                                            geometryInt(geometry, "visible_x"),
+                                            geometryInt(geometry, "visible_y"),
+                                            geometryInt(geometry, "visible_width"),
+                                            geometryInt(geometry, "visible_height"),
+                                        )
+                                        return target == actualTarget &&
+                                            viewport.width == viewportWidth &&
+                                            viewport.height == viewportHeight &&
+                                            viewport.contains(required)
+                                    }
+                                    for ((row, y) in ys.withIndex()) {
+                                        for ((column, x) in xs.withIndex()) {
+                                            val required = rasterBounds.intersection(
+                                                Rectangle(x, y, viewportWidth, viewportHeight)
+                                            )
+                                            check(!required.isEmpty)
+                                            driver.withContext(OnDispatcher.EDT) {
+                                                preview.restoreNativeVerticalScroll(remoteEditor, y)
+                                                preview.restoreNativeHorizontalScroll(remoteEditor, x)
+                                            }
+                                            waitFor(
+                                                message = "#685 exact raster detail tile " +
+                                                    entry.id + " " + row + "," + column,
+                                                timeout = 20.seconds,
+                                                getter = { driver.withContext(OnDispatcher.EDT) {
+                                                    preview.nativeRasterGeometry(remoteEditor)
+                                                } },
+                                                checker = { ownsTile(it, required) },
+                                            )
+                                            robot.waitForIdle()
+                                            val before = driver.withContext(OnDispatcher.EDT) {
+                                                preview.nativeRasterGeometry(remoteEditor)
+                                            }
+                                            check(ownsTile(before, required)) {
+                                                "#685 detail tile lost target raster before capture"
+                                            }
+                                            val screen = driver.withContext(OnDispatcher.EDT) {
+                                                Rectangle(
+                                                    visual.contentScreenX(remoteEditor),
+                                                    visual.contentScreenY(remoteEditor),
+                                                    visual.contentWidth(remoteEditor),
+                                                    visual.contentHeight(remoteEditor),
+                                                )
+                                            }
+                                            check(screen == native) { "#685 native capture rectangle drifted" }
+                                            val image = robot.createScreenCapture(screen)
+                                            val after = driver.withContext(OnDispatcher.EDT) {
+                                                preview.nativeRasterGeometry(remoteEditor)
+                                            }
+                                            check(before == after && ownsTile(after, required)) {
+                                                "#685 detail tile geometry changed during capture"
+                                            }
+                                            val name = "mermaid-actual-detail-" + row + "-" + column
+                                            check(ImageIO.write(image, "png", dest.resolve(name + ".png").toFile()))
+                                            Files.writeString(
+                                                dest.resolve(name + ".txt"),
+                                                "case_id=" + entry.id + "\n" +
+                                                    "target_source_line=" + targetSourceLine + "\n" +
+                                                    "tile_row=" + row + "\ntile_column=" + column + "\n" +
+                                                    "requested_x=" + x + "\nrequested_y=" + y + "\n" +
+                                                    "required_x=" + required.x + "\nrequired_y=" + required.y +
+                                                    "\nrequired_width=" + required.width +
+                                                    "\nrequired_height=" + required.height + "\n" + after,
+                                                StandardCharsets.UTF_8,
+                                            )
+                                        }
+                                    }
+                                }
                                 check(driver.withContext(OnDispatcher.EDT) {
                                     preview.sourceText(remoteEditor) == originalSource &&
                                         preview.sourceStamp(remoteEditor) == originalStamp
