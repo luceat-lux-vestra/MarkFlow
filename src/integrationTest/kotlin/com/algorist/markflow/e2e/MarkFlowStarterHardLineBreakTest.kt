@@ -141,11 +141,20 @@ class MarkFlowStarterHardLineBreakTest {
         }
 
         markFlow.save(editor)
-        check(
-            Files.readAllBytes(fixturePath)
-                .contentEquals(editedSource.toByteArray(StandardCharsets.UTF_8))
-        ) {
-            "hard-break save did not persist exact edited Markdown bytes"
+        val expectedBytes = editedSource.toByteArray(StandardCharsets.UTF_8)
+        val persistedBytes = Files.readAllBytes(fixturePath)
+        check(persistedBytes.contentEquals(expectedBytes)) {
+            val sharedLength = minOf(expectedBytes.size, persistedBytes.size)
+            val firstMismatch = (0 until sharedLength).firstOrNull { expectedBytes[it] != persistedBytes[it] }
+                ?: sharedLength
+            val sourceMatches = runCatching { markFlow.source(editor) == editedSource }.getOrNull()
+            val dirty = runCatching { markFlow.isDirty(editor) }.getOrNull()
+            val stamp = runCatching { markFlow.modificationStamp(editor) }.getOrNull()
+            "hard-break save did not persist exact edited Markdown bytes: " +
+                "expectedSize=${expectedBytes.size} actualSize=${persistedBytes.size} " +
+                "firstMismatch=$firstMismatch expectedByte=${expectedBytes.getOrNull(firstMismatch)} " +
+                "actualByte=${persistedBytes.getOrNull(firstMismatch)} " +
+                "documentMatches=$sourceMatches dirty=$dirty modificationStamp=$stamp"
         }
         markFlow.close(editor)
 

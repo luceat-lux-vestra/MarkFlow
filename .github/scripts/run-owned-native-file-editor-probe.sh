@@ -1,0 +1,251 @@
+#!/usr/bin/env bash
+# Each retained proof owns a fresh worktree, IDE process, sandbox and display.
+# Only Gradle User Home/immutable SDK resolution is shared.
+set -Eeuo pipefail
+phase=inputs
+fail() {
+  printf '::error::Owned FileEditor preflight phase=%s: %s\n' "$phase" "$1" >&2
+  exit 1
+}
+trap 'rc=$?; printf "::error::Owned FileEditor phase=%s line=%s status=%s\n" "$phase" "$LINENO" "$rc" >&2; exit "$rc"' ERR
+
+mode="${1:?owned FileEditor mode required}"
+case "$mode" in
+  jcef-enabled)
+    task=runIdeForOwnedNativeFileEditorRuntimeProbe
+    evidence=build/owned-native-file-editor-runtime/evidence-jcef.json
+    expect_jcef=true
+    ;;
+  jcef-plugin-absent)
+    task=runIdeForOwnedNativeFileEditorRuntimeNoJcefProbe
+    evidence=build/owned-native-file-editor-runtime/evidence-no-jcef.json
+    expect_jcef=false
+    ;;
+  *) echo "Unknown owned FileEditor mode: $mode" >&2; exit 1 ;;
+esac
+
+[[ "${SOURCE_SHA:?}" =~ ^[0-9a-f]{40}$ ]] || fail 'invalid source SHA'
+[[ "${NATIVE_FLOOR_PLATFORM:?}" =~ ^[0-9]+(\.[0-9]+)+$ ]] || fail 'invalid SDK version'
+actual_source=$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD) || fail 'source checkout lookup failed'
+[[ "$actual_source" = "$SOURCE_SHA" ]] || fail 'source checkout mismatch'
+case "$GITHUB_EVENT_NAME" in
+  pull_request|workflow_dispatch) ;;
+  *) echo "Unsupported owned FileEditor event: $GITHUB_EVENT_NAME" >&2; exit 1 ;;
+esac
+
+root="$RUNNER_TEMP/markflow-owned-native"
+mkdir -p "$root"
+workspace="$root/$mode"
+phase=worktree
+[[ ! -e "$workspace" && ! -L "$workspace" ]] || fail 'worktree path already exists'
+git -C "$GITHUB_WORKSPACE" worktree add --detach "$workspace" "$SOURCE_SHA"
+cd "$workspace"
+actual_source=$(git rev-parse HEAD) || fail 'worktree HEAD lookup failed'
+[[ "$actual_source" = "$SOURCE_SHA" ]] || fail 'worktree HEAD mismatch'
+checkout_status=$(git status --porcelain=v1 --untracked-files=all) || fail 'git status command failed'
+if [[ -n "$checkout_status" ]]; then
+  if [[ "$GITHUB_EVENT_NAME" = workflow_dispatch && "$checkout_status" = ' M gradlew.bat' ]]; then
+    # Historical main ancestors may have CRLF blob bytes under text/eol=crlf.
+    # Accept only the exact tracked bytes; never change the recovery source.
+    [[ -f gradlew.bat && ! -L gradlew.bat ]] || fail 'historical wrapper is not a regular file'
+    expected_wrapper=$(git rev-parse HEAD:gradlew.bat) || fail 'historical wrapper blob lookup failed'
+    actual_wrapper=$(git hash-object --no-filters -- gradlew.bat) || fail 'historical wrapper hash failed'
+    wrapper_attrs=$(git check-attr text eol -- gradlew.bat) || fail 'historical wrapper attributes lookup failed'
+    wrapper_summary=$(git diff --summary -- gradlew.bat) || fail 'historical wrapper mode check failed'
+    [[ "$actual_wrapper" = "$expected_wrapper" && -z "$wrapper_summary" ]] || fail 'historical wrapper bytes or mode changed'
+    [[ "$wrapper_attrs" = $'gradlew.bat: text: set\ngradlew.bat: eol: crlf' ]] || fail 'historical wrapper attributes mismatch'
+    printf 'MARKFLOW_OWNED_NATIVE_HISTORICAL_EOL mode=%s exact_blob=PASS\n' "$mode"
+  else
+    printf '%s\n' "$checkout_status" >&2
+    fail 'worktree is not clean'
+  fi
+fi
+for generated in build .intellijPlatform .gradle; do
+  [[ ! -e "$generated" && ! -L "$generated" ]] || fail "unexpected generated path: $generated"
+done
+printf 'MARKFLOW_OWNED_NATIVE_PREFLIGHT mode=%s phase=worktree status=PASS\n' "$mode"
+
+# Reverify the original exact source, platform, run, attempt and ZIP digest
+# independently for each mode. Do not reuse its sibling's extracted plugin,
+# project, IDE configuration, system directory, or evidence.
+if [[ "$GITHUB_EVENT_NAME" = pull_request ]]; then
+  phase=package-staging
+  mkdir -p build/runtime-package
+  cp "$GITHUB_WORKSPACE/build/runtime-package/"{plugin.zip,manifest.json} build/runtime-package/
+  [[ "${EXPECTED_PACKAGE_SHA256:?}" =~ ^[0-9a-f]{64}$ ]] || fail 'invalid expected ZIP digest'
+  [[ "${EXPECTED_MANIFEST_SHA256:?}" =~ ^[0-9a-f]{64}$ ]] || fail 'invalid expected manifest digest'
+  actual_zip=$(sha256sum build/runtime-package/plugin.zip | cut -d ' ' -f1) || fail 'ZIP digest command failed'
+  actual_manifest=$(sha256sum build/runtime-package/manifest.json | cut -d ' ' -f1) || fail 'manifest digest command failed'
+  [[ "$actual_zip" = "$EXPECTED_PACKAGE_SHA256" ]] || fail 'ZIP digest mismatch'
+  [[ "$actual_manifest" = "$EXPECTED_MANIFEST_SHA256" ]] || fail 'manifest digest mismatch'
+  printf 'MARKFLOW_OWNED_NATIVE_PREFLIGHT mode=%s phase=package-staging status=PASS\n' "$mode"
+  phase=package-consume
+  package_env="$(mktemp "$root/package-env.XXXXXX")"
+  GITHUB_ENV="$package_env" python3 .github/scripts/runtime-package.py consume \
+    --consumer native --source "$SOURCE_SHA" --platform "$NATIVE_FLOOR_PLATFORM"
+  phase=package-environment
+  [[ "$(wc -l < "$package_env")" -eq 4 ]] || fail 'unexpected package environment field count'
+  unset ORG_GRADLE_PROJECT_nativePackagedPlugin MARKFLOW_EXPECTED_CANONICAL_PLATFORM NATIVE_PACKAGE_SHA256 NATIVE_PACKAGE_MAIN_JAR
+  while IFS= read -r entry; do
+    case "$entry" in
+      ORG_GRADLE_PROJECT_nativePackagedPlugin=true|MARKFLOW_EXPECTED_CANONICAL_PLATFORM=*|NATIVE_PACKAGE_SHA256=*|NATIVE_PACKAGE_MAIN_JAR=*) export "$entry" ;;
+      *) echo "Unexpected package environment field" >&2; exit 1 ;;
+    esac
+  done < "$package_env"
+  rm -f "$package_env"
+  [[ "$ORG_GRADLE_PROJECT_nativePackagedPlugin" = true ]]
+  [[ "$MARKFLOW_EXPECTED_CANONICAL_PLATFORM" = "$NATIVE_FLOOR_PLATFORM" ]]
+  [[ "$NATIVE_PACKAGE_SHA256" = "$EXPECTED_PACKAGE_SHA256" ]] || fail 'consumed ZIP digest mismatch'
+  [[ "$NATIVE_PACKAGE_MAIN_JAR" =~ ^[A-Za-z0-9_.+-]+\.jar$ ]] || fail 'invalid consumed main JAR name'
+  printf 'MARKFLOW_OWNED_NATIVE_PREFLIGHT mode=%s phase=package-consume status=PASS\n' "$mode"
+fi
+
+# Independent display and single-use Gradle daemon. Keep the worktree and
+# logs until its separate artifact has been uploaded.
+phase=daemon-boundary
+# The JCEF mode can leave a user-scoped JetBrains daemon after IDE exit.
+# Run no-JCEF first and fail closed if any such process/state precedes a mode.
+runner_uid=$(id -u)
+if pgrep -u "$runner_uid" -x jetbrainsd >/dev/null; then
+  fail 'JetBrains daemon already running before isolated mode'
+else
+  pgrep_rc=$?
+  [[ "$pgrep_rc" = 1 ]] || fail 'JetBrains daemon process lookup failed'
+fi
+for daemon_dir in "$HOME/.local/share/JetBrains/Daemon" "${XDG_DATA_HOME:-$HOME/.local/share}/JetBrains/Daemon"; do
+  [[ ! -e "$daemon_dir" && ! -L "$daemon_dir" ]] || fail 'JetBrains daemon state already exists before isolated mode'
+done
+printf 'MARKFLOW_OWNED_NATIVE_DAEMON_BOUNDARY mode=%s status=PASS\n' "$mode"
+
+phase=display
+display_file="$workspace/display-number.txt"
+Xvfb -displayfd 3 -screen 0 1920x1080x24 \
+  3>"$display_file" >"$workspace/markflow-owned-native-file-editor-runtime-xvfb.log" 2>&1 &
+display_pid=$!
+cleanup_display() {
+  kill "$display_pid" 2>/dev/null || true
+  wait "$display_pid" 2>/dev/null || true
+}
+trap cleanup_display EXIT
+for ((attempt=0; attempt<100; attempt++)); do
+  [[ -s "$display_file" ]] && break
+  kill -0 "$display_pid"
+  sleep 0.1
+done
+display_number="$(cat "$display_file")"
+[[ "$display_number" =~ ^[0-9]+$ ]]
+kill -0 "$display_pid"
+export DISPLAY=":$display_number"
+printf 'MARKFLOW_OWNED_NATIVE_ISOLATION mode=%s source=%s workspace=%s display=%s\n' \
+  "$mode" "$SOURCE_SHA" "$workspace" "$DISPLAY"
+
+phase=runtime
+timeout --signal=TERM --kill-after=15s 12m \
+  ./gradlew --no-daemon "$task" -PplatformVersion="$NATIVE_FLOOR_PLATFORM" --stacktrace
+phase=evidence
+export EVIDENCE_PATH="$evidence" EXPECT_JCEF="$expect_jcef"
+python3 - <<'PY'
+import json
+import os
+from pathlib import Path
+
+path = Path(os.environ['EVIDENCE_PATH'])
+if not path.is_file():
+    raise SystemExit(f'owned FileEditor runtime evidence did not produce {path}')
+evidence = json.loads(path.read_text(encoding='utf-8'))
+expected_jcef = os.environ['EXPECT_JCEF'] == 'true'
+
+# Always emit the raw proof ledger before enforcing PASS so an INCOMPLETE/FAIL
+# remains diagnosable from the Actions log without downloading the artifact.
+print(
+    f"owned FileEditor raw evidence: verdict={evidence.get('verdict')} "
+    f"mode={'JCEF' if expected_jcef else 'NO_JCEF'} "
+    f"ideBuild={evidence.get('ideBuild')}"
+)
+for case in evidence.get('cases') or []:
+    print(
+        f"case {case.get('id')}: outcome={case.get('outcome')} "
+        f"detail={case.get('detail')}"
+    )
+for snapshot in evidence.get('resourceSnapshots') or []:
+    print(f"resource: {snapshot}")
+
+if evidence.get('schemaVersion') != 1:
+    raise SystemExit(f"unexpected owned FileEditor runtime evidence schema: {evidence.get('schemaVersion')}")
+if evidence.get('selectedShell') != 'MARKFLOW_OWNED_NATIVE_FILE_EDITOR_PRODUCTION':
+    raise SystemExit(f"unexpected owned FileEditor production shell: {evidence.get('selectedShell')}")
+if evidence.get('expectJcef') is not expected_jcef:
+    raise SystemExit(f"owned FileEditor JCEF mode mismatch: {evidence.get('expectJcef')} vs {expected_jcef}")
+if evidence.get('verdict') != 'PASS':
+    raise SystemExit(f"owned FileEditor runtime verdict is not PASS: {evidence.get('verdict')}")
+
+required = {
+    'runtime-boundary',
+    'provider-coexistence-and-ordering',
+    'same-authoritative-document',
+    'provider-selection-and-default-order',
+    'presentation-ownership-isolation',
+    'bidirectional-native-editing',
+    'native-keymap-clipboard-multicaret',
+    'owned-split-lifecycle-isolation',
+    'file-editor-state',
+    'ime-undo-redo-save',
+    'save-close-reopen',
+    'provider-selection-persistence-finding',
+    'lazy-derived-runtime-boundary',
+    'resource-sweep-1-5-20',
+    'final-lifecycle',
+}
+cases = evidence.get('cases') or []
+by_id = {case.get('id'): case for case in cases}
+if set(by_id) != required:
+    raise SystemExit(
+        f"owned FileEditor runtime case contract mismatch: missing={sorted(required - set(by_id))}, "
+        f"unexpected={sorted(set(by_id) - required)}"
+    )
+failed = [case_id for case_id in required if by_id[case_id].get('outcome') != 'PASS']
+if failed:
+    raise SystemExit(f"owned FileEditor runtime cases failed: {failed}")
+
+same_doc = str(by_id['same-authoritative-document'].get('detail', ''))
+if 'sameDocument=true' not in same_doc or 'distinctEditors=true' not in same_doc:
+    raise SystemExit(f'owned FileEditor same-Document evidence incomplete: {same_doc}')
+isolation = str(by_id['presentation-ownership-isolation'].get('detail', ''))
+if 'ownedControllers=1' not in isolation or 'leakedControllers=0' not in isolation:
+    raise SystemExit(f'owned FileEditor presentation isolation incomplete: {isolation}')
+bidirectional = str(by_id['bidirectional-native-editing'].get('detail', ''))
+if 'customSyncProtocol=false' not in bidirectional:
+    raise SystemExit(f'owned FileEditor source-authority evidence incomplete: {bidirectional}')
+derived = str(by_id['lazy-derived-runtime-boundary'].get('detail', ''))
+if expected_jcef:
+    if 'renderRequests=0' in derived:
+        raise SystemExit(f'owned FileEditor JCEF-enabled derived path never requested renderer: {derived}')
+else:
+    for marker in ('renderRequests=0', 'rendererFactories=0', 'sourceEditingAlive=true'):
+        if marker not in derived:
+            raise SystemExit(f'owned FileEditor no-JCEF degradation missing {marker}: {derived}')
+
+snapshots = evidence.get('resourceSnapshots') or []
+names = {snapshot.get('name') for snapshot in snapshots}
+for name in ('baseline', 'production-owned-one'):
+    if name not in names:
+        raise SystemExit(f'owned FileEditor resource snapshot missing {name}: {sorted(names)}')
+if not expected_jcef:
+    for name in ('production-owned-1', 'production-owned-5', 'production-owned-20', 'after-resource-cleanup'):
+        if name not in names:
+            raise SystemExit(f'owned FileEditor no-JCEF resource sweep missing {name}: {sorted(names)}')
+    cleanup = next(snapshot for snapshot in snapshots if snapshot.get('name') == 'after-resource-cleanup')
+    if cleanup.get('ownedEditors') != 0 or cleanup.get('ownedPresentationOwners') != 0:
+        raise SystemExit(f'owned FileEditor resource cleanup leaked owned state: {cleanup}')
+
+final = str(by_id['final-lifecycle'].get('detail', ''))
+for marker in ('ownedEditors=0', 'ownedPresentationOwners=0', 'leakedEvidenceEditors=0'):
+    if marker not in final:
+        raise SystemExit(f'owned FileEditor final lifecycle missing {marker}: {final}')
+
+print(f"owned FileEditor mode={'JCEF' if expected_jcef else 'NO_JCEF'} PASS")
+for case_id in sorted(required):
+    print(f"{case_id}: {by_id[case_id].get('detail')}")
+for snapshot in snapshots:
+    print('resource:', snapshot)
+PY

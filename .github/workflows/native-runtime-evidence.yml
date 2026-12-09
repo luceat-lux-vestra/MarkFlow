@@ -127,6 +127,7 @@ jobs:
           for globs in patterns.values():
               globs.extend([
                   ".github/scripts/runtime-package.py",
+                  ".github/scripts/run-owned-native-file-editor-probe.sh",
                   ".github/workflows/build.yml",
                   ".github/scripts/pr-ci-evidence-scope.py",
                   ".github/scripts/replacement-head-evidence-reuse.py",
@@ -934,23 +935,12 @@ jobs:
   owned_file_editor_runtime:
     needs: target
     if: needs.target.outputs.run_owned_file_editor_runtime == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
-    name: Owned native FileEditor runtime evidence (${{ matrix.id }})
+    name: Owned native FileEditor runtime evidence (isolated modes, shared SDK)
     env:
       JAVA_LTS_MAJOR: ${{ inputs.java_lts }}
     runs-on: ubuntu-26.04-arm
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - id: jcef-enabled
-            task: runIdeForOwnedNativeFileEditorRuntimeProbe
-            evidence: build/owned-native-file-editor-runtime/evidence-jcef.json
-            expect_jcef: "true"
-          - id: jcef-plugin-absent
-            task: runIdeForOwnedNativeFileEditorRuntimeNoJcefProbe
-            evidence: build/owned-native-file-editor-runtime/evidence-no-jcef.json
-            expect_jcef: "false"
+    # Two independent 12-minute probe timeouts plus shared setup and uploads.
+    timeout-minutes: 30
     steps:
       - name: Fetch Sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -1004,155 +994,101 @@ jobs:
           artifact-ids: ${{ needs.target.outputs.floor_package_id }}
           path: build/runtime-package
 
-      - name: Verify exact SDK package and stage native sandbox input
-        if: github.event_name == 'pull_request'
+      # Manual recovery may target a main-history commit that predates this helper.
+      - name: Resolve and pin owned FileEditor probe inputs
+        id: owned_inputs
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          helper="$(mktemp "$RUNNER_TEMP/markflow-owned-probe.XXXXXX")"
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            [[ "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]
+            gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/.github/scripts/run-owned-native-file-editor-probe.sh?ref=$WORKFLOW_SHA" > "$helper"
+          else
+            [ "$GITHUB_EVENT_NAME" = pull_request ]
+            cp .github/scripts/run-owned-native-file-editor-probe.sh "$helper"
+            printf 'package_sha256=%s\n' "$(sha256sum build/runtime-package/plugin.zip | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
+            printf 'manifest_sha256=%s\n' "$(sha256sum build/runtime-package/manifest.json | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
+          fi
+          [ -s "$helper" ]
+          printf 'helper_path=%s\n' "$helper" >> "$GITHUB_OUTPUT"
+          printf 'helper_sha256=%s\n' "$(sha256sum "$helper" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      # No-JCEF runs first: the JCEF runtime can leave a JetBrains user daemon.
+      - name: Run runIdeForOwnedNativeFileEditorRuntimeNoJcefProbe in isolated worktree
+        id: no_jcef
+        continue-on-error: true
         shell: bash
         env:
           SOURCE_SHA: ${{ needs.target.outputs.source_sha }}
-          PACKAGE_PLATFORM: ${{ env.NATIVE_FLOOR_PLATFORM }}
+          PROBE_RUNNER: ${{ steps.owned_inputs.outputs.helper_path }}
+          PROBE_RUNNER_SHA256: ${{ steps.owned_inputs.outputs.helper_sha256 }}
+          EXPECTED_PACKAGE_SHA256: ${{ steps.owned_inputs.outputs.package_sha256 }}
+          EXPECTED_MANIFEST_SHA256: ${{ steps.owned_inputs.outputs.manifest_sha256 }}
         run: |
           set -euo pipefail
-          [ "$GITHUB_EVENT_NAME" = pull_request ]
-          python3 .github/scripts/runtime-package.py consume --consumer native --source "$SOURCE_SHA" --platform "$PACKAGE_PLATFORM"
+          [[ "$PROBE_RUNNER_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          [ "$(sha256sum "$PROBE_RUNNER" | cut -d ' ' -f1)" = "$PROBE_RUNNER_SHA256" ]
+          bash "$PROBE_RUNNER" jcef-plugin-absent
 
-      - name: Start virtual display
-        shell: bash
-        run: |
-          set -euo pipefail
-          Xvfb :99 -screen 0 1920x1080x24 >"$RUNNER_TEMP/markflow-owned-native-file-editor-runtime-xvfb.log" 2>&1 &
-          printf 'DISPLAY=:99\n' >> "$GITHUB_ENV"
-
-      - name: Run Owned native FileEditor runtime evidence
-        shell: bash
-        run: |
-          set -euo pipefail
-          timeout --signal=TERM --kill-after=15s 12m ./gradlew "${{ matrix.task }}" -PplatformVersion="$NATIVE_FLOOR_PLATFORM" --stacktrace
-
-      - name: Validate owned native FileEditor runtime evidence
+      - name: Run runIdeForOwnedNativeFileEditorRuntimeProbe in isolated worktree
+        id: jcef
+        continue-on-error: true
         shell: bash
         env:
-          EVIDENCE_PATH: ${{ matrix.evidence }}
-          EXPECT_JCEF: ${{ matrix.expect_jcef }}
+          SOURCE_SHA: ${{ needs.target.outputs.source_sha }}
+          PROBE_RUNNER: ${{ steps.owned_inputs.outputs.helper_path }}
+          PROBE_RUNNER_SHA256: ${{ steps.owned_inputs.outputs.helper_sha256 }}
+          EXPECTED_PACKAGE_SHA256: ${{ steps.owned_inputs.outputs.package_sha256 }}
+          EXPECTED_MANIFEST_SHA256: ${{ steps.owned_inputs.outputs.manifest_sha256 }}
         run: |
           set -euo pipefail
-          python3 - <<'PY'
-          import json
-          import os
-          from pathlib import Path
+          [[ "$PROBE_RUNNER_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          [ "$(sha256sum "$PROBE_RUNNER" | cut -d ' ' -f1)" = "$PROBE_RUNNER_SHA256" ]
+          bash "$PROBE_RUNNER" jcef-enabled
 
-          path = Path(os.environ['EVIDENCE_PATH'])
-          if not path.is_file():
-              raise SystemExit(f'owned FileEditor runtime evidence did not produce {path}')
-          evidence = json.loads(path.read_text(encoding='utf-8'))
-          expected_jcef = os.environ['EXPECT_JCEF'] == 'true'
-
-          # Always emit the raw proof ledger before enforcing PASS so an INCOMPLETE/FAIL
-          # remains diagnosable from the Actions log without downloading the artifact.
-          print(
-              f"owned FileEditor raw evidence: verdict={evidence.get('verdict')} "
-              f"mode={'JCEF' if expected_jcef else 'NO_JCEF'} "
-              f"ideBuild={evidence.get('ideBuild')}"
-          )
-          for case in evidence.get('cases') or []:
-              print(
-                  f"case {case.get('id')}: outcome={case.get('outcome')} "
-                  f"detail={case.get('detail')}"
-              )
-          for snapshot in evidence.get('resourceSnapshots') or []:
-              print(f"resource: {snapshot}")
-
-          if evidence.get('schemaVersion') != 1:
-              raise SystemExit(f"unexpected owned FileEditor runtime evidence schema: {evidence.get('schemaVersion')}")
-          if evidence.get('selectedShell') != 'MARKFLOW_OWNED_NATIVE_FILE_EDITOR_PRODUCTION':
-              raise SystemExit(f"unexpected owned FileEditor production shell: {evidence.get('selectedShell')}")
-          if evidence.get('expectJcef') is not expected_jcef:
-              raise SystemExit(f"owned FileEditor JCEF mode mismatch: {evidence.get('expectJcef')} vs {expected_jcef}")
-          if evidence.get('verdict') != 'PASS':
-              raise SystemExit(f"owned FileEditor runtime verdict is not PASS: {evidence.get('verdict')}")
-
-          required = {
-              'runtime-boundary',
-              'provider-coexistence-and-ordering',
-              'same-authoritative-document',
-              'provider-selection-and-default-order',
-              'presentation-ownership-isolation',
-              'bidirectional-native-editing',
-              'native-keymap-clipboard-multicaret',
-              'owned-split-lifecycle-isolation',
-              'file-editor-state',
-              'ime-undo-redo-save',
-              'save-close-reopen',
-              'provider-selection-persistence-finding',
-              'lazy-derived-runtime-boundary',
-              'resource-sweep-1-5-20',
-              'final-lifecycle',
-          }
-          cases = evidence.get('cases') or []
-          by_id = {case.get('id'): case for case in cases}
-          if set(by_id) != required:
-              raise SystemExit(
-                  f"owned FileEditor runtime case contract mismatch: missing={sorted(required - set(by_id))}, "
-                  f"unexpected={sorted(set(by_id) - required)}"
-              )
-          failed = [case_id for case_id in required if by_id[case_id].get('outcome') != 'PASS']
-          if failed:
-              raise SystemExit(f"owned FileEditor runtime cases failed: {failed}")
-
-          same_doc = str(by_id['same-authoritative-document'].get('detail', ''))
-          if 'sameDocument=true' not in same_doc or 'distinctEditors=true' not in same_doc:
-              raise SystemExit(f'owned FileEditor same-Document evidence incomplete: {same_doc}')
-          isolation = str(by_id['presentation-ownership-isolation'].get('detail', ''))
-          if 'ownedControllers=1' not in isolation or 'leakedControllers=0' not in isolation:
-              raise SystemExit(f'owned FileEditor presentation isolation incomplete: {isolation}')
-          bidirectional = str(by_id['bidirectional-native-editing'].get('detail', ''))
-          if 'customSyncProtocol=false' not in bidirectional:
-              raise SystemExit(f'owned FileEditor source-authority evidence incomplete: {bidirectional}')
-          derived = str(by_id['lazy-derived-runtime-boundary'].get('detail', ''))
-          if expected_jcef:
-              if 'renderRequests=0' in derived:
-                  raise SystemExit(f'owned FileEditor JCEF-enabled derived path never requested renderer: {derived}')
-          else:
-              for marker in ('renderRequests=0', 'rendererFactories=0', 'sourceEditingAlive=true'):
-                  if marker not in derived:
-                      raise SystemExit(f'owned FileEditor no-JCEF degradation missing {marker}: {derived}')
-
-          snapshots = evidence.get('resourceSnapshots') or []
-          names = {snapshot.get('name') for snapshot in snapshots}
-          for name in ('baseline', 'production-owned-one'):
-              if name not in names:
-                  raise SystemExit(f'owned FileEditor resource snapshot missing {name}: {sorted(names)}')
-          if not expected_jcef:
-              for name in ('production-owned-1', 'production-owned-5', 'production-owned-20', 'after-resource-cleanup'):
-                  if name not in names:
-                      raise SystemExit(f'owned FileEditor no-JCEF resource sweep missing {name}: {sorted(names)}')
-              cleanup = next(snapshot for snapshot in snapshots if snapshot.get('name') == 'after-resource-cleanup')
-              if cleanup.get('ownedEditors') != 0 or cleanup.get('ownedPresentationOwners') != 0:
-                  raise SystemExit(f'owned FileEditor resource cleanup leaked owned state: {cleanup}')
-
-          final = str(by_id['final-lifecycle'].get('detail', ''))
-          for marker in ('ownedEditors=0', 'ownedPresentationOwners=0', 'leakedEvidenceEditors=0'):
-              if marker not in final:
-                  raise SystemExit(f'owned FileEditor final lifecycle missing {marker}: {final}')
-
-          print(f"owned FileEditor mode={'JCEF' if expected_jcef else 'NO_JCEF'} PASS")
-          for case_id in sorted(required):
-              print(f"{case_id}: {by_id[case_id].get('detail')}")
-          for snapshot in snapshots:
-              print('resource:', snapshot)
-          PY
-
-      - name: Upload owned native FileEditor runtime evidence
+      - name: Upload owned native FileEditor runtime evidence (jcef-enabled)
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: owned-native-file-editor-runtime-evidence-${{ matrix.id }}
+          name: owned-native-file-editor-runtime-evidence-jcef-enabled
           path: |
-            build/runtime-package/manifest.json
-            build/runtime-package/installed-manifest.txt
-            ${{ matrix.evidence }}
-            .intellijPlatform/sandbox/**/idea.log
-            ${{ runner.temp }}/markflow-owned-native-file-editor-runtime-xvfb.log
+            ${{ runner.temp }}/markflow-owned-native/jcef-enabled/build/runtime-package/manifest.json
+            ${{ runner.temp }}/markflow-owned-native/jcef-enabled/build/runtime-package/installed-manifest.txt
+            ${{ runner.temp }}/markflow-owned-native/jcef-enabled/build/owned-native-file-editor-runtime/evidence-jcef.json
+            ${{ runner.temp }}/markflow-owned-native/jcef-enabled/.intellijPlatform/sandbox/**/idea.log
+            ${{ runner.temp }}/markflow-owned-native/jcef-enabled/markflow-owned-native-file-editor-runtime-xvfb.log
           if-no-files-found: warn
+
+      - name: Upload owned native FileEditor runtime evidence (jcef-plugin-absent)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: owned-native-file-editor-runtime-evidence-jcef-plugin-absent
+          path: |
+            ${{ runner.temp }}/markflow-owned-native/jcef-plugin-absent/build/runtime-package/manifest.json
+            ${{ runner.temp }}/markflow-owned-native/jcef-plugin-absent/build/runtime-package/installed-manifest.txt
+            ${{ runner.temp }}/markflow-owned-native/jcef-plugin-absent/build/owned-native-file-editor-runtime/evidence-no-jcef.json
+            ${{ runner.temp }}/markflow-owned-native/jcef-plugin-absent/.intellijPlatform/sandbox/**/idea.log
+            ${{ runner.temp }}/markflow-owned-native/jcef-plugin-absent/markflow-owned-native-file-editor-runtime-xvfb.log
+          if-no-files-found: warn
+
+      - name: Require both independent owned FileEditor proofs
+        if: ${{ always() }}
+        shell: bash
+        env:
+          JCEF_OUTCOME: ${{ steps.jcef.outcome }}
+          NO_JCEF_OUTCOME: ${{ steps.no_jcef.outcome }}
+        run: |
+          set -euo pipefail
+          [ "$JCEF_OUTCOME" = success ] && [ "$NO_JCEF_OUTCOME" = success ] || {
+            echo "::error::Owned FileEditor proofs did not both pass: JCEF=$JCEF_OUTCOME NO_JCEF=$NO_JCEF_OUTCOME"
+            exit 1
+          }
+
 
   native_host_resources:
     needs: target
