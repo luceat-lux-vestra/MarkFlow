@@ -92,8 +92,7 @@ jobs:
               for graph in ('classes', 'sandbox'):
                   log = (root / f'{phase}-{graph}.log').read_text()
                   keys = set(re.findall(r"Build cache key for task ':compileIntegrationTestKotlin' is ([0-9a-f]{32})", log))
-                  outcomes = re.findall(r'^> Task :compileIntegrationTestKotlin(?: (FROM-CACHE|UP-TO-DATE|NO-SOURCE|SKIPPED|FAILED))?\s*
-, log, re.M)
+                  outcomes = re.findall(r'^> Task :compileIntegrationTestKotlin(?: (FROM-CACHE|UP-TO-DATE|NO-SOURCE|SKIPPED|FAILED))?[ \t]*$', log, re.M)
                   if len(keys) != 1 or not outcomes:
                       raise SystemExit(f'Missing unambiguous task evidence: {phase}/{graph}')
                   if re.search(r'^> Task :(?:integrationTest|runIde\S*|provisionStarterIde)(?:\s|$)', log, re.M):
