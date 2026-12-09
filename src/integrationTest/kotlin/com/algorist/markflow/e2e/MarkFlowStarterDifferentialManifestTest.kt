@@ -2456,16 +2456,32 @@ class MarkFlowStarterDifferentialManifestTest {
                                                 Rectangle(x, y, viewportWidth, viewportHeight)
                                             )
                                             check(!required.isEmpty)
-                                            driver.withContext(OnDispatcher.EDT) {
-                                                preview.restoreNativeVerticalScroll(remoteEditor, y)
-                                                preview.restoreNativeHorizontalScroll(remoteEditor, x)
-                                            }
+                                            // A previous edge probe may still own a pending scroll.
+                                            // Request only the missing axis, then observe the actual
+                                            // viewport on the next poll; geometry, not request success,
+                                            // remains the acceptance condition.
                                             waitFor(
                                                 message = "#685 exact raster detail tile " +
                                                     entry.id + " " + row + "," + column,
                                                 timeout = 20.seconds,
                                                 getter = { driver.withContext(OnDispatcher.EDT) {
-                                                    preview.nativeRasterGeometry(remoteEditor)
+                                                    val observed = preview.nativeRasterGeometry(remoteEditor)
+                                                    if (!ownsTile(observed, required)) {
+                                                        val visibleX = geometryInt(observed, "visible_x")
+                                                        val visibleY = geometryInt(observed, "visible_y")
+                                                        if (required.x < visibleX ||
+                                                            required.x.toLong() + required.width >
+                                                            visibleX.toLong() + viewportWidth
+                                                        ) {
+                                                            preview.restoreNativeHorizontalScroll(remoteEditor, x)
+                                                        } else if (required.y < visibleY ||
+                                                            required.y.toLong() + required.height >
+                                                            visibleY.toLong() + viewportHeight
+                                                        ) {
+                                                            preview.restoreNativeVerticalScroll(remoteEditor, y)
+                                                        }
+                                                    }
+                                                    observed
                                                 } },
                                                 checker = { ownsTile(it, required) },
                                             )
