@@ -57,6 +57,7 @@ class MarkFlowStarterDifferentialPreviewSmokeTest {
         val timing = StarterLifecycleTimingProbe("differential-preview-smoke",
             Path.of("build/e2e-evidence/derived-content/differential-preview-smoke"))
         try {
+            prepareMarkdownFixtureProject(project)
             timing.begin()
             val context = Starter.newContext(
                 testName = "markflow-353-platform-preview-raw-pair",
@@ -74,6 +75,7 @@ class MarkFlowStarterDifferentialPreviewSmokeTest {
             val expectedIdeaExecutable = starterIdeExecutable(context)
             context.runIdeWithDriver().useDriverAndCloseIde {
                 waitForIndicators(5.minutes)
+                verifyMarkdownFixtureProject(this, project)
                 timing.ideReady()
                 proveInOpenProject(
                     this,

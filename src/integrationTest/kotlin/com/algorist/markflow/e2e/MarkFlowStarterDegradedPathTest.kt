@@ -62,16 +62,17 @@ class MarkFlowStarterDegradedPathTest {
             ?.trim()
             ?.takeIf(String::isNotEmpty)
             ?: error("markflow.test.platformVersion must be supplied by the Gradle integrationTest task")
-        // Starter resolves stable release versions and EAP build numbers through different metadata fields.
-        val targetTestCase = TestCase(IdeInfo.IdeaUltimate, LocalProjectInfo(projectPath)).let { testCase ->
-            if (isStarterEapBuildNumber(platformVersion)) {
-                testCase.useEAP(platformVersion)
-            } else {
-                testCase.useRelease(platformVersion)
-            }
-        }
 
         try {
+            prepareMarkdownFixtureProject(projectPath)
+            // Starter resolves stable release versions and EAP build numbers through different metadata fields.
+            val targetTestCase = TestCase(IdeInfo.IdeaUltimate, LocalProjectInfo(projectPath)).let { testCase ->
+                if (isStarterEapBuildNumber(platformVersion)) {
+                    testCase.useEAP(platformVersion)
+                } else {
+                    testCase.useRelease(platformVersion)
+                }
+            }
             Starter.newContext(
                 testName = "markflow-starter-driver-degraded-paths",
                 testCase = targetTestCase,
@@ -85,6 +86,7 @@ class MarkFlowStarterDegradedPathTest {
                 addSystemProperty("jb.consents.confirmation.enabled", false)
             }.runIdeWithDriver().useDriverAndCloseIde {
                 waitForIndicators(5.minutes)
+                verifyMarkdownFixtureProject(this, projectPath)
                 val markFlow = MarkFlowIdeDriver(this)
                 val degradation = NativeDegradationE2EDriver(this)
                 val editor = markFlow.openMarkdown("DEGRADED.md")

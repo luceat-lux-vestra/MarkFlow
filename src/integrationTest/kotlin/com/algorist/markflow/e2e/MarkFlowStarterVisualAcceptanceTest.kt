@@ -102,6 +102,7 @@ class MarkFlowStarterVisualAcceptanceTest {
         var observedEnvironment: String? = null
 
         try {
+            prepareMarkdownFixtureProject(projectPath)
             Starter.newContext(
                 testName = "markflow-starter-visual-acceptance",
                 testCase = TestCase(IdeInfo.IdeaUltimate, LocalProjectInfo(projectPath))
@@ -122,6 +123,7 @@ class MarkFlowStarterVisualAcceptanceTest {
                 addSystemProperty("ide.ui.scale", "1.0")
             }.runIdeWithDriver().useDriverAndCloseIde {
                 waitForIndicators(5.minutes)
+                verifyMarkdownFixtureProject(this, projectPath)
                 val driver = this
                 val markFlow = MarkFlowIdeDriver(driver)
                 val visual = driver.utility(NativeVisualAcceptanceE2EBridgeRemote::class)

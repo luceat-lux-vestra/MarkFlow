@@ -256,11 +256,22 @@ class MarkFlowIdeDriver(private val driver: Driver) {
             checker = { offset -> offset == startOffset },
         )
 
-        repeat(length) {
+        // A shortcut dispatch is not an acknowledgement that the editor consumed the event.
+        // Observe each actual selection extension before issuing the next real shortcut.
+        // Fail on a missing extension rather than replaying a potentially delayed key.
+        for (index in 0 until length) {
+            val expectedEnd = startOffset + index + 1
             editor.invokeActionByShortcut("EditorRightWithSelection")
+            // Explicit value type prevents the enclosing Unit context from affecting SDK inference.
+            waitFor<Pair<Int, Int>>(
+                message = "keyboard selection acknowledges shortcut ${index + 1}/$length",
+                timeout = 10.seconds,
+                getter = { primarySelectionRange(editor) },
+                checker = { (start, end) -> start == startOffset && end == expectedEnd },
+            )
         }
 
-        waitFor(
+        waitFor<Pair<Int, Int>>(
             message = "keyboard selection covers the exact requested source range",
             timeout = 10.seconds,
             getter = { primarySelectionRange(editor) },
