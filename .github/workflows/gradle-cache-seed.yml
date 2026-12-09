@@ -50,7 +50,7 @@ jobs:
         with:
           cache-read-only: true
 
-      - name: Compare isolated packaged compile graphs
+      - name: Compare exact direct graph without runtime execution
         shell: bash
         run: |
           set -euo pipefail
@@ -63,6 +63,48 @@ jobs:
           scenarios="$(sed -n "s/^  STARTER_SCENARIO_SETS: '\(.*\)'$/\1/p" .github/workflows/starter-driver-e2e.yml)"
           [[ "$scenarios" =~ ^[a-z0-9-]+(,[a-z0-9-]+)*$ ]]
           root="$(mktemp -d "$RUNNER_TEMP/markflow-cache-probe.XXXXXX")"
+          # A temporary init script outside the checkout preserves the requested task
+          # graph. Only the terminal runtime action is disabled, never its prerequisites.
+          cat > "$root/direct-guard.gradle" <<'GROOVY'
+          gradle.taskGraph.whenReady { graph ->
+              if (System.getenv('GITHUB_REF') != 'refs/heads/diag/669-starter-cache' ||
+                  System.getenv('GITHUB_EVENT_NAME') != 'workflow_dispatch' ||
+                  System.getenv('MARKFLOW_DIRECT_DIAGNOSTIC') != '1' ||
+                  gradle.startParameter.taskNames != ['integrationTest'] ||
+                  gradle.startParameter.excludedTaskNames != (['buildPlugin'] as Set)) {
+                  throw new GradleException('Unexpected diagnostic invocation')
+              }
+              def expected = [
+                  ':checkKotlinGradlePluginConfigurationErrors', ':verifyAndExtractStarterJar',
+                  ':compileIntegrationTestKotlin', ':compileIntegrationTestJava',
+                  ':initializeIntellijPlatformPlugin', ':patchPluginXml',
+                  ':processIntegrationTestResources', ':integrationTestClasses',
+                  ':koverFindJar', ':prepareSandbox_integrationTest', ':integrationTest'
+              ] as Set
+              def actual = graph.allTasks.collect { it.path }
+              if (actual.size() != expected.size() || (actual as Set) != expected) {
+                  throw new GradleException('Unexpected direct graph: ' + actual)
+              }
+              def runtime = graph.allTasks.find { it.path == ':integrationTest' }
+              if (!(runtime instanceof org.gradle.api.tasks.testing.Test)) {
+                  throw new GradleException('Unexpected runtime task type: ' + runtime.class.name)
+              }
+              runtime.onlyIf('MARKFLOW_DIAGNOSTIC_NO_RUNTIME') { false }
+              println('MARKFLOW_DIRECT_GRAPH ' + actual.join(','))
+              println('MARKFLOW_DIRECT_RUNTIME_GUARD armed')
+          }
+          GROOVY
+          cache_sizes() {
+            local phase="$1" home="${GRADLE_USER_HOME:-$HOME/.gradle}" dir bytes
+            # Logical uncompressed local bytes, not network or billing measurements.
+            for dir in "$home"/caches/build-cache-* "$home"/caches/*/transforms; do
+              if [[ -d "$dir" ]]; then
+                bytes="$(du -sb "$dir" | cut -f1)"
+                printf 'MARKFLOW_CACHE_BYTES phase=%s dir=%s bytes=%s\n' "$phase" "${dir#"$home"/}" "$bytes"
+              fi
+            done
+          }
+          cache_sizes before
           for phase in warm replay; do
             workspace="$root/$phase"
             git worktree add --detach "$workspace" "$source_sha"
@@ -79,26 +121,76 @@ jobs:
               export E2E_PLUGIN_SHA256="$(sha256sum build/e2e-package/plugin.zip | cut -d ' ' -f1)"
               [[ "$E2E_PLUGIN_SHA256" =~ ^[0-9a-f]{64}$ ]]
               echo "MARKFLOW_CACHE_DIAGNOSTIC phase=$phase source=$source_sha package=$E2E_PLUGIN_SHA256"
-              time ./gradlew --no-daemon integrationTestClasses -x buildPlugin -PplatformVersion="$platform" -PstarterPackagedPlugin=true --info --stacktrace 2>&1 | tee "$root/$phase-classes.log"
-              time ./gradlew --no-daemon integrationTestClasses prepareSandbox_integrationTest -x buildPlugin -PplatformVersion="$platform" -PstarterPackagedPlugin=true --info --stacktrace 2>&1 | tee "$root/$phase-sandbox.log"
+              export MARKFLOW_DIRECT_DIAGNOSTIC=1
+              time ./gradlew --no-daemon -I "$root/direct-guard.gradle" integrationTest -x buildPlugin -PplatformVersion="$platform" -PstarterPackagedPlugin=true --info --stacktrace 2>&1 | tee "$root/$phase-direct.log"
               test "$(sha256sum build/e2e-package/plugin.zip | cut -d ' ' -f1)" = "$E2E_PLUGIN_SHA256"
+              test ! -e build/test-results/integrationTest
+              test ! -e build/reports/tests/integrationTest
             )
+            cache_sizes "$phase"
           done
           python3 - "$root" <<'PY'
           import re, sys
           from pathlib import Path
           root = Path(sys.argv[1])
+          def inspect(log, phase):
+              keys = set(re.findall(r"Build cache key for task ':compileIntegrationTestKotlin' is ([0-9a-f]{32})", log))
+              outcomes = re.findall(r'^> Task :compileIntegrationTestKotlin(?: (FROM-CACHE|UP-TO-DATE|NO-SOURCE|SKIPPED|FAILED))?[ \t]*$', log, re.M)
+              if len(keys) != 1 or not outcomes:
+                  raise ValueError('Missing unambiguous Kotlin task evidence')
+              if phase == 'warm' and any(x not in ('', 'FROM-CACHE') for x in outcomes):
+                  raise ValueError('Unexpected warm outcome')
+              if phase == 'replay' and set(outcomes) != {'FROM-CACHE'}:
+                  raise ValueError('Replay must load from cache in fresh worktree')
+              if log.count('MARKFLOW_DIRECT_RUNTIME_GUARD armed') != 1 or log.count('MARKFLOW_DIRECT_GRAPH ') != 1:
+                  raise ValueError('Missing exact graph/guard evidence')
+              runtime = re.findall(r'^> Task :integrationTest(?: ([A-Z-]+))?[ \t]*$', log, re.M)
+              if runtime != ['SKIPPED'] or "MARKFLOW_DIAGNOSTIC_NO_RUNTIME" not in log:
+                  raise ValueError('Runtime was not explicitly skipped by guard')
+              for task in ('verifyAndExtractStarterJar', 'prepareSandbox_integrationTest'):
+                  if not re.search(r'^> Task :' + task + r'[ \t]*$', log, re.M):
+                      raise ValueError('Fresh package/sandbox task not executed: ' + task)
+              if re.search(r'^> Task :(?:runIde\S*|provisionStarterIde|buildPlugin|compileKotlin|compileJava|composedJar|instrumentCode|instrumentedJar)(?:\s|$)', log, re.M):
+                  raise ValueError('Unexpected runtime or product rebuild')
+              if not re.search(r'^BUILD SUCCESSFUL in ', log, re.M):
+                  raise ValueError('No successful Gradle completion')
+              return next(iter(keys)), outcomes
+          # Mutation controls for the parser, independent of the real run.
+          sample = """MARKFLOW_DIRECT_GRAPH :integrationTest
+          MARKFLOW_DIRECT_RUNTIME_GUARD armed
+          > Task :verifyAndExtractStarterJar
+          > Task :prepareSandbox_integrationTest
+          > Task :compileIntegrationTestKotlin FROM-CACHE
+          Build cache key for task ':compileIntegrationTestKotlin' is 0123456789abcdef0123456789abcdef
+          > Task :integrationTest SKIPPED
+          Skipping task ':integrationTest' as task onlyIf 'MARKFLOW_DIAGNOSTIC_NO_RUNTIME' is false.
+          BUILD SUCCESSFUL in 1s
+          """
+          inspect(sample, 'replay')
+          mutations = [
+              ('FROM-CACHE', 'UP-TO-DATE'),
+              ('integrationTest SKIPPED', 'integrationTest'),
+              ('MARKFLOW_DIRECT_RUNTIME_GUARD armed', 'guard absent'),
+              ('MARKFLOW_DIAGNOSTIC_NO_RUNTIME', 'other reason'),
+              ('> Task :verifyAndExtractStarterJar', '> Task :verifyAndExtractStarterJar SKIPPED'),
+              ('> Task :prepareSandbox_integrationTest', '> Task :prepareSandbox_integrationTest SKIPPED'),
+              ('BUILD SUCCESSFUL', 'BUILD FAILED'),
+              ('BUILD SUCCESSFUL', '> Task :runIde\nBUILD SUCCESSFUL'),
+          ]
+          for old, new in mutations:
+              try:
+                  inspect(sample.replace(old, new), 'replay')
+              except ValueError:
+                  continue
+              raise SystemExit('Mutation unexpectedly accepted: ' + old)
+          print(f'MARKFLOW_DIRECT_PARSER_CONTROLS PASS {len(mutations)}')
+          keys = []
           for phase in ('warm', 'replay'):
-              for graph in ('classes', 'sandbox'):
-                  log = (root / f'{phase}-{graph}.log').read_text()
-                  keys = set(re.findall(r"Build cache key for task ':compileIntegrationTestKotlin' is ([0-9a-f]{32})", log))
-                  outcomes = re.findall(r'^> Task :compileIntegrationTestKotlin(?: (FROM-CACHE|UP-TO-DATE|NO-SOURCE|SKIPPED|FAILED))?[ \t]*$', log, re.M)
-                  if len(keys) != 1 or not outcomes:
-                      raise SystemExit(f'Missing unambiguous task evidence: {phase}/{graph}')
-                  if re.search(r'^> Task :(?:integrationTest|runIde\S*|provisionStarterIde)(?:\s|$)', log, re.M):
-                      raise SystemExit(f'Unexpected runtime task: {phase}/{graph}')
-                  if re.search(r'^> Task :(?:buildPlugin|compileKotlin|compileJava|composedJar|instrumentCode|instrumentedJar)(?:\s|$)', log, re.M):
-                      raise SystemExit(f'Unexpected product rebuild: {phase}/{graph}')
-                  print(f'MARKFLOW_CACHE_RESULT phase={phase} graph={graph} key={next(iter(keys))} outcomes={outcomes} snapshots_stored={log.count("Stored cache entry for ClasspathEntrySnapshotTransform")} snapshots_loaded={log.count("Loaded cache entry for ClasspathEntrySnapshotTransform")}')
+              log = (root / f'{phase}-direct.log').read_text()
+              key, outcomes = inspect(log, phase)
+              keys.append(key)
+              print(f'MARKFLOW_DIRECT_RESULT phase={phase} key={key} outcomes={outcomes} snapshots_stored={log.count("Stored cache entry for ClasspathEntrySnapshotTransform")} snapshots_loaded={log.count("Loaded cache entry for ClasspathEntrySnapshotTransform")}')
+          if len(set(keys)) != 1:
+              raise SystemExit('Direct key differs across fresh worktrees')
           PY
-          echo 'Diagnostic only: compare observed task keys with real Starter runs; no acceptance or cache publication claim.'
+          echo 'Compile graph diagnostic only; no test execution, acceptance or cache publication claim.'
