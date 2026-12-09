@@ -1,26 +1,10 @@
-# Populate the shared Gradle User Home cache only when cache inputs change.
-# The trusted main producer is NOT a redundant post-merge product build.
-# Keep this separate from PR-required Build/Test/Qodana/Verifier: no duplicated
-# post-merge acceptance and no cache writes from untrusted pull-request refs.
+# Temporary branch-only diagnostic; do not merge. No remote cache writes.
 name: Gradle Cache Seed
 
 on:
-  push:
-    branches:
-      - main
-    paths:
-      # Only dependency/toolchain/build-logic inputs need a new main cache.
-      # Product source and CI-only workflow edits do not change those inputs.
-      - '.github/workflows/gradle-cache-seed.yml'
-      - '.nvmrc'
-      - '.github/workflows/java-lts.yml'
-      - 'build.gradle.kts'
-      - 'settings.gradle.kts'
-      - 'gradle.properties'
-      - 'gradle/**'
-      - 'webview/package.json'
-      - 'webview/package-lock.json'
   workflow_dispatch:
+
+cache-mode: read
 
 permissions:
   contents: read
@@ -35,23 +19,21 @@ jobs:
     permissions: {}
 
   seed:
-    # The GitHub cache can be reused by PRs only when written in the
-    # default-branch scope. Never accept a PR-head or non-main cache writer.
-    if: github.repository == 'luceat-lux-vestra/MarkFlow' && github.ref == 'refs/heads/main'
-    name: Gradle cache seed (ARM64)
+    if: github.repository == 'luceat-lux-vestra/MarkFlow' && github.ref == 'refs/heads/diag/669-starter-cache' && github.event_name == 'workflow_dispatch'
+    name: Starter compile cache diagnostic (ARM64)
     needs: java-lts
     env:
       JAVA_LTS_MAJOR: ${{ needs.java-lts.outputs.major }}
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 20
     steps:
-      - name: Fetch exact protected main
+      - name: Fetch exact diagnostic ref
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           ref: ${{ github.sha }}
 
-      - name: Verify exact protected checkout
+      - name: Verify exact diagnostic checkout
         env:
           EXPECTED_SHA: ${{ github.sha }}
         run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
@@ -63,10 +45,61 @@ jobs:
           java-version: ${{ needs.java-lts.outputs.major }}
           check-latest: true
 
-      - name: Setup Gradle (default-branch cache writer)
+      - name: Setup Gradle (read-only diagnostic)
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
         with:
-          cache-read-only: false
+          cache-read-only: true
 
-      - name: Populate production plugin and Starter dependency cache
-        run: ./gradlew buildPlugin resolveStarterDependencies
+      - name: Compare isolated packaged compile graphs
+        shell: bash
+        run: |
+          set -euo pipefail
+          source_sha="$(git rev-parse HEAD)"
+          test "$source_sha" = "$GITHUB_SHA"
+          platform="$(python3 .github/scripts/runtime-package.py platform)"
+          python3 .github/scripts/runtime-package.py self-test
+          ./gradlew buildPlugin resolveStarterDependencies --info --stacktrace
+          python3 .github/scripts/runtime-package.py produce --source "$source_sha" --platform "$platform"
+          scenarios="$(sed -n "s/^  STARTER_SCENARIO_SETS: '\(.*\)'$/\1/p" .github/workflows/starter-driver-e2e.yml)"
+          [[ "$scenarios" =~ ^[a-z0-9-]+(,[a-z0-9-]+)*$ ]]
+          root="$(mktemp -d "$RUNNER_TEMP/markflow-cache-probe.XXXXXX")"
+          for phase in warm replay; do
+            workspace="$root/$phase"
+            git worktree add --detach "$workspace" "$source_sha"
+            (
+              cd "$workspace"
+              test "$(git rev-parse HEAD)" = "$source_sha"
+              test -z "$(git status --porcelain=v1 --untracked-files=all)"
+              for generated in build .gradle .intellijPlatform; do
+                test ! -e "$generated" && test ! -L "$generated"
+              done
+              mkdir -p build/runtime-package
+              cp "$GITHUB_WORKSPACE/build/runtime-package/"{plugin.zip,manifest.json} build/runtime-package/
+              python3 .github/scripts/runtime-package.py consume --consumer starter --source "$source_sha" --platform "$platform" --scenarios "$scenarios"
+              export E2E_PLUGIN_SHA256="$(sha256sum build/e2e-package/plugin.zip | cut -d ' ' -f1)"
+              [[ "$E2E_PLUGIN_SHA256" =~ ^[0-9a-f]{64}$ ]]
+              echo "MARKFLOW_CACHE_DIAGNOSTIC phase=$phase source=$source_sha package=$E2E_PLUGIN_SHA256"
+              time ./gradlew --no-daemon integrationTestClasses -x buildPlugin -PplatformVersion="$platform" -PstarterPackagedPlugin=true --info --stacktrace 2>&1 | tee "$root/$phase-classes.log"
+              time ./gradlew --no-daemon integrationTestClasses prepareSandbox_integrationTest -x buildPlugin -PplatformVersion="$platform" -PstarterPackagedPlugin=true --info --stacktrace 2>&1 | tee "$root/$phase-sandbox.log"
+              test "$(sha256sum build/e2e-package/plugin.zip | cut -d ' ' -f1)" = "$E2E_PLUGIN_SHA256"
+            )
+          done
+          python3 - "$root" <<'PY'
+          import re, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          for phase in ('warm', 'replay'):
+              for graph in ('classes', 'sandbox'):
+                  log = (root / f'{phase}-{graph}.log').read_text()
+                  keys = set(re.findall(r"Build cache key for task ':compileIntegrationTestKotlin' is ([0-9a-f]{32})", log))
+                  outcomes = re.findall(r'^> Task :compileIntegrationTestKotlin(?: (FROM-CACHE|UP-TO-DATE|NO-SOURCE|SKIPPED|FAILED))?\s*
+, log, re.M)
+                  if len(keys) != 1 or not outcomes:
+                      raise SystemExit(f'Missing unambiguous task evidence: {phase}/{graph}')
+                  if re.search(r'^> Task :(?:integrationTest|runIde\S*|provisionStarterIde)(?:\s|$)', log, re.M):
+                      raise SystemExit(f'Unexpected runtime task: {phase}/{graph}')
+                  if re.search(r'^> Task :(?:buildPlugin|compileKotlin|compileJava|composedJar|instrumentCode|instrumentedJar)(?:\s|$)', log, re.M):
+                      raise SystemExit(f'Unexpected product rebuild: {phase}/{graph}')
+                  print(f'MARKFLOW_CACHE_RESULT phase={phase} graph={graph} key={next(iter(keys))} outcomes={outcomes} snapshots_stored={log.count("Stored cache entry for ClasspathEntrySnapshotTransform")} snapshots_loaded={log.count("Loaded cache entry for ClasspathEntrySnapshotTransform")}')
+          PY
+          echo 'Diagnostic only: compare observed task keys with real Starter runs; no acceptance or cache publication claim.'
