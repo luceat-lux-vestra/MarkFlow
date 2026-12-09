@@ -50,6 +50,11 @@ on:
         required: false
         type: boolean
         default: false
+      sdk_fixture_diagnostic:
+        description: '#669: targeted Manifest project-model comparison (off/baseline/sdk-free)'
+        required: false
+        type: string
+        default: 'off'
 
 permissions:
   contents: read
@@ -88,12 +93,29 @@ jobs:
           ANCHOR_DIAGNOSTIC: ${{ inputs.source_anchor_four_case_capture || false }}
           OWNERSHIP_DIAGNOSTIC: ${{ inputs.source_ownership_diagnostic || false }}
           RANGE_DIAGNOSTIC: ${{ inputs.source_range_capture_diagnostic || false }}
+          SDK_FIXTURE_DIAGNOSTIC: ${{ inputs.sdk_fixture_diagnostic || 'off' }}
+          SDK_FIXTURE_SHARD: ${{ inputs.target_shard || '' }}
+          SDK_FIXTURE_SUITE: ${{ inputs.target_suite || '' }}
+          SDK_FIXTURE_CASE_IDS: ${{ inputs.differential_case_ids || '' }}
         run: |
           set -euo pipefail
           if [ -n "$REQUESTED_SHA" ]; then
             [[ "$REQUESTED_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Invalid exact target SHA"; exit 1; }
             [ "$REQUESTED_SHA" = "$DISPATCH_SHA" ] || { echo "::error::Manual target_sha must equal the --ref branch HEAD"; exit 1; }
           fi
+          case "$SDK_FIXTURE_DIAGNOSTIC" in
+            off) ;;
+            baseline|sdk-free)
+              [ "$SELECTED_MODE" = targeted ] &&
+                [ "$SDK_FIXTURE_SHARD" = derived-content ] &&
+                [ "$SDK_FIXTURE_SUITE" = com.algorist.markflow.e2e.MarkFlowStarterDifferentialManifestTest ] &&
+                [ "$SDK_FIXTURE_CASE_IDS" = md-atx-headings-h1-h6,md-local-image,mermaid-flowchart-minimal ] || {
+                  echo "::error::SDK fixture diagnostic requires targeted Manifest and exact ordered cases"
+                  exit 1
+                }
+              ;;
+            *) echo "::error::Unknown SDK fixture diagnostic mode"; exit 1 ;;
+          esac
           if [ "$SELECTED_MODE" = "targeted" ]; then
             [ -n "$REQUESTED_SHA" ] || { echo "::error::Targeted mode requires explicit target_sha"; exit 1; }
             if [ "$ANCHOR_DIAGNOSTIC" = "true" ] ||
@@ -402,6 +424,7 @@ jobs:
           SOURCE_ANCHOR_FOUR_CASE_CAPTURE: ${{ github.event_name == 'workflow_dispatch' && inputs.source_anchor_four_case_capture && 'true' || 'false' }}
           SOURCE_OWNERSHIP_DIAGNOSTIC: ${{ github.event_name == 'workflow_dispatch' && inputs.source_ownership_diagnostic && 'true' || 'false' }}
           SOURCE_RANGE_CAPTURE_DIAGNOSTIC: ${{ github.event_name == 'workflow_dispatch' && inputs.source_range_capture_diagnostic && 'true' || 'false' }}
+          SDK_FIXTURE_DIAGNOSTIC: ${{ github.event_name == 'workflow_dispatch' && inputs.sdk_fixture_diagnostic || 'off' }}
         run: |
           set -euo pipefail
           python3 .github/scripts/check-starter-driver-diagnostics.py --self-test
@@ -497,6 +520,10 @@ jobs:
               > "$pass_dir/source-range-capture-diagnostic.txt"
             echo "::notice::#498 exact logical source-range capture diagnostic; no acceptance verdict"
           fi
+          if [ "$SDK_FIXTURE_DIAGNOSTIC" != off ]; then
+            # Validation above and the Kotlin mode guard both reject canonical/full acceptance.
+            gradle_args+=("-PdifferentialSdkFixture=$SDK_FIXTURE_DIAGNOSTIC")
+          fi
           diagnostics_args=()
           for suite in "${suites[@]}"; do
             gradle_args+=(--tests "$suite")
@@ -575,6 +602,17 @@ jobs:
               echo "::error::Targeted Starter differential selection was not completely executed"
               exit 1
             }
+          fi
+          if [ "$SDK_FIXTURE_DIAGNOSTIC" != off ]; then
+            for phase in ready complete; do
+              proof="$pass_dir/differential-manifest/sdk-fixture-$phase.txt"
+              grep -Fxq "mode=$SDK_FIXTURE_DIAGNOSTIC" "$proof"
+              grep -Fxq "phase=$phase" "$proof"
+              grep -Fxq "source_head=$STARTER_SOURCE_SHA" "$proof"
+              grep -Fxq "plugin_sha256=$E2E_PLUGIN_SHA256" "$proof"
+              grep -Fxq "case_ids=$TARGETED_CASE_IDS" "$proof"
+              grep -Fxq 'result=PASS' "$proof"
+            done
           fi
           if [ "$TARGETED_MODE" = "targeted" ]; then
             printf 'status=TARGETED_E2E_PASS\nsource_sha=%s\nrun_id=%s\nrun_attempt=%s\nshard=%s\nsuites=%s\ncase_ids=%s\ncase_count=%s\nplugin_sha256=%s\n'               "$STARTER_SOURCE_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"               "$STARTER_SHARD" "$STARTER_SUITES" "$TARGETED_CASE_IDS"               "$TARGETED_CASE_COUNT" "$E2E_PLUGIN_SHA256" > "$pass_dir/targeted-result.txt"

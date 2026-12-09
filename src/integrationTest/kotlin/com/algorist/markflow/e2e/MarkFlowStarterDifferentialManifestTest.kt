@@ -504,6 +504,10 @@ class MarkFlowStarterDifferentialManifestTest {
         System.getenv("STARTER_SOURCE_SHA")?.takeIf { it.isNotBlank() }?.let {
             check(it == sourceHead) { "Non-authoritative Starter source checkout" }
         }
+        val fixtureMode = SdkFixtureDiagnostic.mode(
+            contract, explicitCaseIds, selectedIds, sourceOwnershipDiagnostic ||
+                sourceRangeCaptureDiagnostic || controlledCaseIds != null,
+        )
         val plugin = Path.of(requireNotNull(System.getProperty("path.to.build.plugin")))
         val version = requireNotNull(System.getProperty("markflow.test.platformVersion"))
         check(version == "2026.3")
@@ -579,6 +583,9 @@ class MarkFlowStarterDifferentialManifestTest {
                     "\nsource_head=" + sourceHead +
                     "\nmanifest_sha256=" + sha(manifest) + "\n")
             }
+            val fixtureDiagnostic = fixtureMode?.let {
+                SdkFixtureDiagnostic.prepare(it, project, output, plugin, sourceHead, selectedIds)
+            }
             heartbeat("starter-launch")
             val context = Starter.newContext(
                 testName = when (contract) {
@@ -616,6 +623,7 @@ class MarkFlowStarterDifferentialManifestTest {
                             " " + startupTimings.fields()
                     )
                 }
+                fixtureDiagnostic?.verify(this, "ready")
                 heartbeat("ide-ready")
                 val driver = this
                 val markFlow = MarkFlowIdeDriver(driver)
@@ -2811,6 +2819,7 @@ class MarkFlowStarterDifferentialManifestTest {
                         return
                     }
                 }
+                fixtureDiagnostic?.verify(this, "complete")
                 heartbeat("case-loop-complete")
             }
             val driverLaunchStart = System.nanoTime()

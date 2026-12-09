@@ -734,6 +734,10 @@ intellijPlatformTesting {
             providers.gradleProperty("differentialSourceRangeCaptureDiagnostic").orNull?.let { enabled ->
                 systemProperty("markflow.differential.sourceRangeCaptureDiagnostic", enabled)
             }
+            // #669: independent, bounded SDK fixture diagnostic; default CI stays unchanged.
+            providers.gradleProperty("differentialSdkFixture").orNull?.let { mode ->
+                systemProperty("markflow.differential.sdkFixture", mode)
+            }
             // #353 controlled-provider diagnostic: source-bound reference path only.
             providers.gradleProperty("differentialControlledCaseId").orNull?.let { id ->
                 systemProperty("markflow.differential.controlledCaseId", id)

@@ -40,6 +40,12 @@ on:
         required: false
         type: boolean
         default: false
+      sdk_fixture_diagnostic:
+        description: '#669: targeted Manifest project-model comparison (off/baseline/sdk-free)'
+        required: false
+        type: choice
+        options: ['off', baseline, sdk-free]
+        default: 'off'
 
 permissions:
   contents: read
@@ -68,6 +74,7 @@ jobs:
       source_anchor_four_case_capture: ${{ inputs.source_anchor_four_case_capture }}
       source_ownership_diagnostic: ${{ inputs.source_ownership_diagnostic }}
       source_range_capture_diagnostic: ${{ inputs.source_range_capture_diagnostic }}
+      sdk_fixture_diagnostic: ${{ inputs.sdk_fixture_diagnostic }}
     permissions:
       contents: read
       actions: read
