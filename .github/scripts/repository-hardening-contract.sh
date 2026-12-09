@@ -2084,7 +2084,7 @@ grep -Fq 'artifact-ids: ${{ inputs.primary_artifact_id }}' "$starter_workflow" |
 grep -Fq 'runtime-package.py consume --consumer starter' "$starter_workflow" || die "Starter does not verify the common package"
 grep -Fq "github.event_name != 'pull_request' && steps.reuse_verify.outputs.reused != 'true'" "$starter_workflow" || die "Starter PR must not rebuild"
 grep -Fq 'floor_package_id: ${{ steps.floor_upload.outputs.artifact-id }}' "$native_evidence_workflow" || die "Native compatibility producer identity missing"
-[ "$(grep -Fc 'runtime-package.py consume --consumer native' "$native_evidence_workflow")" = 8 ] || die "Every Native route must verify its SDK package"
+python3 .github/scripts/check-owned-native-probe-contract.py "$native_evidence_workflow" .github/scripts/run-owned-native-file-editor-probe.sh || die "Native package route contract or negative controls failed"
 [ "$(grep -Fc 'artifact-ids: ${{ needs.target.outputs.primary_package_id }}' "$native_evidence_workflow")" = 5 ] || die "Native primary consumers must bind exact artifact identity"
 [ "$(grep -Fc 'artifact-ids: ${{ needs.target.outputs.floor_package_id }}' "$native_evidence_workflow")" = 3 ] || die "Native floor consumers must bind exact artifact identity"
 grep -Fq 'check(expected.isNotEmpty() && installed == expected)' build.gradle.kts || die "Native sandbox package bytes are not verified"
