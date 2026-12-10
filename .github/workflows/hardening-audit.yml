@@ -155,6 +155,9 @@ jobs:
       - name: Verify repository hardening contract
         run: bash .github/scripts/repository-hardening-contract.sh
 
+      - name: Verify full differential cadence regression fixtures
+        run: python3 .github/scripts/check-full-differential-cadence.py
+
       - name: Verify coordinated toolchain declarations and regression fixtures
         run: python3 .github/scripts/check-toolchain-lifecycle.py --self-test
 
