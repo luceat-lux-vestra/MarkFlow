@@ -319,6 +319,9 @@ class MarkFlowStarterDifferentialManifestTest {
         check(controlledReferenceAnchorViewportNegativeControls()) {
             "#353 bundled Preview source-target full-viewport negative controls failed"
         }
+        check(referencePaintSourceProofNegativeControls()) {
+            "Reference first-paint source readiness negative controls failed"
+        }
         check(acceptanceLedgerNegativeControls()) {
             "Full #353 acceptance-ledger negative controls failed"
         }
@@ -564,6 +567,10 @@ class MarkFlowStarterDifferentialManifestTest {
                 Files.write(target, entry.bytes)
                 val dest = output.resolve(entry.id)
                 Files.createDirectories(dest)
+                // A local rerun may reuse this case directory. Never retain
+                // first-paint DOM proof from an earlier execution.
+                Files.deleteIfExists(dest.resolve("reference-first-paint-dom.txt"))
+                Files.deleteIfExists(dest.resolve("reference-first-paint-dom-before-recovery.txt"))
                 Files.write(dest.resolve("source.md"), entry.bytes)
                 Files.writeString(dest.resolve("identity.txt"),
                     "case_id=" + entry.id + "\nmanifest_id=" + entry.parent +
@@ -1566,10 +1573,58 @@ class MarkFlowStarterDifferentialManifestTest {
                                 }
                                 return visible
                             }
+                            // Only reviewed full acceptance adds this read-only readiness
+                            // boundary. Reuse exactly the ownership route selected below;
+                            // the target need not yet be visible because the explicit
+                            // source scroll and pre/post-capture checks remain mandatory.
+                            val firstPaintSourceProof: Pair<String, Set<String>>? =
+                                if (contract != "acceptance") null else {
+                                    val target = entry.sourceTarget
+                                    if (target != null && useSourceRangeProbeForCase(
+                                            contract, entry.id, explicitCaseIds, sourceRangeCaptureDiagnostic
+                                        )
+                                    ) {
+                                        controlledReferenceSourceRangeViewportProbe(
+                                            target.startOffset, target.endOffsetExclusive
+                                        ) to setOf(
+                                            "schema=markflow-498-source-range-viewport/v2",
+                                            "source_start_offset=${target.startOffset}",
+                                            "source_end_offset_exclusive=${target.endOffsetExclusive}",
+                                            "ownership_status=OWNED",
+                                            "identity_owner_connected=true",
+                                            "visual_representative_status=OWNED_VISUAL_REPRESENTATIVE",
+                                            "target_connected=true",
+                                            "target_scroll_requested=false",
+                                            "negative_controls=true",
+                                        )
+                                    } else if (reviewAnchorLine != null) {
+                                        val offset = source.split('\n').take(reviewAnchorLine)
+                                            .sumOf { it.length + 1 }
+                                        controlledReferenceSourceAnchorViewportProbe(offset) to setOf(
+                                            "schema=markflow-controlled-reference-source-anchor-viewport/v1",
+                                            "source_offset=$offset",
+                                            "target_connected=true",
+                                            "target_scroll_requested=false",
+                                            "negative_controls=true",
+                                        )
+                                    } else null
+                                }
+                            var firstPaintRasterVisible = false
+                            fun captureReviewedReferenceFirstPaint(): Boolean {
+                                firstPaintRasterVisible = captureReferencePaint()
+                                if (!firstPaintRasterVisible) return false
+                                val proof = firstPaintSourceProof ?: return true
+                                val evidence = driver.ui.jcef().callJs(proof.first)
+                                Files.writeString(
+                                    dest.resolve("reference-first-paint-dom.txt"),
+                                    evidence + "\n", StandardCharsets.UTF_8
+                                )
+                                return referencePaintSourceProofMatches(evidence, proof.second)
+                            }
                             if (contract == "acceptance") {
                                 // FULL_CORPUS_REFERENCE_BLANK_RECOVERY_ONCE:
                                 // after many sequential document switches the bundled JCEF
-                                // Preview can remain visibly blank while its Swing surface is
+                                // Preview can remain blank or lack its source DOM while its Swing surface is
                                 // still showing. One source-preserving native->preview cycle is
                                 // allowed before failing closed. This is reference-side recovery,
                                 // never acceptance relaxation or a MarkFlow renderer retry.
@@ -1577,7 +1632,7 @@ class MarkFlowStarterDifferentialManifestTest {
                                     waitFor(
                                         message = "Bundled JCEF first paint: " + entry.id,
                                         timeout = 20.seconds,
-                                        getter = ::captureReferencePaint,
+                                        getter = ::captureReviewedReferenceFirstPaint,
                                         checker = { it }
                                     )
                                 }.exceptionOrNull()) {
@@ -1593,6 +1648,13 @@ class MarkFlowStarterDifferentialManifestTest {
                                                 Files.readAllBytes(firstCapture)
                                             )
                                         }
+                                        val firstDomProof = dest.resolve("reference-first-paint-dom.txt")
+                                        if (Files.exists(firstDomProof)) {
+                                            Files.write(
+                                                dest.resolve("reference-first-paint-dom-before-recovery.txt"),
+                                                Files.readAllBytes(firstDomProof)
+                                            )
+                                        }
                                         val firstFailureLifecycle =
                                             driver.withContext(OnDispatcher.EDT) {
                                                 preview.previewLifecycleEvidence(remoteEditor)
@@ -1605,7 +1667,9 @@ class MarkFlowStarterDifferentialManifestTest {
                                             dest.resolve("reference-recovery.txt"),
                                             "schema=markflow-reference-blank-recovery/v1\n" +
                                                 "case_id=" + entry.id + "\n" +
-                                                "initial_result=BLANK_AFTER_20S\n" +
+                                                (if (firstPaintRasterVisible)
+                                                    "initial_result=SOURCE_NOT_READY_AFTER_20S\n"
+                                                else "initial_result=BLANK_AFTER_20S\n") +
                                                 "recovery_attempts=1\n" +
                                                 "phase=first-paint-failure\n" +
                                                 firstFailureLifecycle,
@@ -1714,7 +1778,7 @@ class MarkFlowStarterDifferentialManifestTest {
                                                 message = "Bundled JCEF paints after single recovery: " +
                                                     entry.id,
                                                 timeout = 60.seconds,
-                                                getter = ::captureReferencePaint,
+                                                getter = ::captureReviewedReferenceFirstPaint,
                                                 checker = { it }
                                             )
                                         } catch (cause: WaitForException) {
@@ -3057,6 +3121,39 @@ class MarkFlowStarterDifferentialManifestTest {
             "Reviewed acceptance ledger must bind one evidence workflow run"
         }
         return decisions
+    }
+
+    // A nonblank OS raster can be a notification painted over an empty
+    // bundled Preview. Source readiness is independent of pixel occupancy.
+    private fun referencePaintSourceProofMatches(
+        evidence: String, required: Set<String>,
+    ): Boolean {
+        val lines = evidence.lineSequence().toList()
+        return required.all { expected ->
+            expected in lines && lines.count {
+                it.substringBefore('=') == expected.substringBefore('=')
+            } == 1
+        }
+    }
+
+    private fun referencePaintSourceProofNegativeControls(): Boolean {
+        val required = setOf(
+            "schema=markflow-controlled-reference-source-anchor-viewport/v1",
+            "source_offset=4870",
+            "target_connected=true",
+            "target_scroll_requested=false",
+            "negative_controls=true",
+        )
+        val valid = required.joinToString("\n")
+        return referencePaintSourceProofMatches(valid + "\ntarget_visible=false", required) &&
+            !referencePaintSourceProofMatches(
+                "FAIL: no md-src-pos element contains source offset=4870", required
+            ) &&
+            !referencePaintSourceProofMatches(valid.replace("4870", "4869"), required) &&
+            !referencePaintSourceProofMatches(valid.replace("target_connected=true", "target_connected=false"), required) &&
+            !referencePaintSourceProofMatches(valid.replace("target_scroll_requested=false", "target_scroll_requested=true"), required) &&
+            !referencePaintSourceProofMatches(valid + "\nsource_offset=4869", required) &&
+            !referencePaintSourceProofMatches(valid.replace("negative_controls=true", "negative_controls=false"), required)
     }
 
     private fun acceptanceLedgerNegativeControls(): Boolean {
