@@ -215,28 +215,40 @@ jobs:
             exit 0
           fi
 
-          previous_sha="$(
+          previous_run="$(
             gh api \
               "repos/${GITHUB_REPOSITORY}/actions/workflows/full-differential-acceptance.yml/runs?event=schedule&status=completed&per_page=20" \
-              --jq '.workflow_runs[0].head_sha // ""'
+              --jq '.workflow_runs[0] // empty'
           )"
 
-          if [ -z "$previous_sha" ]; then
+          if [ -z "$previous_run" ]; then
             echo "run_full=true" >> "$GITHUB_OUTPUT"
             echo "reason=first-scheduled-health-check" >> "$GITHUB_OUTPUT"
             echo "No previous scheduled run exists; full corpus will run."
             exit 0
           fi
 
+          previous_sha="$(jq -r '.head_sha // ""' <<< "$previous_run")"
+          previous_conclusion="$(jq -r '.conclusion // ""' <<< "$previous_run")"
           [[ "$previous_sha" =~ ^[0-9a-f]{40}$ ]] || {
             echo "::error::Previous scheduled run returned malformed head SHA: $previous_sha"
             exit 1
           }
 
+          # An unsuccessful attempt cannot establish a no-change baseline.
+          # The first successful full run after this workflow change establishes
+          # the baseline; subsequent successful no-change skips can carry it.
+          if [ "$previous_conclusion" != success ]; then
+            echo "run_full=true" >> "$GITHUB_OUTPUT"
+            echo "reason=previous-scheduled-not-successful" >> "$GITHUB_OUTPUT"
+            echo "Previous scheduled attempt did not succeed; full corpus will run."
+            exit 0
+          fi
+
           if [ "$previous_sha" = "$SOURCE_SHA" ]; then
             echo "run_full=false" >> "$GITHUB_OUTPUT"
             echo "reason=no-source-change" >> "$GITHUB_OUTPUT"
-            echo "No source change since previous scheduled attempt; skipping full corpus."
+            echo "No source change since previous successful scheduled attempt; skipping full corpus."
             exit 0
           fi
 
@@ -248,10 +260,10 @@ jobs:
             exit 0
           fi
 
-          changed="$(git diff --name-only "$previous_sha" "$SOURCE_SHA")"
+          changed="$(git diff --name-only "$previous_sha" "$SOURCE_SHA" --no-renames)"
           relevant="$(
             printf '%s\n' "$changed" |
-              grep -E '^(\.github/workflows/full-differential-acceptance\.yml|\.github/scripts/run-full-differential-with-watchdog\.sh|\.github/scripts/install-starter-jcef-apparmor\.sh|build\.gradle\.kts|settings\.gradle\.kts|gradle\.properties|gradlew|\.nvmrc|\.java-version|\.github/workflows/java-lts\.yml|gradle/|src/main/|src/integrationTest/|webview/|fixtures/differential-acceptance/|fixtures/markdown-fidelity/|tools/differential-acceptance/)' || true
+              grep -E '^(\.github/workflows/full-differential-acceptance\.yml|\.github/scripts/run-full-differential-with-watchdog\.sh|\.github/scripts/install-starter-jcef-apparmor\.sh|\.github/scripts/targeted-e2e-selection\.py|build\.gradle\.kts|settings\.gradle\.kts|gradle\.properties|gradlew|\.nvmrc|\.java-version|\.github/workflows/java-lts\.yml|gradle/|src/main/|src/integrationTest/|webview/|fixtures/differential-acceptance/|fixtures/markdown-fidelity/|tools/differential-acceptance/)' || true
           )"
 
           if [ -z "$relevant" ]; then
