@@ -39,6 +39,7 @@
         ".github/workflows/issue-labeler.yml",
         ".github/workflows/native-runtime-evidence.yml",
         ".github/workflows/pr-labeler.yml",
+        ".github/workflows/pr-metadata-authority.yml",
         ".github/workflows/qodana-full.yml",
         ".github/workflows/release-candidate-repeat.yml",
         ".github/workflows/release-candidate-starter-e2e.yml",

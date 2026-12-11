@@ -41,6 +41,12 @@
       "reason": "Credential-less repository hardening and workflow-policy audit. Pull-request execution is intentionally path-scoped to hardening-sensitive inputs; scheduled/manual runs retain full drift coverage. Because the context legitimately does not exist on ordinary product-only PRs, it is advisory and must not be promoted into the always-present main ruleset."
     },
     {
+      "context": "PR Metadata Authority",
+      "workflow": ".github/workflows/pr-metadata-authority.yml",
+      "job": "metadataAuthority",
+      "reason": "#695 temporary independent metadata/composition authority candidate. Observational only; retain integrated Merge Gate and metadata replay until native dual-gate enforcement and exact-provenance transition acceptance. Pending observation is not product success."
+    },
+    {
       "context": "Qodana Community for JVM",
       "reason": "Posted by Qodana itself and not stable across linter editions; Inspect code is the authoritative required job."
     },
