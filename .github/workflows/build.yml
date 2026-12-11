@@ -58,6 +58,10 @@ jobs:
         if: ${{ github.event_name != 'pull_request' || github.event.action != 'edited' }}
         run: echo "This run is authoritative validation for the exact head rather than a metadata-only replay."
 
+      - name: Product identity PR-${{ github.event.pull_request.number }} BR-${{ github.event.pull_request.base.ref }} BASE-${{ github.event.pull_request.base.sha }} HEAD-${{ github.event.pull_request.head.sha }} MERGE-${{ github.sha }} REPOS-${{ github.event.pull_request.base.repo.id }}-${{ github.event.pull_request.head.repo.id }} DRAFT-${{ github.event.pull_request.draft }} ACTION-${{ github.event.action }} ATTEMPT-${{ github.run_attempt }}
+        if: ${{ github.event_name == 'pull_request' && github.event.action != 'edited' }}
+        run: echo "Canonical product composition identity recorded."
+
       - name: Reuse exact-SHA head validation
         if: ${{ github.event_name == 'pull_request' && github.event.action == 'edited' }}
         env:

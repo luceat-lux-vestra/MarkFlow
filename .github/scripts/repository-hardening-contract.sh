@@ -2189,6 +2189,28 @@ grep -Fq 'types: [opened, synchronize, reopened, edited, ready_for_review]' "$bu
 grep -q '^  workflow_dispatch:$' "$build_workflow" || die "required Build workflow has no exact-SHA recovery trigger"
 grep -q '^      target_sha:$' "$build_workflow" || die "required Build recovery trigger has no target_sha input"
 [ ! -e .github/workflows/pr-metadata-safety.yml ] || die "standalone PR Metadata Safety workflow must stay deleted after graph consolidation"
+
+# #695 staged independent metadata authority: retain the original required gate
+# until native enforcement and composition-bound pending behavior are proven.
+metadata_candidate=".github/workflows/pr-metadata-authority.yml"
+[ -f "$metadata_candidate" ] || die "staged metadata authority workflow missing"
+grep -Fxq 'name: Build' "$build_workflow" || die "canonical Build workflow name drifted"
+if grep -q '^run-name:' "$build_workflow"; then die "canonical Build must retain stable workflow name"; fi
+grep -Fxq '      - name: Product identity PR-${{ github.event.pull_request.number }} BR-${{ github.event.pull_request.base.ref }} BASE-${{ github.event.pull_request.base.sha }} HEAD-${{ github.event.pull_request.head.sha }} MERGE-${{ github.sha }} REPOS-${{ github.event.pull_request.base.repo.id }}-${{ github.event.pull_request.head.repo.id }} DRAFT-${{ github.event.pull_request.draft }} ACTION-${{ github.event.action }} ATTEMPT-${{ github.run_attempt }}' "$build_workflow" || die "canonical producer composition step identity drifted"
+composition_step="$(awk '/^      - name: Product identity PR-/ { print; getline; print; getline; print; exit }' "$build_workflow")"
+grep -Fxq '        if: ${{ github.event_name == '"'"'pull_request'"'"' && github.event.action != '"'"'edited'"'"' }}' <<<"$composition_step" || die "canonical product marker event guard drifted"
+grep -Fxq '        run: echo "Canonical product composition identity recorded."' <<<"$composition_step" || die "canonical product marker execution drifted"
+grep -Fq 'types: [opened, synchronize, reopened, edited, ready_for_review]' "$metadata_candidate" || die "staged metadata event coverage drifted"
+grep -Fq '    name: PR Metadata Authority' "$metadata_candidate" || die "staged metadata authority name drifted"
+grep -Fq 'ref: ${{ github.event.pull_request.head.sha }}' "$metadata_candidate" || die "staged metadata authority checkout identity drifted"
+grep -Fq 'persist-credentials: false' "$metadata_candidate" || die "staged metadata authority retains credentials"
+grep -Fq 'run: node .github/scripts/pr-metadata-authority.cjs' "$metadata_candidate" || die "staged metadata authority executable missing"
+if grep -Eq '(^[[:space:]]+if:|:[[:space:]]*write|pull_request_target|workflow_dispatch|workflow_run)' "$metadata_candidate"; then
+  die "staged metadata authority has conditional bypass, write permissions or unexpected event"
+fi
+node .github/scripts/pr-metadata-authority.cjs --self-test || die "staged metadata authority fixtures failed"
+jq -e '([.required[].context] == ["Merge Gate"]) and ([.advisory[] | select(.context == "PR Metadata Authority" and .workflow == ".github/workflows/pr-metadata-authority.yml" and .job == "metadataAuthority")] | length == 1)' .github/merge-gate-policy.json >/dev/null || die "staged metadata authority must remain advisory until enforcement acceptance"
+
 [ ! -e .github/workflows/dependency-review.yml ] || die "standalone Dependency Review workflow must stay deleted after graph consolidation"
 
 metadata_job="$(awk '

@@ -1,0 +1,32 @@
+# Staged migration candidate (#695). Not a required context until separate native
+# enforcement acceptance. The integrated Merge Gate remains authoritative.
+name: PR metadata authority
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+
+permissions:
+  contents: read
+  actions: read
+  checks: read
+  pull-requests: read
+
+concurrency:
+  group: pr-metadata-authority-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  metadataAuthority:
+    name: PR Metadata Authority
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 5
+    steps:
+      - name: Fetch exact PR source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Validate current metadata and composition
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node .github/scripts/pr-metadata-authority.cjs
