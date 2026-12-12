@@ -44,7 +44,7 @@
       "context": "PR Metadata Authority",
       "workflow": ".github/workflows/pr-metadata-authority.yml",
       "job": "metadataAuthority",
-      "reason": "#695 temporary independent metadata/composition authority candidate. Observational only; retain integrated Merge Gate and metadata replay until native dual-gate enforcement and exact-provenance transition acceptance. Pending observation is not product success."
+      "reason": "#695 temporary independent metadata/composition authority candidate. Observational only; retain the integrated Merge Gate; independent promotion is deferred pending native enforcement and trusted-source acceptance. Pending observation is not product success."
     },
     {
       "context": "Qodana Community for JVM",
@@ -172,7 +172,7 @@
       "context": "Dependency Review",
       "workflow": ".github/workflows/build.yml",
       "job": "dependencyReview",
-      "covers": "PR dependency-diff admission; rejects newly introduced known vulnerabilities at moderate severity or above. Metadata-only events preserve the component without rerunning an unchanged dependency diff."
+      "covers": "PR dependency-diff admission; rejects newly introduced known vulnerabilities at moderate severity or above. Admitted exact-composition metadata replay preserves the component without rerunning the dependency diff; the separately verified #467 replacement-evidence path permits its scoped skip. Fresh edited validation executes the applicable dependency review."
     }
   ],
   "release_ruleset_ref_pattern": "refs/tags/v*",

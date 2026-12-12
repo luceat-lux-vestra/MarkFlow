@@ -56,8 +56,8 @@ permissions:
   actions: read
 
 concurrency:
-  group: starter-driver-e2e-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: starter-driver-e2e-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.event.pull_request.number || github.ref }}-${{ github.event_name == 'pull_request' && github.event.action == 'edited' && 'metadata' || 'validation' }}
+  cancel-in-progress: ${{ github.event.action != 'edited' }}
 
 env:
   STARTER_PLATFORM_VERSION: '2026.3'

@@ -221,7 +221,7 @@ class MarkFlowStarterSmokeTest {
             getter = { markFlow.source(editor) },
             checker = { source -> source == expectedSource },
         )
-        markFlow.save(editor)
+        markFlow.save(editor, fixturePath, expectedSource)
         check(Files.readAllBytes(fixturePath).contentEquals(expectedSource.toByteArray(StandardCharsets.UTF_8))) {
             "formatting proof cleanup changed deterministic fixture bytes"
         }
@@ -387,7 +387,7 @@ class MarkFlowStarterSmokeTest {
         check(Files.readAllBytes(fixturePath).contentEquals(expectedSource.toByteArray(StandardCharsets.UTF_8))) {
             "unsaved Markdown-aware paste proof changed fixture bytes"
         }
-        markFlow.save(editor)
+        markFlow.save(editor, fixturePath, expectedSource)
         check(!markFlow.isDirty(editor)) {
             "explicit SaveAll after paste proof must clear platform dirty tracking"
         }
@@ -403,13 +403,7 @@ class MarkFlowStarterSmokeTest {
             "real editor input must dirty the authoritative Document before save"
         }
 
-        markFlow.save(editor)
-        waitFor(
-            message = "saved Markdown bytes reach the fixture path",
-            timeout = 10.seconds,
-            getter = { Files.readAllBytes(fixturePath) },
-            checker = { bytes -> bytes.contentEquals(expectedPersistedSource.toByteArray(StandardCharsets.UTF_8)) },
-        )
+        markFlow.save(editor, fixturePath, expectedPersistedSource)
         markFlow.close(editor)
 
         val reopenedEditor = markFlow.openMarkdown("README.md")
@@ -577,15 +571,7 @@ class MarkFlowStarterSmokeTest {
             checker = { collapsed -> collapsed },
         )
 
-        markFlow.save(editor)
-        waitFor(
-            message = "saved edited reference-definition bytes reach disk",
-            timeout = 10.seconds,
-            getter = { Files.readAllBytes(fixturePath) },
-            checker = { bytes ->
-                bytes.contentEquals(editedSource.toByteArray(StandardCharsets.UTF_8))
-            },
-        )
+        markFlow.save(editor, fixturePath, editedSource)
         check(!markFlow.isDirty(editor)) {
             "saving reference-definition edit must clear platform dirty tracking"
         }
@@ -893,7 +879,7 @@ class MarkFlowStarterSmokeTest {
             checker = { it },
         )
 
-        markFlow.save(editor)
+        markFlow.save(editor, fixturePath, editedSource)
         check(
             Files.readAllBytes(fixturePath)
                 .contentEquals(editedSource.toByteArray(StandardCharsets.UTF_8))

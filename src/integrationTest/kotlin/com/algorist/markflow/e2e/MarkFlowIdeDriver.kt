@@ -16,6 +16,9 @@ import com.intellij.driver.sdk.ui.components.common.JEditorUiComponent
 import com.intellij.driver.sdk.ui.components.common.ideFrame
 import com.intellij.driver.sdk.waitFor
 import java.awt.Point
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.Path
 import kotlin.time.Duration.Companion.seconds
 
 /**
@@ -529,14 +532,22 @@ class MarkFlowIdeDriver(private val driver: Driver) {
             }
         }
 
-    fun save(editor: JEditorUiComponent) {
+    fun save(editor: JEditorUiComponent, fixturePath: Path, expectedSource: String) {
+        val expectedBytes = expectedSource.toByteArray(StandardCharsets.UTF_8)
         driver.invokeAction("SaveAll", component = editor.component)
+        // Since Platform 2026.2, VFS writes may complete after dirty tracking clears.
+        // Observe the external file, not VFS's already-updated view. Do not force a
+        // flush or repeat SaveAll: the product must persist naturally.
         waitFor(
-            message = "Markdown document is saved",
+            message = "SaveAll leaves a clean Document and persists exact Markdown bytes",
             timeout = 10.seconds,
-            getter = { isDirty(editor) },
-            checker = { dirty -> !dirty },
+            getter = {
+                observeMarkdownSave(expectedBytes, Files.readAllBytes(fixturePath), isDirty(editor))
+            },
+            checker = { it.complete },
         )
+        check(source(editor) == expectedSource) { "SaveAll changed the authoritative Markdown source" }
+        check(!isDirty(editor)) { "SaveAll left the authoritative Document dirty" }
     }
 
     fun close(editor: JEditorUiComponent) {
@@ -680,4 +691,31 @@ private interface FoldRegionRemote {
     fun getEndOffset(): Int
     fun isValid(): Boolean
     fun isExpanded(): Boolean
+}
+
+/** Bounded, source-redacted evidence of external disk persistence, independent of VFS. */
+internal data class MarkdownSaveObservation(
+    val expectedSize: Int,
+    val actualSize: Int,
+    val firstMismatch: Int?,
+    val dirty: Boolean,
+) {
+    val complete: Boolean get() = !dirty && firstMismatch == null
+}
+
+internal fun observeMarkdownSave(expected: ByteArray, actual: ByteArray, dirty: Boolean): MarkdownSaveObservation {
+    val sharedSize = minOf(expected.size, actual.size)
+    val mismatch = (0 until sharedSize).firstOrNull { expected[it] != actual[it] }
+        ?: sharedSize.takeIf { expected.size != actual.size }
+    return MarkdownSaveObservation(expected.size, actual.size, mismatch, dirty)
+}
+
+internal fun checkMarkdownSaveEvidenceControls() {
+    val expected = "edited  \n".toByteArray(StandardCharsets.UTF_8)
+    val stale = "before  \n".toByteArray(StandardCharsets.UTF_8)
+    check(!observeMarkdownSave(expected, stale, false).complete)
+    check(!observeMarkdownSave(expected, expected.copyOf(expected.size - 1), false).complete)
+    check(!observeMarkdownSave(expected, expected + byteArrayOf(10), false).complete)
+    check(!observeMarkdownSave(expected, expected, true).complete)
+    check(observeMarkdownSave(expected, expected.copyOf(), false).complete)
 }

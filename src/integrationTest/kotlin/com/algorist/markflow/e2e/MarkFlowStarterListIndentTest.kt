@@ -140,7 +140,7 @@ class MarkFlowStarterListIndentTest {
             checker = { (source, depth) -> source == expectedSource && depth == 0 },
         )
 
-        markFlow.save(editor)
+        markFlow.save(editor, fixturePath, expectedSource)
         check(!markFlow.isDirty(editor)) {
             "saving the outdented list must clear platform dirty tracking"
         }

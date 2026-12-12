@@ -8,7 +8,7 @@ import re
 import sys
 from pathlib import Path
 
-from toolchain_source_validation import PUBLISHER, RESOLVER, RESOLVER_CALL, LTS_OUTPUT, classify as classify_source, self_test as source_self_test
+from toolchain_source_validation import PUBLISHER, RESOLVER, RESOLVER_CALL, LTS_OUTPUT, classify_composition, composition_source, self_test as source_self_test
 
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 JOB = re.compile(r"^  ([A-Za-z0-9_-]+):\s*$", re.MULTILINE)
@@ -39,9 +39,12 @@ def require(condition: bool, message: str) -> None:
         raise ValueError(message)
 
 
-def classify(pull, pages, expected_head, expected_base, base_source, head_source):
-    return classify_source(pull, pages, expected_head, expected_base,
-                           base_source, head_source, PUBLISHER, RELEVANT_PATHS)
+def classify(repository, expected_head, expected_base, expected_merge, *, force_runtime=False):
+    required = classify_composition(repository, expected_head, expected_base, expected_merge,
+                                    PUBLISHER, RELEVANT_PATHS, force_runtime=force_runtime)
+    check_contract(composition_source(repository, expected_merge, PUBLISHER),
+                   composition_source(repository, expected_merge, ".github/workflows/build.yml"))
+    return required
 
 
 def extract_job(workflow: str, job_id: str) -> str:
@@ -105,13 +108,6 @@ def check_contract(production: str, pr_workflow: str) -> None:
             "PR adapter must mirror packaged runtime configuration filter")
     require(job.count(RUNTIME_SCOPE_ENV_LINE) == 1,
             "PR adapter must mirror packaged runtime scope classification")
-    require(
-        "repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}" in job
-        and "ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || inputs.target_sha || github.sha }}" in job,
-        "PR dependency adapter must checkout the exact requested source",
-    )
-    require("persist-credentials: false" in job,
-            "PR dependency adapter checkout credentials must not persist")
     for source, job_id in ((production, "submitGraph"), (pr_workflow, "dependencySubmissionValidation")):
         consumer = extract_job(source, job_id)
         require(source.count(RESOLVER_CALL) == 1
@@ -125,8 +121,40 @@ def check_contract(production: str, pr_workflow: str) -> None:
                     == (["java-lts"] if job_id == "submitGraph" else ["[ headEvidence, java-lts ]"]),
                 "publisher and PR adapter must share the exact run-level LTS selector")
     for action in PIN_ACTIONS:
-        require(action_pin(production, action) == action_pin(job, action),
-                f"PR adapter {action} pin does not match production publisher")
+        pin = action_pin(production, action)
+        if action == "actions/checkout":
+            pins = re.findall(r"uses:\s*actions/checkout@([0-9a-f]{40})(?:\s+#.*)?$", job, re.MULTILINE)
+            require(pins == [pin, pin], "exact HEAD and composition checkout pins must match production")
+            steps = re.split(r"(?m)^      - ", job)
+            def checkout_step(name: str) -> str:
+                matches = [step for step in steps if step.startswith(f"name: {name}\n")]
+                require(len(matches) == 1, f"missing or ambiguous checkout step {name}")
+                step = matches[0]
+                require(action_pin(step, action) == pin, f"checkout pin drift: {name}")
+                require(step.count("persist-credentials:") == 1
+                        and "          persist-credentials: false" in step.splitlines(),
+                        f"checkout credentials must not persist: {name}")
+                return step
+
+            head = checkout_step("Fetch exact validation source")
+            require(all(line in head.splitlines() for line in (
+                "          repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}",
+                "          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || inputs.target_sha || github.sha }}",
+            )), "PR dependency adapter must checkout the exact requested source")
+            step = checkout_step("Fetch exact runtime validation composition")
+            require(all(line in step.splitlines() for line in (
+                "        if: ${{ github.event_name == 'pull_request' && needs.headEvidence.outputs.metadata_replay != 'true' }}",
+                "          repository: ${{ github.repository }}",
+                "          ref: ${{ github.sha }}",
+                "          path: .adapter-composition",
+                "          fetch-depth: 2",
+                "          persist-credentials: false",
+            )), "exact composition checkout contract drift")
+            require("sparse-checkout:" not in step and "filter:" not in step,
+                    "composition checkout must contain parent blobs without lazy authenticated fetch")
+        else:
+            require(pin == action_pin(job, action),
+                    f"PR adapter {action} pin does not match production publisher")
 
 
 def production_eligible(graph: dict, source_sha: str) -> bool:
@@ -262,10 +290,20 @@ def self_test() -> None:
         "jobs:\n  dependencySubmissionValidation:\n"
         "    permissions:\n      contents: read\n      pull-requests: read\n"
         "    steps:\n"
-        "      - uses: actions/checkout@" + "1" * 40 + "\n"
+        "      - name: Fetch exact validation source\n"
+        "        uses: actions/checkout@" + "1" * 40 + "\n"
         "        with:\n"
         "          repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}\n"
         "          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || inputs.target_sha || github.sha }}\n"
+        "          persist-credentials: false\n"
+        "      - name: Fetch exact runtime validation composition\n"
+        "        if: ${{ github.event_name == 'pull_request' && needs.headEvidence.outputs.metadata_replay != 'true' }}\n"
+        "        uses: actions/checkout@" + "1" * 40 + "\n"
+        "        with:\n"
+        "          repository: ${{ github.repository }}\n"
+        "          ref: ${{ github.sha }}\n"
+        "          path: .adapter-composition\n"
+        "          fetch-depth: 2\n"
         "          persist-credentials: false\n"
         "      - uses: actions/setup-java@" + "2" * 40 + "\n"
         "        with:\n          java-version-file: .java-version\n"
@@ -286,6 +324,19 @@ def self_test() -> None:
                 for source in (prod, pr))
     check_contract(prod, pr)
     for mutated in (
+        pr.replace("          ref: ${{ github.sha }}", "          ref: main"),
+        pr.replace("          fetch-depth: 2", "          fetch-depth: 1"),
+        pr.replace("          fetch-depth: 2", "          fetch-depth: 2\n          filter: blob:none"),
+        pr.replace("          path: .adapter-composition", "          path: other"),
+        pr.replace("          persist-credentials: false", "          persist-credentials: true"),
+        pr.replace("          persist-credentials: false", "          persist-credentials: true", 1),
+        pr.replace("          path: .adapter-composition\n          fetch-depth: 2\n          persist-credentials: false",
+                   "          path: .adapter-composition\n          fetch-depth: 2\n          persist-credentials: true"),
+        pr.replace("          persist-credentials: false", "          persist-credentials: false\n          persist-credentials: true", 1),
+        pr.replace("          persist-credentials: false", "          fetch-depth: 1", 1),
+        pr.replace("        uses: actions/checkout@" + "1" * 40,
+                   "        uses: actions/checkout@" + "4" * 40, 1),
+        pr.replace("      - name: Fetch exact validation source", "      - name: Unbound validation source", 1),
         pr.replace("dependency-graph: generate-and-upload", "dependency-graph: generate-and-submit"),
         pr.replace("contents: read", "contents: write", 1),
         pr.replace("cache-read-only: true", "cache-read-only: false"),
@@ -374,12 +425,11 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="command", required=True)
     classify_p = sub.add_parser("classify")
-    classify_p.add_argument("--pull", type=Path, required=True)
-    classify_p.add_argument("--pages", type=Path, required=True)
+    classify_p.add_argument("--repository", type=Path, required=True)
     classify_p.add_argument("--head", required=True)
     classify_p.add_argument("--base", required=True)
-    classify_p.add_argument("--base-source", type=Path, required=True)
-    classify_p.add_argument("--head-source", type=Path, required=True)
+    classify_p.add_argument("--merge", required=True)
+    classify_p.add_argument("--force-runtime", action="store_true")
     contract_p = sub.add_parser("check-contract")
     contract_p.add_argument("--production", type=Path, required=True)
     contract_p.add_argument("--pr-workflow", type=Path, required=True)
@@ -394,13 +444,7 @@ def main() -> int:
     args = parser.parse_args()
     try:
         if args.command == "classify":
-            required = classify(
-                json.loads(args.pull.read_text(encoding="utf-8")),
-                json.loads(args.pages.read_text(encoding="utf-8")),
-                args.head, args.base,
-                args.base_source.read_text(encoding="utf-8"),
-                args.head_source.read_text(encoding="utf-8"),
-            )
+            required = classify(args.repository, args.head, args.base, args.merge, force_runtime=args.force_runtime)
             print("required=" + str(required).lower())
         elif args.command == "check-contract":
             check_contract(

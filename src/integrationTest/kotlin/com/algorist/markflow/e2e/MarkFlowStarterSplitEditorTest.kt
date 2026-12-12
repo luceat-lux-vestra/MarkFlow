@@ -274,7 +274,7 @@ class MarkFlowStarterSplitEditorTest {
                 check(markFlow.source(remaining) == expectedSource) {
                     "Unsplit changed authoritative Markdown source"
                 }
-                markFlow.save(remaining)
+                markFlow.save(remaining, fixturePath, expectedSource)
                 check(!markFlow.isDirty(remaining)) {
                     "SaveAll after split-editor proof must leave the authoritative Document clean"
                 }
