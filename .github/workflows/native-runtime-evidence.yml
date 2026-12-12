@@ -32,8 +32,8 @@ permissions:
   actions: read
 
 concurrency:
-  group: native-runtime-evidence-${{ inputs.target_sha || github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: native-runtime-evidence-${{ inputs.target_sha || github.event.pull_request.number || github.ref }}-${{ github.event_name == 'pull_request' && github.event.action == 'edited' && 'metadata' || 'validation' }}
+  cancel-in-progress: ${{ github.event.action != 'edited' }}
 
 env:
   NATIVE_FLOOR_PLATFORM: '2026.2.3'
@@ -99,11 +99,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
           PR_NUMBER: ${{ github.event.pull_request.number || '' }}
         shell: bash
         run: |
           set -euo pipefail
-          if [ "$EVENT_NAME" != "pull_request" ]; then
+          if [ "$EVENT_NAME" != "pull_request" ] || [ "$EVENT_ACTION" = "edited" ]; then
             for key in derived_renderer native_derived_presentation native_editing owned_file_editor_runtime native_host_resources native_image_import native_projection no_jcef_native_editing; do
               printf 'run_%s=true\n' "$key" >> "$GITHUB_OUTPUT"
             done

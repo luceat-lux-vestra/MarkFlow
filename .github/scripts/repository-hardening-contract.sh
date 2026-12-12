@@ -2029,12 +2029,44 @@ head_evidence_job="$(awk '
 grep -q '^    name: Head validation evidence$' <<<"$head_evidence_job" || die "head validation evidence job name drifted"
 grep -q 'name: Head validation anchor' <<<"$head_evidence_job" || die "head validation evidence has no canonical-run anchor"
 anchor_guard="$(awk '/^      - name: Head validation anchor$/ { getline; print; exit }' <<<"$head_evidence_job")"
-[ "$anchor_guard" = "        if: \${{ github.event_name != 'pull_request' || github.event.action != 'edited' }}" ] || die "canonical head evidence anchor must include draft PR runs and exclude metadata replays"
-grep -q 'name: Reuse exact-SHA head validation' <<<"$head_evidence_job" || die "metadata-only replay does not verify exact-SHA head evidence"
-grep -Fq 'github.event.action == '"'"'edited'"'"'' <<<"$head_evidence_job" || die "head validation reuse is not scoped to metadata edits"
-for component in "Build" "Test" "Inspect code" "Verify plugin" "Dependency Review"; do
-  grep -Fq "\"$component\"" <<<"$head_evidence_job" || die "head validation reuse does not require successful $component evidence"
+[ "$anchor_guard" = "        if: \${{ steps.metadata-replay.outputs.metadata_replay == 'false' && (github.event_name != 'pull_request' || github.event.action != 'edited') }}" ] || die "canonical Fast anchor must exclude all edited runs"
+grep -Fq 'name: Resolve integrated metadata replay' <<<"$head_evidence_job" || die "metadata replay route missing"
+grep -Fq '      checks: read' <<<"$head_evidence_job" || die "integrated replay lacks native check read permission"
+grep -Fq 'metadata_replay=false' <<<"$head_evidence_job" || die "fresh validation route missing"
+grep -Fq 'Unknown metadata replay route.' "$build_workflow" || die "Merge Gate does not reject missing replay route"
+grep -Fq 'Metadata replay lacks independent exact producer identity.' "$build_workflow" || die "Merge Gate does not require replay producer identity"
+grep -Fq 'metadata_replay: ${{ steps.metadata-replay.outputs.metadata_replay }}' <<<"$head_evidence_job" || die "metadata replay route not exported"
+grep -Fq 'node "$tmp/authority.cjs" --integrated-replay "$tmp/policy.json"' <<<"$head_evidence_job" || die "trusted integrated replay proof missing"
+grep -Fq 'name: Fresh edited composition validation' <<<"$head_evidence_job" || die "edited fresh proof marker missing"
+grep -Fq 'name: Metadata replay evidence admitted' <<<"$head_evidence_job" || die "admitted replay marker missing"
+grep -Fq 'name: Verified replacement product evidence admitted' <<<"$head_evidence_job" || die "positive replacement admission marker missing"
+grep -Fq "steps.replacement-evidence.outputs.reuse_product_evidence == 'true'" <<<"$head_evidence_job" || die "replacement admission marker must require positive proof"
+grep -Fq 'name: Recheck edited PR identity before gate completion' "$build_workflow" || die "edited identity recheck missing"
+grep -Fq 'name: Reject superseded title before product validation' <<<"$head_evidence_job" || die "pre-product title supersession verdict missing"
+grep -Fq 'name: Reject superseded title at gate completion' "$build_workflow" || die "final title supersession verdict missing"
+grep -Fq 'name: Reject superseded producer before product validation' <<<"$head_evidence_job" || die "pre-product producer supersession verdict missing"
+grep -Fq 'name: Reject superseded producer at gate completion' "$build_workflow" || die "final producer supersession verdict missing"
+grep -Fq '.truncated==false' <<<"$head_evidence_job" || die "authority absence must use complete immutable trees"
+grep -Fq 'node "$tmp/authority.cjs" --integrated-recheck "$tmp/policy.json" >> "$GITHUB_OUTPUT"' "$build_workflow" || die "gate must revalidate admitted producer attempt"
+grep -Fq 'name: Require revalidated replay producer' "$build_workflow" || die "gate must require explicit replay revalidation success"
+grep -Fq 'name: Verify live runtime validation composition' "$build_workflow" || die "runtime adapters must bind the live exact composition"
+grep -Fq 'python3 .adapter-composition/.github/scripts/trusted-codeql-runtime-validation.py classify' "$build_workflow" || die "CodeQL scope must use exact composition classifier"
+grep -Fq 'python3 .adapter-composition/.github/scripts/trusted-dependency-submission-validation.py classify' "$build_workflow" || die "dependency scope must use exact composition classifier"
+grep -Fq 'name: Remove isolated composition checkout before runtime proofs' "$build_workflow" || die "composition checkout must not contaminate runtime proof"
+grep -Fq -- '--integrated-final-attempt "$tmp/policy.json"' "$build_workflow" || die "gate must use common final attempt verifier"
+grep -Fq 'producer_revalidated=true|producer_superseded=true|title_stale=true)' "$build_workflow" || die "gate must accept only explicit final producer verdicts"
+[ "$(grep -Fc -- '--ready-fast "$EXPECTED_JOB"' "$build_workflow")" -eq 2 ] || die "both Fast consumers must use the common trusted producer classifier"
+[ "$(grep -Fc 'scope_args+=(--force-runtime)' "$build_workflow")" -eq 2 ] || die "fresh edited proofs must bypass optional scope narrowing"
+
+grep -Fq 'Fresh edited event uses full product validation; mutable PR files cannot reduce its scope.' "$build_workflow" || die "fresh edited product route must not use mutable file classification"
+grep -Fq 'Fresh edited event schedules both specialized proofs.' "$build_workflow" || die "fresh edited evidence route must schedule both proofs"
+[ "$(grep -Fc 'verdict=required=true' "$build_workflow")" -eq 2 ] || die "fresh edited events must retain both adapter runtime proofs"
+for child in .github/workflows/native-runtime-evidence.yml .github/workflows/starter-driver-e2e.yml; do
+  grep -Fq "github.event.action == 'edited' && 'metadata' || 'validation'" "$child" || die "child workflow must isolate edited and validation concurrency: $child"
+  grep -Fq "cancel-in-progress: \${{ github.event.action != 'edited' }}" "$child" || die "edited child workflow must not cancel current evidence: $child"
 done
+grep -Fq 'if [ "$EVENT_NAME" != "pull_request" ] || [ "$EVENT_ACTION" = "edited" ]; then' .github/workflows/native-runtime-evidence.yml || die "fresh edited Native routing must schedule all probes"
+node .github/scripts/pr-metadata-authority.cjs --integrated-self-test || die "integrated metadata replay fixtures failed"
 # The integrated DAG has seven head-bound jobs, not five. Enforce each
 # producer's exact dependency so adding another head-bound caller cannot
 # invalidate the contract or mask a missing dependency elsewhere.
@@ -2167,7 +2199,7 @@ build_plugin_if="$(step_if "Build plugin")"
 [ -n "$build_plugin_if" ] || die "Build plugin has no step-level guard"
 grep -Fq "env.SHARED_RUNTIME_PACKAGE == 'true'" <<<"$build_plugin_if" || die "Build omits shared package production"
 grep -Fq "needs.headEvidence.outputs.docs_only != 'true'" <<<"$build_plugin_if" || die "Build plugin is not guarded by head-evidence docs-only classification"
-grep -Fq "github.event.action != 'edited'" <<<"$build_plugin_if" || die "Build plugin is not suppressed on metadata-only events"
+grep -Fq "needs.headEvidence.outputs.metadata_replay != 'true'" <<<"$build_plugin_if" || die "Build plugin is not suppressed on metadata-only events"
 if grep -Fq "needs.headEvidence.outputs.dependency_fast_lane != 'true'" <<<"$build_plugin_if"; then
   die "Build plugin/package evidence must remain mandatory in the dependency fast lane"
 fi
@@ -2175,7 +2207,7 @@ for heavy_step in "Run Tests" "Qodana - Code Inspection" "Run Plugin Verificatio
   heavy_if="$(step_if "$heavy_step")"
   [ -n "$heavy_if" ] || die "$heavy_step has no step-level guard"
   grep -Fq "needs.headEvidence.outputs.docs_only != 'true'" <<<"$heavy_if" || die "$heavy_step is not guarded by trusted head-evidence docs-only output"
-  grep -Fq "github.event.action != 'edited'" <<<"$heavy_if" || die "$heavy_step is not suppressed on metadata-only events"
+  grep -Fq "needs.headEvidence.outputs.metadata_replay != 'true'" <<<"$heavy_if" || die "$heavy_step is not suppressed on metadata-only events"
   grep -Fq "needs.headEvidence.outputs.dependency_fast_lane != 'true'" <<<"$heavy_if" || die "$heavy_step is not suppressed by trusted dependency fast-lane classification"
 done
 
@@ -2198,7 +2230,7 @@ grep -Fxq 'name: Build' "$build_workflow" || die "canonical Build workflow name 
 if grep -q '^run-name:' "$build_workflow"; then die "canonical Build must retain stable workflow name"; fi
 grep -Fxq '      - name: Product identity PR-${{ github.event.pull_request.number }} BR-${{ github.event.pull_request.base.ref }} BASE-${{ github.event.pull_request.base.sha }} HEAD-${{ github.event.pull_request.head.sha }} MERGE-${{ github.sha }} REPOS-${{ github.event.pull_request.base.repo.id }}-${{ github.event.pull_request.head.repo.id }} DRAFT-${{ github.event.pull_request.draft }} ACTION-${{ github.event.action }} ATTEMPT-${{ github.run_attempt }}' "$build_workflow" || die "canonical producer composition step identity drifted"
 composition_step="$(awk '/^      - name: Product identity PR-/ { print; getline; print; getline; print; exit }' "$build_workflow")"
-grep -Fxq '        if: ${{ github.event_name == '"'"'pull_request'"'"' && github.event.action != '"'"'edited'"'"' }}' <<<"$composition_step" || die "canonical product marker event guard drifted"
+grep -Fxq '        if: ${{ github.event_name == '"'"'pull_request'"'"' && steps.metadata-replay.outputs.metadata_replay == '"'"'false'"'"' }}' <<<"$composition_step" || die "canonical product marker event guard drifted"
 grep -Fxq '        run: echo "Canonical product composition identity recorded."' <<<"$composition_step" || die "canonical product marker execution drifted"
 grep -Fq 'types: [opened, synchronize, reopened, edited, ready_for_review]' "$metadata_candidate" || die "staged metadata event coverage drifted"
 grep -Fq '    name: PR Metadata Authority' "$metadata_candidate" || die "staged metadata authority name drifted"
@@ -2341,7 +2373,7 @@ grep -q 'name: kover-coverage' <<<"$coverage_block" || die "Kover coverage artif
 grep -Fq 'path: ${{ github.workspace }}/build/reports/kover/report.xml' <<<"$coverage_block" || die "Kover coverage artifact path is not the verified XML report"
 grep -q 'if-no-files-found: error' <<<"$coverage_block" || die "Kover coverage artifact does not fail closed when the report is missing"
 coverage_if="$(grep -E '^[[:space:]]*if:' <<<"$coverage_block" | sed -E 's/^[[:space:]]+//' || true)"
-expected_coverage_if='if: ${{ github.event.action != '"'"'edited'"'"' && needs.headEvidence.outputs.docs_only != '"'"'true'"'"' && needs.headEvidence.outputs.dependency_fast_lane != '"'"'true'"'"' && (github.event_name != '"'"'pull_request'"'"' || github.event.action != '"'"'ready_for_review'"'"' || steps.fast-evidence.outputs.reuse != '"'"'true'"'"') }}'
+expected_coverage_if='if: ${{ needs.headEvidence.outputs.metadata_replay != '"'"'true'"'"' && needs.headEvidence.outputs.docs_only != '"'"'true'"'"' && needs.headEvidence.outputs.dependency_fast_lane != '"'"'true'"'"' && (github.event_name != '"'"'pull_request'"'"' || github.event.action != '"'"'ready_for_review'"'"' || steps.fast-evidence.outputs.reuse != '"'"'true'"'"') }}'
 [ "$coverage_if" = "$expected_coverage_if" ] || die "Kover coverage artifact may only be suppressed by trusted docs-only/dependency-fast-lane scope or exact-SHA ready-for-review evidence reuse"
 if grep -q 'continue-on-error:[[:space:]]*true' <<<"$coverage_block"; then
   die "Kover coverage artifact upload must not continue on error"

@@ -10,7 +10,7 @@ import re
 import sys
 from pathlib import Path
 
-from toolchain_source_validation import CODEQL, action_pins, classify as classify_source, self_test as source_self_test
+from toolchain_source_validation import CODEQL, action_pins, classify_composition, composition_source, self_test as source_self_test
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 
@@ -50,9 +50,12 @@ def require(condition: bool, message: str) -> None:
         raise ValueError(message)
 
 
-def classify(pull, pages, expected_head, expected_base, base_source, head_source):
-    return classify_source(pull, pages, expected_head, expected_base,
-                           base_source, head_source, CODEQL, RELEVANT_PATHS)
+def classify(repository, expected_head, expected_base, expected_merge, *, force_runtime=False):
+    required = classify_composition(repository, expected_head, expected_base, expected_merge,
+                                    CODEQL, RELEVANT_PATHS, force_runtime=force_runtime)
+    check_contract(composition_source(repository, expected_merge, CODEQL),
+                   composition_source(repository, expected_merge, ".github/workflows/build.yml"))
+    return required
 
 
 def extract_job(workflow: str, job_id: str) -> str:
@@ -236,12 +239,11 @@ def main() -> int:
     sub = parser.add_subparsers(dest="command", required=True)
 
     classify_p = sub.add_parser("classify")
-    classify_p.add_argument("--pull", type=Path, required=True)
-    classify_p.add_argument("--pages", type=Path, required=True)
+    classify_p.add_argument("--repository", type=Path, required=True)
     classify_p.add_argument("--head", required=True)
     classify_p.add_argument("--base", required=True)
-    classify_p.add_argument("--base-source", type=Path, required=True)
-    classify_p.add_argument("--head-source", type=Path, required=True)
+    classify_p.add_argument("--merge", required=True)
+    classify_p.add_argument("--force-runtime", action="store_true")
 
     contract_p = sub.add_parser("check-contract")
     contract_p.add_argument("--codeql", type=Path, required=True)
@@ -256,13 +258,7 @@ def main() -> int:
 
     try:
         if args.command == "classify":
-            required = classify(
-                json.loads(args.pull.read_text(encoding="utf-8")),
-                json.loads(args.pages.read_text(encoding="utf-8")),
-                args.head, args.base,
-                args.base_source.read_text(encoding="utf-8"),
-                args.head_source.read_text(encoding="utf-8"),
-            )
+            required = classify(args.repository, args.head, args.base, args.merge, force_runtime=args.force_runtime)
             print("required=" + str(required).lower())
         elif args.command == "check-contract":
             check_contract(
