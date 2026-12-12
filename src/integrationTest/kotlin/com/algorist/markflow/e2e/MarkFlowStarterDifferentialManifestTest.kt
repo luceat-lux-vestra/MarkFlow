@@ -540,6 +540,12 @@ class MarkFlowStarterDifferentialManifestTest {
         val structuralFailures = mutableListOf<String>()
         val sandbox = Files.createTempDirectory("markflow-353-manifest-")
         val project = sandbox.resolve("project")
+        // #698 diagnostic branch only: keep raw vendor logs outside uploaded evidence.
+        val closeTraceEnabled = System.getenv("MARKFLOW_698_CLOSE_TRACE") == "true"
+        val closeTraceRaw = sandbox.resolve("remote-jcef-server.raw.log")
+        check(!closeTraceEnabled || (contract == "capture" && explicitCaseIds == null)) {
+            "#698 requires the ordinary bounded corpus, without an explicit subset"
+        }
         var failure: Throwable? = null
         // Fatal per-case driver failures are deferred until the IDE has closed cleanly.
         // Throwing them from inside useDriverAndCloseIde makes Starter start expensive
@@ -600,6 +606,11 @@ class MarkFlowStarterDifferentialManifestTest {
             }.applyVMOptionsPatch {
                 addSystemProperty("ide.browser.jcef.enabled", true)
                 addSystemProperty("ide.browser.jcef.testMode.enabled", true)
+                if (closeTraceEnabled) {
+                    addSystemProperty("markflow.698.closeTrace", "true")
+                    addSystemProperty("CEF_SERVER_LOG_LEVEL", "trace")
+                    addSystemProperty("CEF_SERVER_LOG_PATH", closeTraceRaw.toString())
+                }
                 // Keep IntelliJ's default global JSQuery pool (0).
                 // The bundled MarkdownJCEFHtmlPanel configures 20 slots on its OWN
                 // JBCefClient before native browser creation; no global override needed.
@@ -2943,6 +2954,41 @@ class MarkFlowStarterDifferentialManifestTest {
                     "\"candidate_structural_failure_count\":" + structuralFailures.size + ",\n" +
                     "\"full_differential_acceptance\":false,\n" +
                     "\"cases\":[\n" + records + "\n]}\n")
+            if (closeTraceEnabled) {
+                // Export only fixed vendor lifecycle tokens and numeric IDs.
+                // Never publish raw TRACE data (may include URLs / JavaScript).
+                val traceResult = runCatching {
+                    val lifecycle = Regex(
+                        """^(\d{2}:\d{2}:\d{2}\.\d{3})\s+\[T\]\[[^\]\r\n]+\] (ServerHandler: close remote browser bid=\d+|RemoteLifespanHandler: OnAfterCreated: created native CefBrowser with identifier=\d+ \[bid=\d+\]|RemoteLifespanHandler: OnBeforeClose: destroyed native CefBrowser with identifier=\d+ \[bid=\d+\])$"""
+                    )
+                    val events = if (Files.isRegularFile(closeTraceRaw)) {
+                        Files.lines(closeTraceRaw).use { lines ->
+                            lines.map { line ->
+                                lifecycle.matchEntire(line)?.let {
+                                    it.groupValues[1] + "\t" + it.groupValues[2]
+                                }
+                            }.filter { it != null }.toList().filterNotNull()
+                        }
+                    } else emptyList()
+                    Files.writeString(
+                        output.resolve("remote-jcef-close-trace.txt"),
+                        "schema=markflow-698-remote-jcef-close-trace/v1\n" +
+                            "source_head=$sourceHead\n" +
+                            "event_count=${events.size}\n" +
+                            "create_count=${events.count { it.contains("OnAfterCreated: created") }}\n" +
+                            "close_request_count=${events.count { it.contains("close remote browser") }}\n" +
+                            "close_complete_count=${events.count { it.contains("OnBeforeClose: destroyed") }}\n" +
+                            events.joinToString("\n", postfix = "\n")
+                    )
+                    check(events.isNotEmpty()) { "#698 vendor lifecycle trace unavailable" }
+                }
+                val diagnosticFailure = traceResult.exceptionOrNull()
+                if (diagnosticFailure != null) {
+                    val primary = failure
+                    if (primary == null) failure = diagnosticFailure
+                    else primary.addSuppressed(diagnosticFailure)
+                }
+            }
             sandbox.toFile().deleteRecursively()
         }
         if (failure != null) throw failure

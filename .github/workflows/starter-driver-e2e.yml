@@ -507,6 +507,14 @@ jobs:
             gradle_args+=("-PdifferentialContract=capture" "-PdifferentialCaseIds=$TARGETED_CASE_IDS")
           fi
 
+          # #698 isolated diagnostic branch: targeted ordinary manifest only.
+          # Raw vendor trace is filtered by the test before evidence publication.
+          if [[ "$TARGETED_MODE" == "targeted" && "$STARTER_SHARD" == "derived-content" && \
+                "$STARTER_SUITES" == "com.algorist.markflow.e2e.MarkFlowStarterDifferentialManifestTest" && \
+                -z "$TARGETED_CASE_IDS" && "$diagnostic_count" == "0" ]]; then
+            export MARKFLOW_698_CLOSE_TRACE=true
+            export CEF_SERVER_TRACE_ServerHandler_Browser=true
+          fi
           test_status=0
           set +e
           timeout --signal=TERM --kill-after=30s 24m ./gradlew "${gradle_args[@]}"
