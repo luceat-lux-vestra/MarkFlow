@@ -1530,6 +1530,30 @@ for code_owner in NativeFencedCodePresentationController NativeIndentedCodePrese
   fi
 done
 
+# #645 table geometry must remain shared, with matching measured/painted grid and live relayout.
+table_presentation="src/main/kotlin/com/algorist/markflow/editor/native/NativeTablePresentationController.kt"
+grep -Fq 'fun tableChrome(): NativeTableChrome' "$presentation_layout_policy" ||
+  die "#645 table chrome authority missing"
+grep -Fq 'private val layoutPolicy = NativePresentationLayoutPolicy(editor)' "$table_presentation" ||
+  die "#645 table renderer bypassed shared layout policy"
+grep -Fq 'layoutPolicy.availableContentWidth(chrome.viewportInset)' "$table_presentation" ||
+  die "#645 table renderer lost shared width authority"
+grep -Fq 'chrome.gridWidth(columnWidths(chrome))' "$table_presentation" ||
+  die "#645 table inlay width no longer matches the grid"
+grep -Fq 'columnWidths(chrome, targetRegion.width)' "$table_presentation" ||
+  die "#645 table paint no longer uses allocated width"
+grep -Fq 'editor.scrollingModel.addVisibleAreaListener(visibleAreaListener)' "$table_presentation" ||
+  die "#645 table viewport relayout listener missing"
+grep -Fq 'editor.scrollingModel.removeVisibleAreaListener(visibleAreaListener)' "$table_presentation" ||
+  die "#645 table viewport listener disposal missing"
+grep -Fq 'addPropertyChangeListener("font", fontListener)' "$table_presentation" ||
+  die "#645 table font relayout listener missing"
+grep -Fq 'removePropertyChangeListener("font", fontListener)' "$table_presentation" ||
+  die "#645 table font relayout listener disposal missing"
+if grep -Eq 'private const val (MIN_TABLE_WIDTH|MIN_COLUMN_WIDTH|MAX_COLUMN_WIDTH|CELL_HORIZONTAL_PADDING)[[:space:]]*=' "$table_presentation"; then
+  die "#645 table chrome regressed to fixed device-pixel geometry"
+fi
+
 # #638 JCEF startup lifetime: distinct entry-load and ready-handshake policy, configured through Registry.
 jcef_runtime="src/main/kotlin/com/algorist/markflow/renderer/jcef/JcefDerivedRendererRuntime.kt"
 jcef_descriptor="src/main/resources/META-INF/markflow-jcef.xml"

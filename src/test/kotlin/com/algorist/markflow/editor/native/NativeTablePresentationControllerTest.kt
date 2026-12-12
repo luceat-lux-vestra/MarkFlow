@@ -1,7 +1,11 @@
 package com.algorist.markflow.editor.native
 
 import com.intellij.openapi.editor.FoldRegion
+import com.intellij.openapi.editor.impl.EditorImpl
+import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
+import java.awt.BorderLayout
+import javax.swing.JFrame
 
 class NativeTablePresentationControllerTest : BasePlatformTestCase() {
     fun testParserProvenRowsBecomeStructuredTableModelWithoutSourceReconstruction() {
@@ -78,14 +82,102 @@ After
             ),
         )
 
-        assertEquals(108, renderer.alignedTextStartX(100, 120, 40, NativeTableAlignment.LEFT))
-        assertEquals(140, renderer.alignedTextStartX(100, 120, 40, NativeTableAlignment.CENTER))
-        assertEquals(172, renderer.alignedTextStartX(100, 120, 40, NativeTableAlignment.RIGHT))
+        val chrome = NativePresentationLayoutPolicy(myFixture.editor).tableChrome()
+        val cellWidth = chrome.minimumColumnWidth * 2
+        val textWidth = chrome.minimumColumnWidth / 2
+        assertEquals(100 + chrome.cellPadding, renderer.alignedTextStartX(100, cellWidth, textWidth, NativeTableAlignment.LEFT))
+        assertEquals(100 + (cellWidth - textWidth) / 2, renderer.alignedTextStartX(100, cellWidth, textWidth, NativeTableAlignment.CENTER))
+        assertEquals(100 + cellWidth - chrome.cellPadding - textWidth, renderer.alignedTextStartX(100, cellWidth, textWidth, NativeTableAlignment.RIGHT))
         assertEquals(
             "clipped text must consume the full padded width rather than drift outside the cell",
-            108,
-            renderer.alignedTextStartX(100, 120, 200, NativeTableAlignment.CENTER),
+            100 + chrome.cellPadding,
+            renderer.alignedTextStartX(100, cellWidth, cellWidth * 2, NativeTableAlignment.CENTER),
         )
+    }
+
+    fun testSharedTableChromeFitsColumnsWithoutLosingReadabilityFloorOrGridEdge() {
+        myFixture.configureByText("table-chrome.md", "plain")
+        val policy = NativePresentationLayoutPolicy(myFixture.editor)
+        val chrome = policy.tableChrome()
+        val floor = chrome.minimumColumnWidth
+        val ceiling = chrome.maximumColumnWidth
+        assertEquals(policy.typographicGutter(), chrome.cellPadding)
+        assertEquals(policy.typographicGutter(), chrome.viewportInset)
+        assertEquals(policy.compactInset(), chrome.baselineInset)
+        assertTrue(chrome.rowHeight > myFixture.editor.lineHeight)
+        assertTrue(ceiling > floor)
+        val preferred = listOf(floor, ceiling, ceiling)
+        val intrinsic = chrome.gridWidth(preferred)
+        assertEquals(preferred, chrome.fitColumns(preferred, intrinsic))
+        val budget = chrome.gridWidth(listOf(floor, floor, floor)) + (ceiling - floor) / 2
+        val fitted = chrome.fitColumns(preferred, budget)
+        assertEquals(budget, chrome.gridWidth(fitted))
+        assertTrue(fitted.zip(preferred).all { (actual, desired) -> actual in floor..desired })
+        assertEquals(floor, fitted.first())
+        val narrow = chrome.fitColumns(preferred, 1)
+        assertEquals(listOf(floor, floor, floor), narrow)
+        assertEquals(floor * 3 + 1, chrome.gridWidth(narrow))
+        assertEquals(chrome.rowHeight * 3 + 1, chrome.gridHeight(3))
+        assertEquals(intrinsic, resolveNativePresentationWidth(0, 0, chrome.viewportInset) { intrinsic })
+    }
+
+    fun testShowingTableRelayoutPreservesSourceAndReportsPaintedGridWidth() {
+        val source = """Before
+
+| Short | Longer header |
+| :--- | ---: |
+| alpha | A long descriptive cell for viewport geometry |
+
+After
+"""
+        myFixture.configureByText("table-viewport.md", source)
+        val editor = myFixture.editor as EditorImpl
+        val document = editor.document
+        val stamp = document.modificationStamp
+        editor.caretModel.moveToOffset(document.textLength)
+        val originalParent = editor.component.parent
+        val window = JFrame("MarkFlow table viewport relayout")
+        var controller: NativePresentationController? = null
+        try {
+            window.contentPane.add(editor.component, BorderLayout.CENTER)
+            window.pack()
+            window.isVisible = true
+            PlatformTestUtil.dispatchAllEventsInIdeEventQueue()
+            assertTrue(editor.contentComponent.isShowing)
+            val chrome = NativePresentationLayoutPolicy(editor).tableChrome()
+            val frameChrome = (window.width - editor.scrollingModel.visibleArea.width).coerceAtLeast(0)
+            window.setSize(frameChrome + chrome.minimumColumnWidth, window.height)
+            window.validate()
+            PlatformTestUtil.dispatchAllEventsInIdeEventQueue()
+            controller = NativePresentationController(editor = editor, richPresentationEnabled = { true })
+            val inlay = editor.inlayModel.getBlockElementsInRange(0, document.textLength)
+                .single { it.renderer is NativeTableInlayRenderer }
+            val renderer = inlay.renderer as NativeTableInlayRenderer
+            inlay.update()
+            val narrowWidth = inlay.widthInPixels
+            assertEquals(chrome.gridWidth(renderer.columnWidths()), narrowWidth)
+            val narrowViewport = editor.scrollingModel.visibleArea.width
+            window.setSize(frameChrome + chrome.maximumColumnWidth * 2 + chrome.viewportInset * 2 + 1, window.height)
+            window.validate()
+            PlatformTestUtil.dispatchAllEventsInIdeEventQueue()
+            assertTrue(editor.scrollingModel.visibleArea.width > narrowViewport)
+            assertTrue(inlay.isValid)
+            assertTrue(inlay.widthInPixels > narrowWidth)
+            val currentChrome = NativePresentationLayoutPolicy(editor).tableChrome()
+            assertEquals(currentChrome.gridWidth(renderer.columnWidths()), inlay.widthInPixels)
+            assertEquals(renderer.columnWidths(), renderer.columnWidths(currentChrome, inlay.widthInPixels))
+            assertEquals(currentChrome.gridHeight(2), inlay.heightInPixels)
+            assertEquals(source, document.text)
+            assertEquals(stamp, document.modificationStamp)
+        } finally {
+            controller?.dispose()
+            window.contentPane.remove(editor.component)
+            window.dispose()
+            originalParent?.add(editor.component)
+            originalParent?.revalidate()
+        }
+        assertEquals(source, document.text)
+        assertEquals(stamp, document.modificationStamp)
     }
 
     fun testParserOwnedEmphasisStrongInlineCodeAndSimpleLinkBecomeSemanticCellRuns() {
