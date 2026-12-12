@@ -18,7 +18,7 @@
   },
   "dependencies": {
     "katex": "^0.19.1",
-    "mermaid": "12.4.0"
+    "mermaid": "12.4.1"
   },
   "overrides": {
     "mermaid": {
