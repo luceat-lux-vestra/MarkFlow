@@ -50,6 +50,7 @@ internal object NativeDifferentialPreviewE2EBridge {
     private var lastDetachedReferenceBrowser: JBCefBrowser? = null
     private var lastDetachedReferenceCefBrowser: CefBrowser? = null
     private var lastDetachedReferencePanelIdentity: Int? = null
+    private var lastDetachedReferenceVendorIdentity: String = ""
     // Exactly one diagnostic listener per live bundled Preview; removed before
     // that panel's normal disposal so successive iterations do not accumulate it.
     private data class ReferenceLoadTrace(
@@ -1960,6 +1961,16 @@ internal object NativeDifferentialPreviewE2EBridge {
             lastDetachedReferenceBrowser = browser
             lastDetachedReferenceCefBrowser = cefBrowser
             lastDetachedReferencePanelIdentity = System.identityHashCode(panel)
+            if (java.lang.Boolean.getBoolean("markflow.698.closeTrace")) {
+                // #698 correlate the exact captured browser with the vendor server
+                // journal. Capture before hide; no extra native call after disposal.
+                lastDetachedReferenceVendorIdentity = runCatching {
+                    val label = cefBrowser.toString()
+                    val remote = Regex("RemoteBrowser_[0-9]+").matchEntire(label)?.value
+                    "cef_native_identifier=" + cefBrowser.identifier + "\n" +
+                        "cef_remote_label=" + (remote ?: "UNAVAILABLE")
+                }.getOrDefault("cef_native_identifier=UNAVAILABLE\ncef_remote_label=UNAVAILABLE")
+            }
         }
         selected.setLayout(TextEditorWithPreview.Layout.SHOW_EDITOR)
         // Do not select the MarkFlow-owned provider yet. MarkdownPreviewFileEditor
@@ -2003,7 +2014,8 @@ internal object NativeDifferentialPreviewE2EBridge {
             "cef_is_closing=" + (cefBrowser?.isClosing ?: false),
             "cef_is_closed=" + nativeClosed,
             "native_close_complete=" + nativeClosed,
-        ).joinToString(separator = "\n", postfix = "\n")
+        ).joinToString(separator = "\n", postfix = "\n") +
+            lastDetachedReferenceVendorIdentity.takeIf { it.isNotEmpty() }?.let { "$it\n" }.orEmpty()
     }
 
     fun nativeShowing(editor: Editor): Boolean {
