@@ -26,7 +26,7 @@ Authority order is:
 
 The maintainer is responsible for:
 
-- enforcing the exact-final-HEAD merge gate;
+- enforcing native merge requirements and necessary local validation;
 - protecting repository/release credentials and branch rules;
 - maintaining CI/static-analysis integrity rather than merely green status;
 - triaging security reports;
@@ -37,17 +37,15 @@ The maintainer is responsible for:
 
 ## Merge governance
 
-The intended merge contract for `main` is pull-request-only, squash-only, linear history, no force-push/deletion, valid required checks, resolved review conversations, and no routine bypass. The live ruleset requires one GitHub Actions context, `Merge Gate`, with `strict_required_status_checks_policy: false`; base advancement alone does not require native strict freshness. Exact current-composition and semantic-interaction proof under [agent recovery](docs/engineering/agent-recovery.md) remains mandatory. The live ruleset and `.github/workflows/build.yml` own the required `Merge Gate` graph. Trusted Head validation evidence and Dependency submission PR validation must succeed. Build, Test, Inspect code, Verify plugin and Dependency Review must succeed on the current candidate. Cross-HEAD product evidence reuse is retired. Native Runtime Evidence and Starter Driver E2E must succeed when their trusted routes require them and be skipped when non-applicable under the existing gate. Do not interpret a skipped product check or historical evidence as current product runtime proof. Live repository/ruleset readback remains authoritative for observed enforcement.
-
-A review PASS belongs to one exact PR HEAD SHA. If HEAD changes, review again. Material `UNKNOWN`, `UNVERIFIED`, or insufficient evidence blocks the dependent decision; retain the actual evidence status. Merge only the reviewed `expected_head_sha`, then verify resulting `main` SHA/tree/signature and post-main checks before closing the linked Task.
+The intended merge contract for `main` is pull-request-only, squash-only, linear history, no force-push/deletion, valid required checks, resolved review conversations, and no routine bypass. The live ruleset requires `Merge Gate` with non-strict freshness. Build, Test, Verify plugin, Dependency Review and dependency submission validation remain applicable; Native Runtime Evidence and Starter Driver E2E follow the existing trusted routes. Full Qodana runs on the existing weekly/manual and release paths. Do not claim skipped work passed. Review substantive changes and unresolved defects; satisfy native rules and guard concurrent merges, without mandatory exact-HEAD/current-composition certificates or previous-run replay.
 
 Repository squash merges construct the squash commit title from the PR title and leave the squash commit body blank. PR title/body-only edits do not trigger product CI. A title containing GitHub Actions skip directives can suppress post-main push workflows; no standalone title checker is required. If a default-branch workflow is ever suppressed before a run exists, treat the original missing run as an audit anomaly rather than as PASS. Use an existing exact-SHA recovery path when supported. Dependency submission and Gradle cache seed are current-main publishers: dispatch on protected main to refresh current state; after main advances, this is not historical-SHA recovery. Preserve missing historical evidence as unverified; never represent the refresh as proof for that older SHA.
 
-A change of PR base branch is a composition change, not a text-only edit. Retargeting requires fresh applicable validation for the new composition through an ordinary source validation event before merge; the existing non-strict native ruleset does not independently enforce this operational requirement. Do not treat an old green check as proof of the new composition.
+A base advance alone does not require a branch update under loose checks. Resolve actual conflicts and known material interactions; use appropriate validation for retargeting.
 
-Documentation-only pull requests may skip heavy product validation only when trusted Head validation evidence classifies every changed path against the trusted base-revision allowlist. `Build`, `Test`, `Inspect code`, and `Verify plugin` still materialize as component jobs and must report `success`; unknown paths, non-documentation changes, rename/copy provenance outside the allowlist, changed-file metadata failures, or classifier uncertainty fall back to full validation. `Merge Gate` remains the sole live required context in either path.
+Documentation-only pull requests may skip heavy product validation only when trusted Head validation evidence classifies every changed path against the trusted base-revision allowlist. `Build`, `Test`, and `Verify plugin` still materialize as component jobs and must report `success`; unknown paths, non-documentation changes, rename/copy provenance outside the allowlist, changed-file metadata failures, or classifier uncertainty fall back to full validation. `Merge Gate` remains the sole live required context in either path.
 
-Workflow changes receive path-scoped actionlint, zizmor and direct CI tooling tests in Workflow checks. The live GitHub ruleset, security settings, and actual workflow definitions are authoritative; inspect relevant settings on change and at merge/release preflight rather than maintaining a duplicate scheduled audit system. Runtime architecture acceptance never follows from repository CI green alone.
+Workflow changes receive path-scoped actionlint, zizmor and direct CI tooling tests in Workflow checks. Third-party synthetic fixtures are optional local qualification on scanner changes; retain the local-call normalization negative control. The live GitHub ruleset, security settings, and actual workflow definitions are authoritative; inspect relevant settings on change and at merge/release preflight rather than maintaining a duplicate scheduled audit system. Runtime architecture acceptance never follows from repository CI green alone.
 
 ## Dependency update governance
 

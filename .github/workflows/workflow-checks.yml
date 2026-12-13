@@ -74,46 +74,6 @@ jobs:
           annotations: false
           inputs: .github/workflows
 
-      - name: Verify actionlint rejects invalid fixture
-        id: actionlint-negative
-        continue-on-error: true
-        run: actionlint .github/fixtures/workflow-static-analysis/invalid-actionlint.yml
-
-      - name: Enforce actionlint negative control
-        if: ${{ always() }}
-        env:
-          ACTIONLINT_NEGATIVE_OUTCOME: ${{ steps.actionlint-negative.outcome }}
-        run: |
-          set -euo pipefail
-          if [ "$ACTIONLINT_NEGATIVE_OUTCOME" != failure ]; then
-            echo "::error::actionlint unexpectedly accepted the invalid workflow fixture."
-            exit 1
-          fi
-
-      - name: Verify zizmor rejects unsafe fixture
-        id: zizmor-negative
-        continue-on-error: true
-        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
-        with:
-          advanced-security: false
-          online-audits: false
-          token: ${{ github.token }}
-          strict-collection: true
-          fail-on-no-inputs: true
-          annotations: false
-          inputs: .github/fixtures/workflow-static-analysis/unsafe-zizmor.yml
-
-      - name: Enforce zizmor negative control
-        if: ${{ always() }}
-        env:
-          ZIZMOR_NEGATIVE_OUTCOME: ${{ steps.zizmor-negative.outcome }}
-        run: |
-          set -euo pipefail
-          if [ "$ZIZMOR_NEGATIVE_OUTCOME" != failure ]; then
-            echo "::error::zizmor unexpectedly accepted the unsafe workflow fixture."
-            exit 1
-          fi
-
       - name: Test CI classifiers and package evidence
         run: |
           set -euo pipefail

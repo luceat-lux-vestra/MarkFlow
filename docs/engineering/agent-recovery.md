@@ -157,61 +157,15 @@ checkpoint is behind. Re-read authority first.
 
 A stale portfolio field never authorizes work. Independent repository owners reconcile their own work and evidence; no permission to change another owner follows from this policy.
 
-## Exact-HEAD and concurrent work
+## Current PR state and concurrent work
 
-Current PR HEAD is authoritative. Any HEAD movement invalidates prior HEAD-specific PASS as evidence approving the new HEAD. Cross-HEAD product evidence reuse is retired. Mandatory pre-merge branch-history cleanup and exact-current-composition review under AGENTS.md and development-process.md remain binding. Use guarded squash with the reviewed expected HEAD, PR_TITLE/BLANK semantics (no custom commit body), then verify merged tree, signature, applicable post-main evidence and linked issue/housekeeping.
-
-If another actor changes a branch, PR, base, issue ownership, or portfolio field, do not use last-write-wins reasoning. Reconcile ownership or fail closed.
-
-## Same-HEAD evidence after base advancement
-
-**Scope and precedence.** The live main ruleset currently declares `strict_required_status_checks_policy: false` and requires the GitHub Actions Merge Gate without forced base freshness. Fresh-read the live ruleset at merge time. This standard is fail-closed and does not bypass any live requirement. A passing old composition is not proof of the new composition; unchanged HEAD alone does not establish independence. Do not change the ruleset or workflow merely to reuse evidence.
-
-### Classify the movement first
-
-1. Fresh-read the owning Issue/checkpoint, PR HEAD SHA, base SHA, mergeability, required-check identities and conclusions, applicable repository rules, and relevant base/PR changes. Record old and new base SHAs and the unchanged PR HEAD.
-2. **PR HEAD moved:** do not reuse prior HEAD-specific CI/review evidence as proof for the new HEAD. Validate the new exact HEAD or equivalent proof only where the target explicitly permits it.
-3. **PR HEAD unchanged; base unchanged:** follow the ordinary exact-HEAD gates.
-4. **PR HEAD unchanged; base advanced:** assess whether existing evidence is scoped to that immutable HEAD, an old synthetic merge commit, or a specific old base/merge-result pair. Check semantic interaction and enforcement requirements below. No automatic branch update or rerun solely because the base SHA changed.
-5. **State incomplete or materially UNKNOWN:** do not authorize merge from the old evidence; refresh authoritative state and revalidate as required.
-
-### Conditions for reusing evidence
-
-Reuse prior CI evidence for merge judgment **only if every condition is demonstrated**, not merely assumed:
-
-- The current PR HEAD SHA is identical to the SHA that the successful, completed, required checks actually validated; no relevant HEAD movement or replacement occurred.
-- All currently required checks/reviews and their expected provenance are satisfied under the target repository's current rules. A passing check on a stale synthetic merge SHA is **not** automatically an exact-HEAD check, and HEAD-scoped success does not prove a new merge result.
-- GitHub's current mergeability is resolved and confirms no actual merge conflict; temporary `UNKNOWN`/pending computations may receive a bounded non-CI reconciliation read when needed; if unresolved, STOP rather than treating them as permanent conflict or permission to merge.
-- Review of the base delta against the PR delta establishes **no material semantic interaction** affecting the proof: source, tests, configuration, transitive dependencies, toolchain, generated artifacts, APIs, runtime behavior and other contracts are considered. Different filenames or a green badge alone are insufficient.
-- No policy or gate requires up-to-date branch state, fresh merge-result validation, a merge queue, or checks tied to the newly composed tree. The actual GitHub merge action must still pass all enforced rules at execution time.
-- The evidence being reused is appropriate for the precise claim: HEAD-only tests can support unchanged-HEAD claims, but prior `pull_request` synthetic-merge runs (including `refs/pull/*/merge`) may prove only the **old** base+HEAD composition. Do not relabel their result as proof of the new composition.
-
-If all conditions hold, the agent may use the existing evidence in its merge-ready assessment without mechanically updating/rebasing the branch or rerunning CI. This is **permission to consider evidence**, not permission to bypass mandatory checks or skip the recorded merge judgment and post-mutation read-back within the authorized final review/merge unit.
-
-### Mandatory revalidation triggers
-
-Revalidate the new HEAD and/or current synthetic merge result as required whenever:
-
-- PR HEAD changes, including branch update/rebase, conflict resolution, regeneration or a bot push;
-- base and PR touch overlapping source/config/generated files, or their semantics interact despite distinct paths;
-- manifest/lockfile/transitive dependency, feature graph, compiler/toolchain, workflow/build configuration, code generation, test fixture, API/protocol/schema/migration, or runtime-contract changes can affect the proof;
-- required evidence is merge-result/base-specific, stale or insufficient for the current composition;
-- branch protection/rulesets require latest-base validation, the required-check set changed, or the target uses a merge queue that must validate a queued merge group;
-- actual merge conflict exists, or material conflict/interaction/mergeability status remains `UNKNOWN` after authoritative refresh.
-
-Do not solve the last condition by asserting independence. Refresh, analyze, or fail closed; only update/rebase and run new CI as the target's policy and evidence require.
-
-### Illustrative cases (not automatic approvals)
-
-- **Independent documentation vs product change:** disjoint paths are only a starting point. Review whether changed policy affects the other PR's validation, review or release obligations; each owner reconciles its own exact composition and evidence.
-- **Dependency interaction:** base changes `Cargo.toml` while PR changes `Cargo.lock` (or another manifest/lockfile/transitive combination). Different paths do not establish independence; resolve the dependency graph and validate the new composition.
-- **Merge-result check:** an old successful synthetic merge SHA is not evidence that the newly composed tree passed. Obtain the current required merge-result/merge-queue proof before merge.
-
-### Required audit trail
-
-At the merge-judgment checkpoint, record: PR number; unchanged HEAD; old/new base SHAs; required-check SHA/event/provenance and outcome; mergeability; inspected base and PR deltas; semantic-independence rationale; target rules; any revalidation performed; and the resulting `REUSE`, `REVALIDATE`, or `BLOCKED_UNKNOWN` decision. Avoid claiming a policy exemption on the basis of missing information.
-
-Repository-local policy is authoritative for MarkFlow. Record exact adoption provenance; parent EG #26 is coordination only, not execution authority.
+Use live GitHub mergeability, required checks and local product gates. Guard
+branch mutations and merges against concurrent changes. A base advance alone
+is not a reason to update a branch or rerun checks under loose rules.
+Known material interactions, conflicts and stronger live requirements need
+appropriate validation. No separate composition certificate, historical check
+replay or mandatory merge-judgment dossier. Prior results describe what
+actually ran, not new executions. Retain actual release-source/artifact identity.
 
 ## Completion and privacy
 

@@ -34,21 +34,14 @@ A change is done only when:
 - security/compatibility implications have been addressed;
 - stale code, flags, shims, and comments introduced or obsoleted by the change are removed;
 - documentation/evidence matches implementation;
-- required CI checks pass on the exact final HEAD;
-- strict final-HEAD review passes.
+- applicable native CI checks pass;
+- substantive review and required approvals are satisfied.
 
 Agent completion, a green CI icon, or a successful happy-path demo is not definition-of-done evidence by itself.
 
 ## Review and merge
 
-**Required order; GitHub Squash Merge is not a substitute for branch-history cleanup:**
-
-1. Inspect the work-branch commit log from current merge-base through HEAD and review the full change set. Consolidate/remove temporary experiments, checkpoint, fixup and superseded commits, without rewriting protected/merged `main`. If the history is already clean, explicitly record the inspection and reason no rewrite is necessary.
-2. Verify the final branch HEAD after cleanup. A history rewrite changes the proof identity: rerun affected checks, runtime evidence when relevant, and strict code review on that **exact new SHA**. Review conversations and required checks must be satisfied for that SHA.
-3. Fresh-read `main`, merge-base, live ruleset, PR HEAD and unresolved reviews immediately before merge. Do not promote `UNKNOWN`, `UNVERIFIED` or insufficient evidence to PASS.
-4. Squash-merge only with `expected_head_sha` pinned to the exact reviewed HEAD; never treat Squash Merge itself as fulfillment of step 1.
-
-Review PASS belongs only to the exact final PR HEAD. Any subsequent SHA change invalidates it.
+Review relevant changes and unresolved defects, check current native mergeability and required checks, and squash with a guarded current HEAD. No mandatory history rewrite, composition certificate or full-review repeat. Revalidate material changes or conflicts and never bypass live rules.
 
 After merge verify:
 

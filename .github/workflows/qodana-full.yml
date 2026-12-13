@@ -1,9 +1,8 @@
 # Trusted full Qodana analysis for protected-main source identities.
 # Owner: MarkFlow #457 / R2A #104.
 #
-# Stage A only: this workflow adds recurring/manual exact-SHA full-scan evidence.
-# Existing PR-time Build / Inspect code authority remains unchanged until later
-# release-preflight and fail-closed classifier stages are independently proven.
+# Full Qodana runs here on the existing weekly/manual cadence and release
+# preflight, not on every PR. Retain full SARIF and publication integrity.
 
 name: Qodana Full Scan
 run-name: Qodana source ${{ inputs.candidate_sha || github.sha }}
