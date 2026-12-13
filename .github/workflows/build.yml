@@ -39,20 +39,74 @@ jobs:
       run_native: ${{ steps.evidence-scope.outputs.run_native }}
       run_starter: ${{ steps.evidence-scope.outputs.run_starter }}
     steps:
-      - name: Head validation anchor
-        run: echo "This run is authoritative validation for the exact head."
+      - name: Fetch PR change range
+        id: range-checkout
+        if: ${{ github.event_name == 'pull_request' }}
+        continue-on-error: true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Read changed files once
+        id: range
+        env:
+          CHECKOUT_OUTCOME: ${{ steps.range-checkout.outcome }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MERGE_SHA: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          count=0
+          merge_base=
+          file="$RUNNER_TEMP/markflow-pr-files.tsv"
+          if [ "$CHECKOUT_OUTCOME" = success ] &&
+             [ "$(git rev-parse HEAD)" = "$MERGE_SHA" ] &&
+             [ "$(git show -s --format=%P HEAD)" = "$BASE_SHA $HEAD_SHA" ] &&
+             merge_base="$(git merge-base --all "$BASE_SHA" "$HEAD_SHA")" &&
+             [[ "$merge_base" =~ ^[0-9a-f]{40}$ ]]; then
+            if python3 -I - "$merge_base" "$HEAD_SHA" "$file" <<'PY'
+          import pathlib
+          import subprocess
+          import sys
+
+          raw = subprocess.check_output([
+              "git", "diff", "--name-status", "-z", "--no-renames",
+              sys.argv[1], sys.argv[2], "--",
+          ])
+          fields = raw.split(b"\x00")
+          if fields[-1] != b"" or (len(fields) - 1) % 2:
+              raise SystemExit("Malformed changed-file range")
+          status_names = {b"A": "added", b"M": "modified", b"D": "removed"}
+          rows = []
+          for status, name in zip(fields[:-1:2], fields[1:-1:2]):
+              path = name.decode("utf-8")
+              if (status not in status_names or not path
+                      or any(ord(c) < 32 or ord(c) == 127 for c in path)
+                      or len(path.splitlines()) != 1 or "\\" in path):
+                  raise SystemExit("Unsupported changed-file path or status")
+              rows.append(f"{status_names[status]}\t{path}\t\n")
+          pathlib.Path(sys.argv[3]).write_text("".join(rows), encoding="utf-8")
+          PY
+            then
+              count="$(wc -l < "$file" | tr -d '[:space:]')"
+            fi
+          fi
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+          echo "merge_base=$merge_base" >> "$GITHUB_OUTPUT"
 
       - name: Classify changed files
         id: change-scope
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_ACTOR: ${{ github.event.pull_request.user.login }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          EXPECTED_COUNT: ${{ github.event.pull_request.changed_files }}
+          EXPECTED_COUNT: ${{ steps.range.outputs.count }}
+          MERGE_BASE: ${{ steps.range.outputs.merge_base }}
         run: |
           set -uo pipefail
           docs_only=false
@@ -62,9 +116,7 @@ jobs:
 
           fetch_content() {
             local ref="$1" path="$2" output="$3"
-            gh api -H 'Accept: application/vnd.github+json' \
-              "repos/$GITHUB_REPOSITORY/contents/$path?ref=$ref" \
-              --jq '.content' | tr -d '\n' | base64 --decode > "$output"
+            git show "$ref:$path" > "$output"
           }
 
           if [ "$EVENT_NAME" != "pull_request" ]; then
@@ -75,13 +127,11 @@ jobs:
             tmp="$(mktemp -d)"
             trap 'rm -rf "$tmp"' EXIT
 
-            if ! gh api --paginate -H 'Accept: application/vnd.github+json' \
-              "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files?per_page=100" \
-              --jq '.[] | [.status, .filename, (.previous_filename // "")] | @tsv' > "$tmp/files"; then
-              echo "::warning::Changed-file API read failed; using full validation."
+            if ! cp "$RUNNER_TEMP/markflow-pr-files.tsv" "$tmp/files"; then
+              echo "::warning::Changed-file range unavailable; using full validation."
             else
               if fetch_content "$BASE_SHA" ".github/scripts/docs-only-scope.py" "$tmp/docs-classifier.py"; then
-                result="$(python3 "$tmp/docs-classifier.py" --expected-count "$EXPECTED_COUNT" < "$tmp/files" 2>"$tmp/docs.err")"
+                result="$(python3 -I "$tmp/docs-classifier.py" --expected-count "$EXPECTED_COUNT" < "$tmp/files" 2>"$tmp/docs.err")"
                 status=$?
                 if [ "$status" -eq 0 ] && { [ "$result" = "true" ] || [ "$result" = "false" ]; }; then
                   docs_only="$result"
@@ -114,9 +164,9 @@ jobs:
 
                 if [ "$npm_only" = true ]; then
                   for spec in \
-                    "$BASE_SHA:webview/package.json:base-package.json" \
+                    "$MERGE_BASE:webview/package.json:base-package.json" \
                     "$HEAD_SHA:webview/package.json:head-package.json" \
-                    "$BASE_SHA:webview/package-lock.json:base-package-lock.json" \
+                    "$MERGE_BASE:webview/package-lock.json:base-package-lock.json" \
                     "$HEAD_SHA:webview/package-lock.json:head-package-lock.json"; do
                     ref="${spec%%:*}"
                     rest="${spec#*:}"
@@ -134,7 +184,7 @@ jobs:
                     dep_args+=(--head-package-lock "$tmp/head-package-lock.json")
                   fi
                 elif [ "$gradle_catalog_only" = true ]; then
-                  if fetch_content "$BASE_SHA" "gradle/libs.versions.toml" "$tmp/base-catalog.toml" && \
+                  if fetch_content "$MERGE_BASE" "gradle/libs.versions.toml" "$tmp/base-catalog.toml" && \
                      fetch_content "$HEAD_SHA" "gradle/libs.versions.toml" "$tmp/head-catalog.toml"; then
                     dep_args+=(--base-gradle-catalog "$tmp/base-catalog.toml")
                     dep_args+=(--head-gradle-catalog "$tmp/head-catalog.toml")
@@ -144,7 +194,7 @@ jobs:
                 fi
 
                 if [ "$dep_inputs_ok" = true ] && \
-                   python3 "$tmp/dependency-classifier.py" "${dep_args[@]}" < "$tmp/files" > "$tmp/dependency.out" 2>"$tmp/dependency.err"; then
+                   python3 -I "$tmp/dependency-classifier.py" "${dep_args[@]}" < "$tmp/files" > "$tmp/dependency.out" 2>"$tmp/dependency.err"; then
                   mapfile -t dep_lines < "$tmp/dependency.out"
                   fast_line="${dep_lines[0]:-}"
                   ecosystem_line="${dep_lines[1]:-}"
@@ -171,7 +221,7 @@ jobs:
                   cat "$tmp/dependency.err" >&2 2>/dev/null || true
                 fi
               else
-                echo "::warning::Trusted dependency classifier unavailable or self-test failed; using full validation."
+                echo "::warning::Trusted dependency classifier unavailable; using full validation."
               fi
 
             fi
@@ -196,11 +246,9 @@ jobs:
         id: evidence-scope
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          EXPECTED_COUNT: ${{ github.event.pull_request.changed_files }}
+          EXPECTED_COUNT: ${{ steps.range.outputs.count }}
           DEPENDENCY_FAST_LANE: ${{ steps.change-scope.outputs.dependency_fast_lane }}
         run: |
           set -uo pipefail
@@ -215,16 +263,10 @@ jobs:
             trap 'rm -rf "$tmp"' EXIT
             if ! [[ "$EXPECTED_COUNT" =~ ^[1-9][0-9]*$ ]]; then
               echo "::warning::Unknown changed-file count; schedule both proofs."
-            elif ! gh api -H 'Accept: application/vnd.github+json' \
-              "repos/$GITHUB_REPOSITORY/contents/.github/scripts/pr-ci-evidence-scope.py?ref=$BASE_SHA" \
-              --jq '.content' | tr -d '\n' | base64 --decode > "$tmp/router.py"; then
+            elif ! git show "$BASE_SHA:.github/scripts/pr-ci-evidence-scope.py" > "$tmp/router.py"; then
               echo "::warning::Trusted router unavailable; schedule both proofs."
-            elif ! gh api --paginate -H 'Accept: application/vnd.github+json' \
-              "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files?per_page=100" \
-              --jq '.[] | [.status, .filename, (.previous_filename // "")] | @tsv' > "$tmp/files"; then
-              echo "::warning::PR files API unavailable; schedule both proofs."
-            elif python3 "$tmp/router.py" --expected-count "$EXPECTED_COUNT" \
-              < "$tmp/files" > "$tmp/routes" && \
+            elif python3 -I "$tmp/router.py" --expected-count "$EXPECTED_COUNT" \
+              < "$RUNNER_TEMP/markflow-pr-files.tsv" > "$tmp/routes" && \
               [ "$(wc -l < "$tmp/routes")" -eq 2 ]; then
               native_line="$(grep -E '^run_native=(true|false)$' "$tmp/routes" || true)"
               starter_line="$(grep -E '^run_starter=(true|false)$' "$tmp/routes" || true)"

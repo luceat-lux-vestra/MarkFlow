@@ -84,13 +84,10 @@ Details / results:
 - [ ] Tests/evidence cover changed success, failure, recovery, lifecycle, compatibility, edge and adversarial contracts.
 - [ ] Documentation/issues match the accepted target and actual implementation state.
 - [ ] No unrelated dead code, workaround, compatibility shim or generated artifact is included.
-- [ ] **Pre-merge branch-history cleanup completed:** inspected merge-base..HEAD commit log and final diff, consolidated/dropped temporary experiments, checkpoints, fixups and superseded commits; or documented why already clean. GitHub Squash Merge does not count as this step.
-- [ ] Any rewritten HEAD received fresh exact-SHA CI, applicable real-runtime validation, review and unresolved-thread reconciliation.
+- [ ] Material follow-up changes reviewed and relevant validation completed.
 
 ## Final merge gate
 
-A green CI result is necessary but **not sufficient**. `UNKNOWN`, `UNVERIFIED`, and insufficient evidence are FAIL.
+A green CI result is necessary but not sufficient. Material unknowns block the dependent decision; do not label unexecuted tests as failed or passed.
 
-Before merge, review the exact final PR HEAD plus fresh `main`, merge-base, live ruleset, required checks and unresolved threads. Any HEAD movement invalidates a prior PASS.
-
-Squash merge only with the reviewed `expected_head_sha`, then verify merged `main` SHA/tree/signature and post-main checks before closing the linked Task. Release/publication is a separate explicit gate.
+Satisfy native required checks, applicable product validation and substantive review; resolve required conversations. Squash with a guarded current HEAD and verify the result. Release/publication remains separate.

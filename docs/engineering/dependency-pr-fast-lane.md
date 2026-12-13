@@ -92,11 +92,10 @@ lane; the classifier itself does not gain a per-dependency whitelist.
 
 The workflow must:
 
-1. enumerate changed files from GitHub with rename/copy provenance;
-2. load the classifier from the exact trusted PR base SHA;
-3. bind classification to GitHub's PR author, base SHA, head SHA, and changed
-   file count;
-4. fetch base/head dependency metadata directly from GitHub;
+1. compute one Git change range from the event merge-base to PR HEAD; represent renames as removals/additions;
+2. load classifiers from the trusted event base SHA;
+3. share that immutable range and its record count with all scope decisions; use GitHub's PR author for the dependency fast lane;
+4. read merge-base/head dependency metadata from the same Git objects;
 5. validate output shape; classifier self-tests run in workflow checks on changes;
 6. fail closed to full CI on any unavailable/malformed input.
 

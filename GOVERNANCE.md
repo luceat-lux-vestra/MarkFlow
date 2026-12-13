@@ -43,13 +43,13 @@ Repository squash merges construct the squash commit title from the PR title and
 
 A base advance alone does not require a branch update under loose checks. Resolve actual conflicts and known material interactions; use appropriate validation for retargeting.
 
-Documentation-only pull requests may skip heavy product validation only when trusted Head validation evidence classifies every changed path against the trusted base-revision allowlist. `Build`, `Test`, and `Verify plugin` still materialize as component jobs and must report `success`; unknown paths, non-documentation changes, rename/copy provenance outside the allowlist, changed-file metadata failures, or classifier uncertainty fall back to full validation. `Merge Gate` remains the sole live required context in either path.
+Documentation-only pull requests may skip heavy product validation only when trusted Head validation evidence classifies every changed path against the trusted base-revision allowlist. `Build`, `Test`, and `Verify plugin` still materialize as component jobs and must report `success`; unknown paths, non-documentation changes, rename/copy provenance outside the allowlist, unavailable Git change ranges or classifier uncertainty fall back to full validation. `Merge Gate` remains the sole live required context in either path.
 
 Workflow changes receive path-scoped actionlint, zizmor and direct CI tooling tests in Workflow checks. Third-party synthetic fixtures are optional local qualification on scanner changes; retain the local-call normalization negative control. The live GitHub ruleset, security settings, and actual workflow definitions are authoritative; inspect relevant settings on change and at merge/release preflight rather than maintaining a duplicate scheduled audit system. Runtime architecture acceptance never follows from repository CI green alone.
 
 ## Dependency update governance
 
-Dependabot is a discovery and maintenance mechanism, not authority to merge a dependency change. Dependency pull requests never auto-merge and remain subject to the same exact-final-HEAD proof obligation as maintainer-authored changes.
+Dependabot is a discovery and maintenance mechanism, not authority to merge a dependency change. Dependency pull requests never auto-merge. They satisfy native required checks and the applicable local validation/review route, without blanket exact-HEAD proof requirements.
 
 - Security updates remain independent from routine version-update grouping unless a separately reviewed security-grouping policy explicitly says otherwise.
 - Major updates remain individually visible as migration signals; do not blanket-ignore them merely to reduce notification volume.

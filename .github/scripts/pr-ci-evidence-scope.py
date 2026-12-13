@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Classify specialist PR evidence from a complete GitHub PR-files API TSV.
+"""Classify specialist PR evidence from a complete changed-file TSV.
 The caller must fetch this script at the *trusted base SHA*. Any ambiguous
 data returns both=true (fail closed to executing all specialized proofs).
 """
