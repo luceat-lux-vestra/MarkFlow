@@ -41,6 +41,7 @@ jobs:
     steps:
       - name: Fetch PR change range
         id: range-checkout
+        timeout-minutes: 5
         if: ${{ github.event_name == 'pull_request' }}
         continue-on-error: true
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -51,6 +52,7 @@ jobs:
 
       - name: Read changed files once
         id: range
+        if: ${{ !cancelled() }}
         env:
           CHECKOUT_OUTCOME: ${{ steps.range-checkout.outcome }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -73,21 +75,39 @@ jobs:
           import sys
 
           raw = subprocess.check_output([
-              "git", "diff", "--name-status", "-z", "--no-renames",
+              "git", "diff", "--name-status", "-z", "--find-renames",
+              "--find-copies", "--find-copies-harder", "-l0",
               sys.argv[1], sys.argv[2], "--",
-          ])
+          ], timeout=90)
           fields = raw.split(b"\x00")
-          if fields[-1] != b"" or (len(fields) - 1) % 2:
+          if fields.pop() != b"":
               raise SystemExit("Malformed changed-file range")
           status_names = {b"A": "added", b"M": "modified", b"D": "removed"}
-          rows = []
-          for status, name in zip(fields[:-1:2], fields[1:-1:2]):
+
+          def safe_name(name):
               path = name.decode("utf-8")
-              if (status not in status_names or not path
-                      or any(ord(c) < 32 or ord(c) == 127 for c in path)
+              if (not path or any(ord(c) < 32 or ord(c) == 127 for c in path)
                       or path.splitlines() != [path] or "\\" in path):
-                  raise SystemExit("Unsupported changed-file path or status")
-              rows.append(f"{status_names[status]}\t{path}\t\n")
+                  raise SystemExit("Unsupported changed-file path")
+              return path
+
+          rows = []
+          pos = 0
+          while pos < len(fields):
+              status = fields[pos]
+              pos += 1
+              if status in status_names and pos < len(fields):
+                  path = safe_name(fields[pos])
+                  pos += 1
+                  rows.append(f"{status_names[status]}\t{path}\t\n")
+              elif (status[:1] in (b"R", b"C") and status[1:].isdigit()
+                      and 0 <= int(status[1:]) <= 100 and pos + 1 < len(fields)):
+                  previous, path = map(safe_name, fields[pos:pos + 2])
+                  pos += 2
+                  kind = "renamed" if status[:1] == b"R" else "copied"
+                  rows.append(f"{kind}\t{path}\t{previous}\n")
+              else:
+                  raise SystemExit("Unsupported changed-file status or arity")
           pathlib.Path(sys.argv[3]).write_text("".join(rows), encoding="utf-8")
           PY
             then
@@ -106,6 +126,7 @@ jobs:
           PR_ACTOR: ${{ github.event.pull_request.user.login }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MERGE_SHA: ${{ github.sha }}
           EXPECTED_COUNT: ${{ steps.range.outputs.count }}
           MERGE_BASE: ${{ steps.range.outputs.merge_base }}
         run: |
@@ -186,7 +207,11 @@ jobs:
                   fi
                 elif [ "$gradle_catalog_only" = true ]; then
                   if fetch_content "$MERGE_BASE" "gradle/libs.versions.toml" "$tmp/base-catalog.toml" && \
-                     fetch_content "$HEAD_SHA" "gradle/libs.versions.toml" "$tmp/head-catalog.toml"; then
+                     fetch_content "$HEAD_SHA" "gradle/libs.versions.toml" "$tmp/head-catalog.toml" && \
+                     fetch_content "$BASE_SHA" "gradle/libs.versions.toml" "$tmp/target-catalog.toml" && \
+                     fetch_content "$MERGE_SHA" "gradle/libs.versions.toml" "$tmp/merged-catalog.toml" && \
+                     cmp -s "$tmp/base-catalog.toml" "$tmp/target-catalog.toml" && \
+                     cmp -s "$tmp/head-catalog.toml" "$tmp/merged-catalog.toml"; then
                     dep_args+=(--base-gradle-catalog "$tmp/base-catalog.toml")
                     dep_args+=(--head-gradle-catalog "$tmp/head-catalog.toml")
                   else
