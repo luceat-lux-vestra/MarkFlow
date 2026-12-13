@@ -85,7 +85,7 @@ jobs:
               path = name.decode("utf-8")
               if (status not in status_names or not path
                       or any(ord(c) < 32 or ord(c) == 127 for c in path)
-                      or len(path.splitlines()) != 1 or "\\" in path):
+                      or path.splitlines() != [path] or "\\" in path):
                   raise SystemExit("Unsupported changed-file path or status")
               rows.append(f"{status_names[status]}\t{path}\t\n")
           pathlib.Path(sys.argv[3]).write_text("".join(rows), encoding="utf-8")
@@ -94,6 +94,7 @@ jobs:
               count="$(wc -l < "$file" | tr -d '[:space:]')"
             fi
           fi
+          if [ "$count" = 0 ]; then merge_base=; fi
           echo "count=$count" >> "$GITHUB_OUTPUT"
           echo "merge_base=$merge_base" >> "$GITHUB_OUTPUT"
 
