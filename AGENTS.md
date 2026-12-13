@@ -26,7 +26,7 @@ Trusted CodeQL `init` / `analyze` pin changes are pre-merge exercised inside the
 
 Use GitHub native required checks and mergeability. Review substantive changes and unresolved defects; incremental review is sufficient for small follow-ups. Do not force history rewrites, whole-suite reruns, full reviews or composition certificates merely because a SHA or base changed. Squash with the current guarded head and verify the result; never bypass live rules. Material unknowns affecting correctness or security block the dependent decision.
 
-Optimize PR feedback and aggregate runner work with native cache/concurrency, simpler checks and real bottleneck reduction. Keep required product/host proof where applicable; full Qodana runs through the existing scheduled/manual/release workflow. Do not replay earlier PR CI or poll for prior results.
+Optimize PR feedback and aggregate runner work with native cache/concurrency, simpler checks and real bottleneck reduction. Keep required product/host proof where applicable. Qodana source inspection is required for non-draft PRs except changes classified as documentation-only by the trusted base; unknown scope and dependency or scanner changes require inspection. Full protected-main Qodana evidence remains on the existing scheduled/manual/release path; PR artifacts never substitute for release evidence. Do not replay earlier PR CI or poll for prior results.
 
 ## Accepted architecture contracts
 
