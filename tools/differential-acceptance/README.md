@@ -208,7 +208,17 @@ unsaved state are unchanged, reopen the bundled Preview at the same source
 line, recompute its real bounds, and require a genuine nonblank paint. The
 first wait is 20 seconds and the single recovery wait is 60 seconds. A second
 blank result remains a hard failure. Ordinary bounded PR capture keeps its
-existing single 60-second wait and is unchanged.
+existing single 60-second wait, without recovery.
+
+The source-anchored bundled Preview capture also requires the same read-only
+source ownership proof as full acceptance before treating a nonblank raster as
+ready. A notification over an empty Preview is not source evidence. The
+selected anchor or exact-range probe must identify the intended connected
+source target; explicit scrolling and the existing pre/post-screenshot
+visibility checks remain mandatory. #497 ownership diagnostics remain
+evidence-only, and the controlled provider's separate browser/source barrier
+is unchanged. This does not establish the cause of a missing JCEF document or
+promote bounded capture to full acceptance.
 
 ## Stage E24 — bounded cohort Starter lifetime margin
 

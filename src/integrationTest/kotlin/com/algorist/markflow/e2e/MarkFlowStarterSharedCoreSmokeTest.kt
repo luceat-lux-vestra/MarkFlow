@@ -30,6 +30,7 @@ class MarkFlowStarterSharedCoreSmokeTest {
 
     @Test
     fun threeCoreSmokeProofsShareOneIdeAcrossDistinctProjects() {
+        checkMarkdownSaveEvidenceControls()
         val claims = listOf(
             Claim("thematic-break", "THEMATIC-BREAKS.md", MarkFlowStarterSmokeTest()::proveThematicBreakInOpenProject),
             Claim("production-persistence", "README.md", MarkFlowStarterSmokeTest()::provePersistenceInOpenProject),

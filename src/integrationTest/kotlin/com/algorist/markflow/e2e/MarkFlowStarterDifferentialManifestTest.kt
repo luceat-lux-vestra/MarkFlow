@@ -1573,12 +1573,14 @@ class MarkFlowStarterDifferentialManifestTest {
                                 }
                                 return visible
                             }
-                            // Only reviewed full acceptance adds this read-only readiness
-                            // boundary. Reuse exactly the ownership route selected below;
-                            // the target need not yet be visible because the explicit
-                            // source scroll and pre/post-capture checks remain mandatory.
+                            // Source-anchored capture and full acceptance share the same
+                            // read-only readiness boundary. The #497 diagnostic intentionally
+                            // records unresolved ownership, so it must not require an owner.
+                            // Explicit scroll and pre/post-capture checks remain mandatory.
                             val firstPaintSourceProof: Pair<String, Set<String>>? =
-                                if (contract != "acceptance") null else {
+                                if (!requiresReferenceFirstPaintSourceProof(
+                                        contract, sourceOwnershipDiagnostic
+                                    )) null else {
                                     val target = entry.sourceTarget
                                     if (target != null && useSourceRangeProbeForCase(
                                             contract, entry.id, explicitCaseIds, sourceRangeCaptureDiagnostic
@@ -1619,7 +1621,7 @@ class MarkFlowStarterDifferentialManifestTest {
                                     dest.resolve("reference-first-paint-dom.txt"),
                                     evidence + "\n", StandardCharsets.UTF_8
                                 )
-                                return referencePaintSourceProofMatches(evidence, proof.second)
+                                return referenceFirstPaintReady(firstPaintRasterVisible, evidence, proof.second)
                             }
                             if (contract == "acceptance") {
                                 // FULL_CORPUS_REFERENCE_BLANK_RECOVERY_ONCE:
@@ -1822,7 +1824,7 @@ class MarkFlowStarterDifferentialManifestTest {
                                 waitFor(
                                     message = "Bundled JCEF paints nonblank source: " + entry.id,
                                     timeout = 60.seconds,
-                                    getter = ::captureReferencePaint,
+                                    getter = ::captureReviewedReferenceFirstPaint,
                                     checker = { it }
                                 )
                             }
@@ -3123,6 +3125,15 @@ class MarkFlowStarterDifferentialManifestTest {
         return decisions
     }
 
+    private fun requiresReferenceFirstPaintSourceProof(
+        contract: String, sourceOwnershipDiagnostic: Boolean,
+    ): Boolean = contract == "acceptance" ||
+        (contract == "capture" && !sourceOwnershipDiagnostic)
+
+    private fun referenceFirstPaintReady(
+        rasterVisible: Boolean, evidence: String, required: Set<String>,
+    ): Boolean = rasterVisible && referencePaintSourceProofMatches(evidence, required)
+
     // A nonblank OS raster can be a notification painted over an empty
     // bundled Preview. Source readiness is independent of pixel occupancy.
     private fun referencePaintSourceProofMatches(
@@ -3145,7 +3156,30 @@ class MarkFlowStarterDifferentialManifestTest {
             "negative_controls=true",
         )
         val valid = required.joinToString("\n")
-        return referencePaintSourceProofMatches(valid + "\ntarget_visible=false", required) &&
+        // Reproduce a nonblank raster containing only an IDE notification.
+        // The pixel predicate alone admits it, but missing source DOM must not.
+        val notificationOnly = BufferedImage(1000, 600, BufferedImage.TYPE_INT_RGB)
+        val graphics = notificationOnly.createGraphics()
+        try {
+            graphics.color = java.awt.Color.WHITE
+            graphics.fillRect(0, 0, notificationOnly.width, notificationOnly.height)
+            graphics.color = java.awt.Color.DARK_GRAY
+            graphics.fillRect(700, 30, 250, 120)
+        } finally {
+            graphics.dispose()
+        }
+        val visible = MarkFlowStarterDifferentialPreviewSmokeTest()
+            .referenceHasVisibleContent(notificationOnly)
+        val missing = "FAIL: no md-src-pos element contains source offset=4870"
+        return requiresReferenceFirstPaintSourceProof("capture", false) &&
+            requiresReferenceFirstPaintSourceProof("acceptance", false) &&
+            !requiresReferenceFirstPaintSourceProof("capture", true) &&
+            !requiresReferenceFirstPaintSourceProof("controlled-capture", false) &&
+            visible &&
+            !referenceFirstPaintReady(visible, missing, required) &&
+            !referenceFirstPaintReady(false, valid, required) &&
+            referenceFirstPaintReady(true, valid + "\ntarget_visible=false", required) &&
+            referencePaintSourceProofMatches(valid + "\ntarget_visible=false", required) &&
             !referencePaintSourceProofMatches(
                 "FAIL: no md-src-pos element contains source offset=4870", required
             ) &&

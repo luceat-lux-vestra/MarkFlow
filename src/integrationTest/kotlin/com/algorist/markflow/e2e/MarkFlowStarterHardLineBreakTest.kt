@@ -140,7 +140,7 @@ class MarkFlowStarterHardLineBreakTest {
             "untouched two-space hard break lost its exact marker projection"
         }
 
-        markFlow.save(editor)
+        markFlow.save(editor, fixturePath, editedSource)
         val expectedBytes = editedSource.toByteArray(StandardCharsets.UTF_8)
         val persistedBytes = Files.readAllBytes(fixturePath)
         check(persistedBytes.contentEquals(expectedBytes)) {
