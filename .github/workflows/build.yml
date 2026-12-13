@@ -6,7 +6,7 @@
 name: Build
 on:
   pull_request:
-    types: [opened, synchronize, reopened, edited, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
     inputs:
       target_sha:
@@ -20,7 +20,7 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ inputs.target_sha || github.event.pull_request.number || github.ref }}-${{ github.event_name == 'pull_request' && github.event.action == 'edited' && 'metadata' || 'validation' }}
+  group: ${{ github.workflow }}-${{ inputs.target_sha || github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -31,220 +31,23 @@ jobs:
   headEvidence:
     name: Head validation evidence
     runs-on: ubuntu-26.04-arm
-    # Metadata-only replays may begin while the canonical exact-head validation is still running.
-    # The mandatory Test workload now has a 50-minute budget (Gradle check alone took 29m29s).
-    # Allow the metadata-only waiter to outlive full canonical evidence without increasing
-    # GitHub API polling frequency; unknown/incomplete canonical evidence still fails closed.
-    timeout-minutes: 65
+    timeout-minutes: 15
     outputs:
       docs_only: ${{ steps.change-scope.outputs.docs_only }}
       dependency_fast_lane: ${{ steps.change-scope.outputs.dependency_fast_lane }}
       dependency_ecosystem: ${{ steps.change-scope.outputs.dependency_ecosystem }}
-      qodana_shadow_required: ${{ steps.change-scope.outputs.qodana_shadow_required }}
-      qodana_shadow_reason: ${{ steps.change-scope.outputs.qodana_shadow_reason }}
-      qodana_shadow_changed_count: ${{ steps.change-scope.outputs.qodana_shadow_changed_count }}
-      qodana_shadow_classifier_source: ${{ steps.change-scope.outputs.qodana_shadow_classifier_source }}
-      qodana_shadow_candidate: ${{ steps.change-scope.outputs.qodana_shadow_candidate }}
-      qodana_shadow_candidate_family: ${{ steps.change-scope.outputs.qodana_shadow_candidate_family }}
-      qodana_shadow_candidate_reason: ${{ steps.change-scope.outputs.qodana_shadow_candidate_reason }}
-      qodana_shadow_candidate_changed_count: ${{ steps.change-scope.outputs.qodana_shadow_candidate_changed_count }}
       run_native: ${{ steps.evidence-scope.outputs.run_native }}
       run_starter: ${{ steps.evidence-scope.outputs.run_starter }}
-      reuse_product_evidence: ${{ steps.replacement-evidence.outputs.reuse_product_evidence }}
-      prior_head_sha: ${{ steps.replacement-evidence.outputs.prior_head_sha }}
-      prior_run_id: ${{ steps.replacement-evidence.outputs.prior_run_id }}
     steps:
       - name: Head validation anchor
-        if: ${{ github.event_name != 'pull_request' || github.event.action != 'edited' }}
-        run: echo "This run is authoritative validation for the exact head rather than a metadata-only replay."
+        run: echo "This run is authoritative validation for the exact head."
 
-      - name: Product identity PR-${{ github.event.pull_request.number }} BR-${{ github.event.pull_request.base.ref }} BASE-${{ github.event.pull_request.base.sha }} HEAD-${{ github.event.pull_request.head.sha }} MERGE-${{ github.sha }} REPOS-${{ github.event.pull_request.base.repo.id }}-${{ github.event.pull_request.head.repo.id }} DRAFT-${{ github.event.pull_request.draft }} ACTION-${{ github.event.action }} ATTEMPT-${{ github.run_attempt }}
-        if: ${{ github.event_name == 'pull_request' && github.event.action != 'edited' }}
-        run: echo "Canonical product composition identity recorded."
-
-      - name: Reuse exact-SHA head validation
-        if: ${{ github.event_name == 'pull_request' && github.event.action == 'edited' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          set -euo pipefail
-          for _ in $(seq 1 240); do
-            runs="$(gh api -H 'Accept: application/vnd.github+json' "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/runs?event=pull_request&head_sha=$EXPECTED_SHA&per_page=100")"
-            canonical_pending=false
-            while IFS= read -r run_id; do
-              [ -n "$run_id" ] || continue
-              [ "$run_id" != "$GITHUB_RUN_ID" ] || continue
-
-              jobs="$(gh api -H 'Accept: application/vnd.github+json' "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs?filter=latest&per_page=100")"
-              anchor_count="$(jq '[.jobs[]
-                | select(.name == "Head validation evidence")
-                | .steps[]?
-                | select(.name == "Head validation anchor" and .conclusion == "success")] | length' <<<"$jobs")"
-              [ "$anchor_count" = "1" ] || continue
-
-              status="$(jq -r --arg id "$run_id" '.workflow_runs[] | select((.id | tostring) == $id) | .status' <<<"$runs")"
-              if [ "$status" != "completed" ]; then
-                canonical_pending=true
-                echo "Canonical exact-SHA validation run $run_id is status=$status; waiting for completion."
-                break
-              fi
-
-              conclusion="$(jq -r --arg id "$run_id" '.workflow_runs[] | select((.id | tostring) == $id) | (.conclusion // "")' <<<"$runs")"
-              if [ "$conclusion" != "success" ]; then
-                echo "::error::Canonical exact-SHA validation run $run_id for $EXPECTED_SHA concluded '$conclusion'; refusing metadata-only replay."
-                exit 1
-              fi
-
-              failed_components=()
-              for component in "Build" "Test" "Inspect code" "Verify plugin" "Dependency Review"; do
-                matching="$(jq --arg name "$component" '[.jobs[] | select(.name == $name)] | length' <<<"$jobs")"
-                if [ "$matching" != "1" ]; then
-                  failed_components+=("$component(count=$matching)")
-                  continue
-                fi
-                job_status="$(jq -r --arg name "$component" '.jobs[] | select(.name == $name) | .status' <<<"$jobs")"
-                job_conclusion="$(jq -r --arg name "$component" '.jobs[] | select(.name == $name) | (.conclusion // "")' <<<"$jobs")"
-                if [ "$job_status" != "completed" ] || [ "$job_conclusion" != "success" ]; then
-                  failed_components+=("$component(status=$job_status,conclusion=$job_conclusion)")
-                fi
-              done
-
-              if [ "${#failed_components[@]}" -eq 0 ]; then
-                echo "Reused canonical exact-SHA product/dependency evidence from run $run_id for $EXPECTED_SHA."
-                exit 0
-              fi
-
-              printf '::error::Canonical exact-SHA validation run %s completed successfully but required evidence is not reusable: %s\n' \
-                "$run_id" "${failed_components[*]}"
-              exit 1
-            done < <(jq -r --arg current "$GITHUB_RUN_ID" --arg sha "$EXPECTED_SHA" '
-              [.workflow_runs[]
-               | select(.head_sha == $sha)
-               | select((.id | tostring) != $current)]
-              | sort_by(.id) | reverse | .[].id
-            ' <<<"$runs")
-
-            if [ "$canonical_pending" = "true" ]; then
-              sleep 15
-              continue
-            fi
-            sleep 15
-          done
-          echo "::error::No canonical exact-SHA validation became available for metadata-only replay."
-          exit 1
-
-      - name: Fetch replacement proof workspace
-        if: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.draft == false }}
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          persist-credentials: false
-
-      - name: Resolve replacement-HEAD product evidence
-        id: replacement-evidence
-        if: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.draft == false }}
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
-          EVENT_NAME: ${{ github.event_name }}
-          EVENT_ACTION: ${{ github.event.action }}
-          PR_DRAFT: ${{ github.event.pull_request.draft }}
-        run: |
-          set -euo pipefail
-          tmp="$(mktemp -d)"
-          trusted_hardening="$GITHUB_WORKSPACE/.github/scripts/.replacement-trusted-hardening-audit.sh"
-          trusted_contract="$GITHUB_WORKSPACE/.github/scripts/.replacement-trusted-repository-hardening-contract.sh"
-          trusted_seed="$GITHUB_WORKSPACE/.github/scripts/.replacement-trusted-gradle-cache-seed.sh"
-          trap 'rm -rf "$tmp"; rm -f "$trusted_hardening" "$trusted_contract" "$trusted_seed"' EXIT
-
-          fetch_content() {
-            local ref="$1" path="$2" output="$3"
-            gh api -H 'Accept: application/vnd.github+json' \
-              "repos/$GITHUB_REPOSITORY/contents/$path?ref=$ref" \
-              --jq '.content' | tr -d '\n' | base64 --decode > "$output"
-          }
-
-          if ! fetch_content "$BASE_SHA" ".github/scripts/replacement-head-evidence-proof.py" "$tmp/proof.py" || \
-             ! fetch_content "$BASE_SHA" ".github/scripts/replacement-head-evidence-reuse.py" "$tmp/classifier.py"; then
-            {
-              echo "reuse_product_evidence=false"
-              echo "prior_head_sha="
-              echo "prior_run_id="
-            } >> "$GITHUB_OUTPUT"
-            echo "Trusted-base replacement proof is unavailable; falling back to FULL CI."
-            exit 0
-          fi
-
-          if ! fetch_content "$BASE_SHA" ".github/scripts/hardening-audit.sh" "$trusted_hardening" || \
-             ! fetch_content "$BASE_SHA" ".github/scripts/repository-hardening-contract.sh" "$trusted_contract" || \
-             ! fetch_content "$BASE_SHA" ".github/scripts/check-gradle-cache-seed.sh" "$trusted_seed"; then
-            echo "::error::Trusted-base changed-authority verifier is unavailable."
-            exit 1
-          fi
-          chmod 700 "$trusted_hardening" "$trusted_contract" "$trusted_seed"
-
-          if ! python3 -I "$tmp/proof.py" \
-            --repository "$GITHUB_REPOSITORY" \
-            --pr-number "$PR_NUMBER" \
-            --base-sha "$BASE_SHA" \
-            --head-sha "$HEAD_SHA" \
-            --head-repo "$HEAD_REPO" \
-            --event-name "$EVENT_NAME" \
-            --event-action "$EVENT_ACTION" \
-            --draft "$PR_DRAFT" \
-            --classifier "$tmp/classifier.py" \
-            --workspace "$GITHUB_WORKSPACE" \
-            --trusted-hardening-audit "$trusted_hardening" \
-            --trusted-repository-contract "$trusted_contract" \
-            --trusted-gradle-cache-seed "$trusted_seed" \
-            > "$tmp/proof.out" 2> "$tmp/proof.err"; then
-            {
-              echo "reuse_product_evidence=false"
-              echo "prior_head_sha="
-              echo "prior_run_id="
-            } >> "$GITHUB_OUTPUT"
-            echo "Trusted-base replacement proof could not establish reusable evidence; falling back to FULL CI."
-            cat "$tmp/proof.err" >&2 || true
-            cat "$tmp/proof.out" >&2 || true
-            exit 0
-          fi
-
-          reuse_line="$(grep -E '^reuse_product_evidence=(true|false)$' "$tmp/proof.out" || true)"
-          prior_line="$(grep -E '^prior_head_sha=([0-9a-f]{40})?$' "$tmp/proof.out" || true)"
-          run_line="$(grep -E '^prior_run_id=([0-9]+)?$' "$tmp/proof.out" || true)"
-          reason_line="$(grep -E '^reason=[^[:space:]]+$' "$tmp/proof.out" || true)"
-          if [ "$(wc -l < "$tmp/proof.out")" -ne 4 ] || [ -z "$reuse_line" ] || \
-             [ -z "$prior_line" ] || [ -z "$run_line" ] || [ -z "$reason_line" ]; then
-            echo "::error::Trusted replacement proof returned malformed output."
-            cat "$tmp/proof.out" >&2 || true
-            exit 1
-          fi
-
-          reuse="${reuse_line#*=}"
-          prior="${prior_line#*=}"
-          prior_run="${run_line#*=}"
-          if [ "$reuse" = "true" ]; then
-            [[ "$prior" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Reuse proof omitted prior HEAD."; exit 1; }
-            [[ "$prior_run" =~ ^[1-9][0-9]*$ ]] || { echo "::error::Reuse proof omitted prior Build run."; exit 1; }
-          elif [ -n "$prior" ] || [ -n "$prior_run" ]; then
-            echo "::error::Non-reuse proof unexpectedly published prior evidence identity."
-            exit 1
-          fi
-
-          printf '%s\n' "$reuse_line" "$prior_line" "$run_line" >> "$GITHUB_OUTPUT"
-          cat "$tmp/proof.out"
       - name: Classify changed files
         id: change-scope
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
-          EVENT_ACTION: ${{ github.event.action }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_ACTOR: ${{ github.event.pull_request.user.login }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -256,14 +59,6 @@ jobs:
           dependency_fast_lane=false
           dependency_ecosystem=none
           dependency_reason=not-applicable
-          qodana_shadow_required=true
-          qodana_shadow_reason=unknown:not-evaluated
-          qodana_shadow_changed_count=0
-          qodana_shadow_classifier_source=unavailable
-          qodana_shadow_candidate=false
-          qodana_shadow_candidate_family=none
-          qodana_shadow_candidate_reason=unknown:not-evaluated
-          qodana_shadow_candidate_changed_count=0
 
           fetch_content() {
             local ref="$1" path="$2" output="$3"
@@ -273,16 +68,8 @@ jobs:
           }
 
           if [ "$EVENT_NAME" != "pull_request" ]; then
-            qodana_shadow_reason=not-applicable:non-pr
-            qodana_shadow_candidate_reason=not-applicable:non-pr
             echo "Non-PR validation always uses the full product-validation path."
-          elif [ "$EVENT_ACTION" = "edited" ]; then
-            qodana_shadow_reason=not-applicable:metadata-edit
-            qodana_shadow_candidate_reason=not-applicable:metadata-edit
-            echo "PR metadata edit uses the dedicated metadata-only fast path."
           elif ! [[ "$EXPECTED_COUNT" =~ ^[1-9][0-9]*$ ]]; then
-            qodana_shadow_reason=unknown:changed-file-count-invalid
-            qodana_shadow_candidate_reason=unknown:changed-file-count-invalid
             echo "::warning::Changed-file count is empty or malformed; using full validation."
           else
             tmp="$(mktemp -d)"
@@ -291,8 +78,6 @@ jobs:
             if ! gh api --paginate -H 'Accept: application/vnd.github+json' \
               "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files?per_page=100" \
               --jq '.[] | [.status, .filename, (.previous_filename // "")] | @tsv' > "$tmp/files"; then
-              qodana_shadow_reason=unknown:changed-file-api-failed
-              qodana_shadow_candidate_reason=unknown:changed-file-api-failed
               echo "::warning::Changed-file API read failed; using full validation."
             else
               if fetch_content "$BASE_SHA" ".github/scripts/docs-only-scope.py" "$tmp/docs-classifier.py"; then
@@ -388,70 +173,6 @@ jobs:
                 echo "::warning::Trusted dependency classifier unavailable or self-test failed; using full validation."
               fi
 
-              if fetch_content "$BASE_SHA" ".github/scripts/pr-qodana-shadow-scope.py" "$tmp/qodana-shadow-classifier.py" && \
-                 python3 "$tmp/qodana-shadow-classifier.py" --self-test >/dev/null; then
-                qodana_shadow_classifier_source="$BASE_SHA"
-                if python3 "$tmp/qodana-shadow-classifier.py" --expected-count "$EXPECTED_COUNT" \
-                     < "$tmp/files" > "$tmp/qodana-shadow.out" 2>"$tmp/qodana-shadow.err"; then
-                  mapfile -t qodana_lines < "$tmp/qodana-shadow.out"
-                  required_line="${qodana_lines[0]:-}"
-                  reason_line="${qodana_lines[1]:-}"
-                  count_line="${qodana_lines[2]:-}"
-                  observer_line="${qodana_lines[3]:-}"
-                  observer_family_line="${qodana_lines[4]:-}"
-                  observer_reason_line="${qodana_lines[5]:-}"
-                  observer_count_line="${qodana_lines[6]:-}"
-                  if [ "${#qodana_lines[@]}" -eq 7 ] && \
-                     [[ "$required_line" =~ ^qodana_required=(true|false)$ ]] && \
-                     [[ "$reason_line" =~ ^reason=.+$ ]] && \
-                     [[ "$count_line" =~ ^changed_count=[0-9]+$ ]] && \
-                     [[ "$observer_line" =~ ^qodana_shadow_candidate=(true|false)$ ]] && \
-                     [[ "$observer_family_line" =~ ^qodana_shadow_candidate_family=(none|webview-renderer-ts-test)$ ]] && \
-                     [[ "$observer_reason_line" =~ ^qodana_shadow_candidate_reason=.+$ ]] && \
-                     [[ "$observer_count_line" =~ ^qodana_shadow_candidate_changed_count=[0-9]+$ ]]; then
-                    candidate_required="${required_line#*=}"
-                    candidate_reason="${reason_line#*=}"
-                    candidate_count="${count_line#*=}"
-                    observer_candidate="${observer_line#*=}"
-                    observer_family="${observer_family_line#*=}"
-                    observer_reason="${observer_reason_line#*=}"
-                    observer_count="${observer_count_line#*=}"
-                    observer_contract=false
-                    if { [ "$observer_candidate" = "true" ] && [ "$observer_family" = "webview-renderer-ts-test" ]; } || \
-                       { [ "$observer_candidate" = "false" ] && [ "$observer_family" = "none" ]; }; then
-                      observer_contract=true
-                    fi
-                    if [ "$candidate_count" = "$EXPECTED_COUNT" ] && \
-                       [ "$observer_count" = "$EXPECTED_COUNT" ] && \
-                       [ "$observer_contract" = "true" ]; then
-                      qodana_shadow_required="$candidate_required"
-                      qodana_shadow_reason="$candidate_reason"
-                      qodana_shadow_changed_count="$candidate_count"
-                      qodana_shadow_candidate="$observer_candidate"
-                      qodana_shadow_candidate_family="$observer_family"
-                      qodana_shadow_candidate_reason="$observer_reason"
-                      qodana_shadow_candidate_changed_count="$observer_count"
-                    else
-                      qodana_shadow_reason=unknown:classifier-count-mismatch
-                      qodana_shadow_candidate_reason=unknown:classifier-contract-mismatch
-                      echo "::warning::Qodana shadow classifier count/observer contract mismatched GitHub metadata; fail-closed shadow decisions retained."
-                    fi
-                  else
-                    qodana_shadow_reason=unknown:classifier-output-malformed
-                    qodana_shadow_candidate_reason=unknown:classifier-output-malformed
-                    echo "::warning::Qodana shadow classifier returned malformed output; fail-closed shadow decisions retained."
-                  fi
-                else
-                  qodana_shadow_reason=unknown:classifier-execution-failed
-                  qodana_shadow_candidate_reason=unknown:classifier-execution-failed
-                  echo "::warning::Qodana shadow classifier execution failed; fail-closed shadow decisions retained."
-                  cat "$tmp/qodana-shadow.err" >&2 2>/dev/null || true
-                fi
-              else
-                qodana_shadow_reason=unknown:trusted-base-classifier-unavailable
-                qodana_shadow_candidate_reason=unknown:trusted-base-classifier-unavailable
-                echo "::warning::Trusted-base Qodana shadow classifier unavailable or self-test failed; fail-closed shadow decisions retained."
-              fi
             fi
           fi
 
@@ -466,30 +187,9 @@ jobs:
             echo "docs_only=$docs_only"
             echo "dependency_fast_lane=$dependency_fast_lane"
             echo "dependency_ecosystem=$dependency_ecosystem"
-            echo "qodana_shadow_required=$qodana_shadow_required"
-            echo "qodana_shadow_reason=$qodana_shadow_reason"
-            echo "qodana_shadow_changed_count=$qodana_shadow_changed_count"
-            echo "qodana_shadow_classifier_source=$qodana_shadow_classifier_source"
-            echo "qodana_shadow_candidate=$qodana_shadow_candidate"
-            echo "qodana_shadow_candidate_family=$qodana_shadow_candidate_family"
-            echo "qodana_shadow_candidate_reason=$qodana_shadow_candidate_reason"
-            echo "qodana_shadow_candidate_changed_count=$qodana_shadow_candidate_changed_count"
           } >> "$GITHUB_OUTPUT"
           echo "docs-only fast path: $docs_only"
           echo "dependency fast lane: $dependency_fast_lane ecosystem=$dependency_ecosystem reason=$dependency_reason"
-          echo "Qodana Stage C shadow only: required=$qodana_shadow_required reason=$qodana_shadow_reason changed_count=$qodana_shadow_changed_count classifier_source=$qodana_shadow_classifier_source candidate=$qodana_shadow_candidate family=$qodana_shadow_candidate_family candidate_reason=$qodana_shadow_candidate_reason candidate_count=$qodana_shadow_candidate_changed_count"
-          {
-            echo "### Qodana Stage C shadow classifier"
-            printf '%s\n' "- required: \`$qodana_shadow_required\`"
-            printf '%s\n' "- reason: \`$qodana_shadow_reason\`"
-            printf '%s\n' "- changed count: \`$qodana_shadow_changed_count\`"
-            printf '%s\n' "- trusted classifier source: \`$qodana_shadow_classifier_source\`"
-            printf '%s\n' "- candidate: \`$qodana_shadow_candidate\`"
-            printf '%s\n' "- candidate family: \`$qodana_shadow_candidate_family\`"
-            printf '%s\n' "- candidate reason: \`$qodana_shadow_candidate_reason\`"
-            printf '%s\n' "- candidate changed count: \`$qodana_shadow_candidate_changed_count\`"
-            echo "- authority: observational only; Inspect code and Merge Gate ignore this decision"
-          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Route specialized PR evidence using trusted base
         id: evidence-scope
@@ -497,7 +197,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
-          EVENT_ACTION: ${{ github.event.action }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           EXPECTED_COUNT: ${{ github.event.pull_request.changed_files }}
@@ -506,10 +205,7 @@ jobs:
           set -uo pipefail
           run_native=true
           run_starter=true
-          if [ "$EVENT_NAME" = "pull_request" ] && [ "$EVENT_ACTION" = "edited" ]; then
-            run_native=false
-            run_starter=false
-          elif [ "$EVENT_NAME" = "pull_request" ] && [ "$DEPENDENCY_FAST_LANE" = "true" ]; then
+          if [ "$EVENT_NAME" = "pull_request" ] && [ "$DEPENDENCY_FAST_LANE" = "true" ]; then
             run_native=false
             run_starter=false
             echo "Trusted dependency fast lane makes Native/Starter full-product evidence non-applicable."
@@ -551,10 +247,10 @@ jobs:
     name: Build
     # Canonical Build owns the shared primary SDK distribution.
     needs: [ headEvidence, java-lts ]
-    if: ${{ !cancelled() && needs.headEvidence.result == 'success' && needs.java-lts.result == 'success' && needs.headEvidence.outputs.reuse_product_evidence != 'true' }}
+    if: ${{ !cancelled() && needs.headEvidence.result == 'success' && needs.java-lts.result == 'success' }}
     env:
       JAVA_LTS_MAJOR: ${{ needs.java-lts.outputs.major }}
-      SHARED_RUNTIME_PACKAGE: ${{ github.event_name == 'pull_request' && github.event.action != 'edited' && github.event.pull_request.draft == false && needs.headEvidence.outputs.reuse_product_evidence != 'true' && (needs.headEvidence.outputs.run_starter == 'true' || (needs.headEvidence.outputs.run_native == 'true' && needs.headEvidence.outputs.docs_only != 'true')) }}
+      SHARED_RUNTIME_PACKAGE: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == false && (needs.headEvidence.outputs.run_starter == 'true' || (needs.headEvidence.outputs.run_native == 'true' && needs.headEvidence.outputs.docs_only != 'true')) }}
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 30
     outputs:
@@ -566,13 +262,9 @@ jobs:
         if: ${{ needs.headEvidence.outputs.docs_only == 'true' && env.SHARED_RUNTIME_PACKAGE != 'true' }}
         run: echo "Trusted-base changed-file classification proved this PR is documentation-only; heavy product validation is skipped."
 
-      - name: Metadata-only event fast path
-        if: ${{ github.event_name == 'pull_request' && github.event.action == 'edited' }}
-        run: echo "PR metadata changed without a new head; product validation remains bound to the unchanged exact SHA."
-
       - name: Reuse exact-SHA Fast evidence
         id: fast-evidence
-        if: ${{ env.SHARED_RUNTIME_PACKAGE != 'true' && github.event.action != 'edited' && needs.headEvidence.outputs.docs_only != 'true' && github.event_name == 'pull_request' && github.event.action == 'ready_for_review' }}
+        if: ${{ env.SHARED_RUNTIME_PACKAGE != 'true' && needs.headEvidence.outputs.docs_only != 'true' && github.event_name == 'pull_request' && github.event.action == 'ready_for_review' }}
         env:
           GH_TOKEN: ${{ github.token }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -648,7 +340,7 @@ jobs:
 
 
       - name: Validate dispatched target
-        if: ${{ github.event.action != 'edited' && (needs.headEvidence.outputs.docs_only != 'true' || env.SHARED_RUNTIME_PACKAGE == 'true') && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') && github.event_name == 'workflow_dispatch' }}
+        if: ${{ (needs.headEvidence.outputs.docs_only != 'true' || env.SHARED_RUNTIME_PACKAGE == 'true') && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') && github.event_name == 'workflow_dispatch' }}
         env:
           GH_TOKEN: ${{ github.token }}
           TARGET_SHA: ${{ inputs.target_sha || github.sha }}
@@ -667,7 +359,7 @@ jobs:
           printf 'Validated main-history target: %s\n' "$TARGET_SHA"
 
       - name: Fetch Sources
-        if: ${{ github.event.action != 'edited' && (needs.headEvidence.outputs.docs_only != 'true' || env.SHARED_RUNTIME_PACKAGE == 'true') && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
+        if: ${{ (needs.headEvidence.outputs.docs_only != 'true' || env.SHARED_RUNTIME_PACKAGE == 'true') && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event_name == 'workflow_dispatch' && inputs.target_sha || github.sha }}
@@ -675,14 +367,14 @@ jobs:
 
 
       - name: Record dispatched validation target
-        if: ${{ github.event.action != 'edited' && (needs.headEvidence.outputs.docs_only != 'true' || env.SHARED_RUNTIME_PACKAGE == 'true') && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') && github.event_name == 'workflow_dispatch' }}
+        if: ${{ (needs.headEvidence.outputs.docs_only != 'true' || env.SHARED_RUNTIME_PACKAGE == 'true') && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') && github.event_name == 'workflow_dispatch' }}
         env:
           TARGET_SHA: ${{ inputs.target_sha || github.sha }}
         run: |
           printf 'Validation target: %s\n' "$TARGET_SHA"
 
       - name: Setup Java
-        if: ${{ github.event.action != 'edited' && (needs.headEvidence.outputs.docs_only != 'true' || env.SHARED_RUNTIME_PACKAGE == 'true') && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
+        if: ${{ (needs.headEvidence.outputs.docs_only != 'true' || env.SHARED_RUNTIME_PACKAGE == 'true') && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
@@ -691,7 +383,7 @@ jobs:
 
 
       - name: Setup Gradle
-        if: ${{ github.event.action != 'edited' && (needs.headEvidence.outputs.docs_only != 'true' || env.SHARED_RUNTIME_PACKAGE == 'true') && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
+        if: ${{ (needs.headEvidence.outputs.docs_only != 'true' || env.SHARED_RUNTIME_PACKAGE == 'true') && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
         with:
           # Only the protected-main seed may write, including on manual main builds.
@@ -709,12 +401,12 @@ jobs:
           printf 'MARKFLOW_EXPECTED_CANONICAL_PLATFORM=%s\n' "$platform" >> "$GITHUB_ENV"
 
       - name: Build plugin
-        if: ${{ github.event.action != 'edited' && (needs.headEvidence.outputs.docs_only != 'true' || env.SHARED_RUNTIME_PACKAGE == 'true') && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
+        if: ${{ (needs.headEvidence.outputs.docs_only != 'true' || env.SHARED_RUNTIME_PACKAGE == 'true') && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
         run: ./gradlew buildPlugin
 
       # Recovery targets can predate the shared validator; use the executing workflow's revision.
       - name: Fetch validator for dispatched target
-        if: ${{ github.event.action != 'edited' && (needs.headEvidence.outputs.docs_only != 'true' || env.SHARED_RUNTIME_PACKAGE == 'true') && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') && github.event_name == 'workflow_dispatch' }}
+        if: ${{ (needs.headEvidence.outputs.docs_only != 'true' || env.SHARED_RUNTIME_PACKAGE == 'true') && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') && github.event_name == 'workflow_dispatch' }}
         id: dispatch-validator
         env:
           GH_TOKEN: ${{ github.token }}
@@ -729,7 +421,7 @@ jobs:
           printf 'path=%s\n' "$validator" >> "$GITHUB_OUTPUT"
 
       - name: Validate canonical package
-        if: ${{ github.event.action != 'edited' && (needs.headEvidence.outputs.docs_only != 'true' || env.SHARED_RUNTIME_PACKAGE == 'true') && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
+        if: ${{ (needs.headEvidence.outputs.docs_only != 'true' || env.SHARED_RUNTIME_PACKAGE == 'true') && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
         id: artifact
         env:
           DISPATCH_VALIDATOR: ${{ steps.dispatch-validator.outputs.path }}
@@ -744,14 +436,14 @@ jobs:
           fi
 
       - name: Upload artifact
-        if: ${{ github.event.action != 'edited' && (needs.headEvidence.outputs.docs_only != 'true' || env.SHARED_RUNTIME_PACKAGE == 'true') && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
+        if: ${{ (needs.headEvidence.outputs.docs_only != 'true' || env.SHARED_RUNTIME_PACKAGE == 'true') && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ steps.artifact.outputs.filename }}
           path: ./build/distributions/content/*/*
 
       - name: Upload renderer bundle budget
-        if: ${{ github.event.action != 'edited' && (needs.headEvidence.outputs.docs_only != 'true' || env.SHARED_RUNTIME_PACKAGE == 'true') && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
+        if: ${{ (needs.headEvidence.outputs.docs_only != 'true' || env.SHARED_RUNTIME_PACKAGE == 'true') && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: renderer-bundle-budget
@@ -783,7 +475,6 @@ jobs:
   test:
     name: Test
     needs: [ headEvidence, java-lts ]
-    if: ${{ needs.headEvidence.outputs.reuse_product_evidence != 'true' }}
     env:
       JAVA_LTS_MAJOR: ${{ needs.java-lts.outputs.major }}
     runs-on: ubuntu-26.04-arm
@@ -798,13 +489,9 @@ jobs:
         if: ${{ needs.headEvidence.outputs.docs_only == 'true' }}
         run: echo "Trusted-base changed-file classification proved this PR is documentation-only; heavy product validation is skipped."
 
-      - name: Metadata-only event fast path
-        if: ${{ github.event_name == 'pull_request' && github.event.action == 'edited' }}
-        run: echo "PR metadata changed without a new head; product validation remains bound to the unchanged exact SHA."
-
       - name: Reuse exact-SHA Fast evidence
         id: fast-evidence
-        if: ${{ github.event.action != 'edited' && needs.headEvidence.outputs.docs_only != 'true' && github.event_name == 'pull_request' && github.event.action == 'ready_for_review' }}
+        if: ${{ needs.headEvidence.outputs.docs_only != 'true' && github.event_name == 'pull_request' && github.event.action == 'ready_for_review' }}
         env:
           GH_TOKEN: ${{ github.token }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -880,7 +567,7 @@ jobs:
 
 
       - name: Fetch Sources
-        if: ${{ github.event.action != 'edited' && needs.headEvidence.outputs.docs_only != 'true' && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
+        if: ${{ needs.headEvidence.outputs.docs_only != 'true' && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event_name == 'workflow_dispatch' && inputs.target_sha || github.sha }}
@@ -889,7 +576,7 @@ jobs:
       # Trusted-base routing is intentionally unavailable to the introducing PR.
       # Exercise its untrusted candidate implementation separately from authority.
       - name: Validate exact-head PR evidence routing contract
-        if: ${{ github.event_name == 'pull_request' && github.event.action != 'edited' && needs.headEvidence.outputs.docs_only != 'true' && (github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
+        if: ${{ github.event_name == 'pull_request' && needs.headEvidence.outputs.docs_only != 'true' && (github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
         shell: bash
         run: |
           set -euo pipefail
@@ -911,7 +598,7 @@ jobs:
           echo "Exact-head PR routing self-test, negative fixtures, and CLI integration passed."
 
       - name: Setup Java
-        if: ${{ github.event.action != 'edited' && needs.headEvidence.outputs.docs_only != 'true' && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
+        if: ${{ needs.headEvidence.outputs.docs_only != 'true' && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
@@ -920,13 +607,13 @@ jobs:
 
 
       - name: Setup Gradle
-        if: ${{ github.event.action != 'edited' && needs.headEvidence.outputs.docs_only != 'true' && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
+        if: ${{ needs.headEvidence.outputs.docs_only != 'true' && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
         with:
           cache-read-only: true
 
       - name: Run dependency fast-lane checks
-        if: ${{ github.event.action != 'edited' && needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane == 'true' && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
+        if: ${{ needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane == 'true' && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
         env:
           DEPENDENCY_ECOSYSTEM: ${{ needs.headEvidence.outputs.dependency_ecosystem }}
         shell: bash
@@ -946,7 +633,7 @@ jobs:
           esac
 
       - name: Run Tests
-        if: ${{ github.event.action != 'edited' && needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
+        if: ${{ needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
         shell: bash
         run: |
           set -euo pipefail
@@ -971,7 +658,7 @@ jobs:
           bash .github/scripts/run-test-with-diagnostics.sh
 
       - name: Upload stalled-test diagnostic evidence
-        if: ${{ always() && github.event.action != 'edited' && needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' }}
+        if: ${{ always() && needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: arm64-test-hang-diagnostics
@@ -983,14 +670,14 @@ jobs:
       # minutes provisioning base snaps on an ephemeral runner.
       - name: Setup pinned ARM64 Chrome for Testing
         id: setup-chrome
-        if: ${{ github.event.action != 'edited' && needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
+        if: ${{ needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
         uses: browser-actions/setup-chrome@48ad923757ca74d66703209fe939badbdf80f2f4 # v2.2.0
         with:
           chrome-version: 156.0.8078.80
           install-dependencies: true
 
       - name: Verify pinned ARM64 Chrome for Testing
-        if: ${{ github.event.action != 'edited' && needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
+        if: ${{ needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
         shell: bash
         env:
           CHROME_BIN: ${{ steps.setup-chrome.outputs.chrome-path }}
@@ -1008,7 +695,7 @@ jobs:
       # Ubuntu 24.04 blocks the unprivileged namespace path CfT expects, so isolate the
       # required --no-sandbox workaround to this ephemeral CI browser wrapper only.
       - name: Prepare CI-only Chrome no-sandbox wrapper
-        if: ${{ github.event.action != 'edited' && needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
+        if: ${{ needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
         shell: bash
         env:
           CHROME_BIN: ${{ steps.setup-chrome.outputs.chrome-path }}
@@ -1024,20 +711,20 @@ jobs:
           "$wrapper" --version
 
       - name: Run webview source tests
-        if: ${{ github.event.action != 'edited' && needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
+        if: ${{ needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
         env:
           CHROME_BIN: ${{ runner.temp }}/markflow-chrome-no-sandbox
         run: ./gradlew testWebviewSource
 
       - name: Collect Tests Result
-        if: ${{ github.event.action != 'edited' && needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') && failure() }}
+        if: ${{ needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') && failure() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: tests-result
           path: ${{ github.workspace }}/build/reports/tests
 
       - name: Upload Kover Coverage Report
-        if: ${{ github.event.action != 'edited' && needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
+        if: ${{ needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' && (github.event_name != 'pull_request' || github.event.action != 'ready_for_review' || steps.fast-evidence.outputs.reuse != 'true') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: kover-coverage
@@ -1047,7 +734,6 @@ jobs:
   inspectCode:
     name: Inspect code
     needs: [ headEvidence, java-lts ]
-    if: ${{ needs.headEvidence.outputs.reuse_product_evidence != 'true' }}
     env:
       JAVA_LTS_MAJOR: ${{ needs.java-lts.outputs.major }}
     runs-on: ubuntu-26.04-arm
@@ -1061,17 +747,13 @@ jobs:
         if: ${{ needs.headEvidence.outputs.docs_only == 'true' }}
         run: echo "Trusted-base changed-file classification proved this PR is documentation-only; heavy product validation is skipped."
 
-      - name: Metadata-only event fast path
-        if: ${{ github.event_name == 'pull_request' && github.event.action == 'edited' }}
-        run: echo "PR metadata changed without a new head; product validation remains bound to the unchanged exact SHA."
-
 
       - name: Dependency fast lane
         if: ${{ needs.headEvidence.outputs.dependency_fast_lane == 'true' }}
         run: echo "Trusted ordinary-dependency fast lane makes Qodana full-product inspection non-applicable."
 
       - name: Fetch Sources
-        if: ${{ github.event.action != 'edited' && needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
+        if: ${{ needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event_name == 'workflow_dispatch' && inputs.target_sha || github.sha }}
@@ -1079,7 +761,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Java
-        if: ${{ github.event.action != 'edited' && needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
+        if: ${{ needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
@@ -1087,7 +769,7 @@ jobs:
           check-latest: true
 
       - name: Qodana - Code Inspection
-        if: ${{ github.event.action != 'edited' && needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
+        if: ${{ needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
         uses: JetBrains/qodana-action@ebc36052f1e11cb3d0c02c2de950d70d538d9e30 # v2026.3.2
         with:
           args: --image jetbrains/qodana-jvm-community:2026.2 --clear-cache
@@ -1097,7 +779,7 @@ jobs:
       # The Qodana annotation/check output is not the authoritative gate. Missing or
       # malformed SARIF, scanner failure, and High/Critical findings all fail this job.
       - name: Enforce Qodana High severity gate
-        if: ${{ github.event.action != 'edited' && needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && always() }}
+        if: ${{ needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && always() }}
         env:
           QODANA_RESULTS_DIR: ${{ runner.temp }}/qodana/results
         run: |
@@ -1117,7 +799,6 @@ jobs:
   verify:
     name: Verify plugin
     needs: [ headEvidence, java-lts ]
-    if: ${{ needs.headEvidence.outputs.reuse_product_evidence != 'true' }}
     env:
       JAVA_LTS_MAJOR: ${{ needs.java-lts.outputs.major }}
     runs-on: ubuntu-26.04-arm
@@ -1127,24 +808,20 @@ jobs:
         if: ${{ needs.headEvidence.outputs.docs_only == 'true' }}
         run: echo "Trusted-base changed-file classification proved this PR is documentation-only; heavy product validation is skipped."
 
-      - name: Metadata-only event fast path
-        if: ${{ github.event_name == 'pull_request' && github.event.action == 'edited' }}
-        run: echo "PR metadata changed without a new head; product validation remains bound to the unchanged exact SHA."
-
 
       - name: Dependency fast lane
         if: ${{ needs.headEvidence.outputs.dependency_fast_lane == 'true' }}
         run: echo "Trusted ordinary-dependency fast lane makes Plugin Verifier non-applicable."
 
       - name: Fetch Sources
-        if: ${{ github.event.action != 'edited' && needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
+        if: ${{ needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event_name == 'workflow_dispatch' && inputs.target_sha || github.sha }}
           persist-credentials: false
 
       - name: Setup Java
-        if: ${{ github.event.action != 'edited' && needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
+        if: ${{ needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
@@ -1153,53 +830,21 @@ jobs:
 
 
       - name: Setup Gradle
-        if: ${{ github.event.action != 'edited' && needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
+        if: ${{ needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
         with:
           cache-read-only: true
 
       - name: Run Plugin Verification tasks
-        if: ${{ github.event.action != 'edited' && needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
+        if: ${{ needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
         run: ./gradlew verifyPlugin
 
       - name: Collect Plugin Verifier Result
-        if: ${{ github.event.action != 'edited' && needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && always() }}
+        if: ${{ needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: pluginVerifier-result
           path: ${{ github.workspace }}/build/reports/pluginVerifier
-
-  metadataSafety:
-    name: PR Metadata Safety
-    runs-on: ubuntu-26.04-arm
-    timeout-minutes: 5
-    steps:
-      - name: Non-PR recovery fast path
-        if: ${{ github.event_name != 'pull_request' }}
-        run: echo "PR metadata safety is not applicable to trusted exact-SHA recovery."
-
-      - name: Check out exact PR head for squash-message policy
-        if: ${{ github.event_name == 'pull_request' }}
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          persist-credentials: false
-
-      - name: Verify canonical squash metadata policy
-        if: ${{ github.event_name == 'pull_request' }}
-        run: |
-          set -euo pipefail
-          jq -e '
-            .repository_settings.squash_merge_commit_title == "PR_TITLE"
-            and .repository_settings.squash_merge_commit_message == "BLANK"
-          ' .github/merge-gate-policy.json >/dev/null
-
-      - name: Reject squash-title CI-skip directives
-        if: ${{ github.event_name == 'pull_request' }}
-        env:
-          PR_TITLE: ${{ github.event.pull_request.title }}
-        run: python3 .github/scripts/check-squash-message-safety.py
-
 
   dependencySubmissionValidation:
     name: Dependency submission PR validation
@@ -1237,14 +882,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
-          EVENT_ACTION: ${{ github.event.action }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
           EXPECTED_BASE: ${{ github.event.pull_request.base.sha }}
         shell: bash
         run: |
           set -euo pipefail
-          if [ "$EVENT_NAME" != "pull_request" ] || [ "$EVENT_ACTION" = "edited" ]; then
+          if [ "$EVENT_NAME" != "pull_request" ]; then
             echo "required=false" >> "$GITHUB_OUTPUT"
             echo "CodeQL runtime validation is not applicable to this event."
             exit 0
@@ -1300,14 +944,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
-          EVENT_ACTION: ${{ github.event.action }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
           EXPECTED_BASE: ${{ github.event.pull_request.base.sha }}
         shell: bash
         run: |
           set -euo pipefail
-          if [ "$EVENT_NAME" != "pull_request" ] || [ "$EVENT_ACTION" = "edited" ]; then
+          if [ "$EVENT_NAME" != "pull_request" ]; then
             echo "required=false" >> "$GITHUB_OUTPUT"
             echo "Dependency-submission runtime validation is not applicable to this event."
             exit 0
@@ -1366,16 +1009,15 @@ jobs:
   dependencyReview:
     name: Dependency Review
     needs: [ headEvidence ]
-    if: ${{ needs.headEvidence.outputs.reuse_product_evidence != 'true' }}
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 10
     steps:
       - name: Non-dependency event fast path
-        if: ${{ github.event_name != 'pull_request' || github.event.action == 'edited' || github.event.pull_request.draft == true }}
-        run: echo "Dependency diff is unchanged or not applicable for this event."
+        if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == true }}
+        run: echo "Dependency review is not applicable to this event."
 
       - name: Review dependency changes
-        if: ${{ github.event_name == 'pull_request' && github.event.action != 'edited' && github.event.pull_request.draft == false }}
+        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == false }}
         uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
         with:
           fail-on-severity: moderate
@@ -1384,7 +1026,7 @@ jobs:
   nativeEvidence:
     name: Native Runtime Evidence
     needs: [ headEvidence, java-lts, build ]
-    if: ${{ github.event_name == 'pull_request' && github.event.action != 'edited' && github.event.pull_request.draft == false && needs.headEvidence.outputs.reuse_product_evidence != 'true' && needs.headEvidence.outputs.run_native == 'true' }}
+    if: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == false && needs.headEvidence.outputs.run_native == 'true' }}
     # Compatibility: actionlint v1.7.12 rejects GitHub's new `$/` syntax.
     # See rhysd/actionlint#711; preserve local reusable workflow validation.
     # Only this exact same-commit call defers zizmor's self-repository migration.
@@ -1402,7 +1044,7 @@ jobs:
   starterEvidence:
     name: Starter Driver E2E
     needs: [ headEvidence, java-lts, build ]
-    if: ${{ github.event_name == 'pull_request' && github.event.action != 'edited' && github.event.pull_request.draft == false && needs.headEvidence.outputs.reuse_product_evidence != 'true' && needs.headEvidence.outputs.run_starter == 'true' }}
+    if: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == false && needs.headEvidence.outputs.run_starter == 'true' }}
     # Compatibility: actionlint v1.7.12 rejects GitHub's new `$/` syntax.
     # See rhysd/actionlint#711; preserve local reusable workflow validation.
     # Only this exact same-commit call defers zizmor's self-repository migration.
@@ -1416,7 +1058,7 @@ jobs:
 
   mergeGate:
     name: Merge Gate
-    needs: [ headEvidence, build, test, inspectCode, verify, metadataSafety, dependencySubmissionValidation, dependencyReview, nativeEvidence, starterEvidence ]
+    needs: [ headEvidence, build, test, inspectCode, verify, dependencySubmissionValidation, dependencyReview, nativeEvidence, starterEvidence ]
     if: ${{ always() }}
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 5
@@ -1424,33 +1066,20 @@ jobs:
       - name: Require every authoritative component
         env:
           HEAD_RESULT: ${{ needs.headEvidence.result }}
-          ACTIVE_PR: ${{ github.event_name == 'pull_request' && github.event.action != 'edited' && github.event.pull_request.draft == false }}
+          ACTIVE_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == false }}
           NATIVE_ROUTE: ${{ needs.headEvidence.outputs.run_native }}
           STARTER_ROUTE: ${{ needs.headEvidence.outputs.run_starter }}
           NATIVE_RESULT: ${{ needs.nativeEvidence.result }}
           STARTER_RESULT: ${{ needs.starterEvidence.result }}
-          REUSE_PRODUCT_EVIDENCE: ${{ needs.headEvidence.outputs.reuse_product_evidence }}
-          PRIOR_HEAD_SHA: ${{ needs.headEvidence.outputs.prior_head_sha }}
-          PRIOR_RUN_ID: ${{ needs.headEvidence.outputs.prior_run_id }}
           BUILD_RESULT: ${{ needs.build.result }}
           TEST_RESULT: ${{ needs.test.result }}
           INSPECT_CODE_RESULT: ${{ needs.inspectCode.result }}
           VERIFY_PLUGIN_RESULT: ${{ needs.verify.result }}
-          PR_METADATA_SAFETY_RESULT: ${{ needs.metadataSafety.result }}
           DEPENDENCY_SUBMISSION_VALIDATION_RESULT: ${{ needs.dependencySubmissionValidation.result }}
           DEPENDENCY_REVIEW_RESULT: ${{ needs.dependencyReview.result }}
         run: |
           set -euo pipefail
           failed=0
-          if [ "$REUSE_PRODUCT_EVIDENCE" = "true" ]; then
-            product_expected=skipped
-            if ! [[ "$PRIOR_HEAD_SHA" =~ ^[0-9a-f]{40}$ && "$PRIOR_RUN_ID" =~ ^[1-9][0-9]*$ ]]; then
-              echo "::error::Replacement evidence reuse lacks exact prior evidence identity."
-              failed=1
-            fi
-          else
-            product_expected=success
-          fi
 
           for component in \
             "Build=$BUILD_RESULT" \
@@ -1460,16 +1089,11 @@ jobs:
             "Dependency Review=$DEPENDENCY_REVIEW_RESULT"; do
             name="${component%%=*}"
             result="${component#*=}"
-            if [ "$result" != "$product_expected" ]; then
-              echo "::error::$name requires '$product_expected' when reuse=$REUSE_PRODUCT_EVIDENCE; got '$result'."
+            if [ "$result" != "success" ]; then
+              echo "::error::$name requires success; got '$result'."
               failed=1
             fi
           done
-
-          if [ "$PR_METADATA_SAFETY_RESULT" != "success" ]; then
-            echo "::error::PR Metadata Safety concluded '$PR_METADATA_SAFETY_RESULT'; Merge Gate fails closed."
-            failed=1
-          fi
 
           if [ "$DEPENDENCY_SUBMISSION_VALIDATION_RESULT" != "success" ]; then
             echo "::error::Dependency submission PR validation concluded '$DEPENDENCY_SUBMISSION_VALIDATION_RESULT'; Merge Gate fails closed."
@@ -1485,9 +1109,7 @@ jobs:
             rest="${proof#*:}"
             route="${rest%%:*}"
             result="${rest#*:}"
-            if [ "$REUSE_PRODUCT_EVIDENCE" = "true" ]; then
-              expected=skipped
-            elif [ "$ACTIVE_PR" = "true" ]; then
+            if [ "$ACTIVE_PR" = "true" ]; then
               case "$route" in
                 true) expected=success ;;
                 false) expected=skipped ;;
@@ -1502,8 +1124,4 @@ jobs:
             fi
           done
           [ "$failed" -eq 0 ]
-          if [ "$REUSE_PRODUCT_EVIDENCE" = "true" ]; then
-            echo "Reused canonical full-product evidence from Build run $PRIOR_RUN_ID at $PRIOR_HEAD_SHA; current replacement Hardening authority was verified by Head validation evidence."
-          else
-            echo "All mandatory and route-selected runtime proof jobs succeeded."
-          fi
+          echo "All mandatory and route-selected runtime proof jobs succeeded."

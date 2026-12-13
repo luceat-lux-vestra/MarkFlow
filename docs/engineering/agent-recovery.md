@@ -159,13 +159,13 @@ A stale portfolio field never authorizes work. Independent repository owners rec
 
 ## Exact-HEAD and concurrent work
 
-Current PR HEAD is authoritative. Any HEAD movement invalidates prior HEAD-specific PASS as evidence approving the new HEAD. MarkFlow's existing #467 replacement-evidence path can carry only its narrowly verified product claims through the current-head gate and required current-head hardening proof; metadata-only replay is exact-SHA scoped. Neither carries an old review PASS or turns old product evidence into new runtime execution evidence. Never generalize these mechanisms to arbitrary HEAD movement. Mandatory pre-merge branch-history cleanup and exact-current-composition review under AGENTS.md and development-process.md remain binding. Use guarded squash with the reviewed expected HEAD, PR_TITLE/BLANK semantics (no custom commit body), then verify merged tree, signature, applicable post-main evidence and linked issue/housekeeping.
+Current PR HEAD is authoritative. Any HEAD movement invalidates prior HEAD-specific PASS as evidence approving the new HEAD. Cross-HEAD product evidence reuse is retired. Mandatory pre-merge branch-history cleanup and exact-current-composition review under AGENTS.md and development-process.md remain binding. Use guarded squash with the reviewed expected HEAD, PR_TITLE/BLANK semantics (no custom commit body), then verify merged tree, signature, applicable post-main evidence and linked issue/housekeeping.
 
 If another actor changes a branch, PR, base, issue ownership, or portfolio field, do not use last-write-wins reasoning. Reconcile ownership or fail closed.
 
 ## Same-HEAD evidence after base advancement
 
-**Scope and precedence.** This repository's `.github/merge-gate-policy.json` declares `strict_required_status_checks_policy: false`; the live main ruleset requires the GitHub Actions Merge Gate without forced base freshness. Fresh-read both at merge time. This standard is fail-closed and does not bypass any live requirement. A passing old composition is not proof of the new composition; unchanged HEAD alone does not establish independence. Do not change the ruleset or workflow merely to reuse evidence.
+**Scope and precedence.** The live main ruleset currently declares `strict_required_status_checks_policy: false` and requires the GitHub Actions Merge Gate without forced base freshness. Fresh-read the live ruleset at merge time. This standard is fail-closed and does not bypass any live requirement. A passing old composition is not proof of the new composition; unchanged HEAD alone does not establish independence. Do not change the ruleset or workflow merely to reuse evidence.
 
 ### Classify the movement first
 

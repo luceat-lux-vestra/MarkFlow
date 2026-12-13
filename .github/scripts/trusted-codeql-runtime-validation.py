@@ -41,7 +41,6 @@ RELEVANT_PATHS = frozenset({
     ".github/scripts/release-codeql-verdict.py",
     ".github/scripts/release-codeql-gate.py",
     ".github/scripts/trusted-codeql-runtime-validation.py",
-    ".github/scripts/hardening-audit.sh",
 })
 
 

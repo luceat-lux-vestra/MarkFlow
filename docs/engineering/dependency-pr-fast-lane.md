@@ -50,7 +50,6 @@ The required evidence is deliberately bounded:
   - npm: `./gradlew testWebviewDependencyContract`; build/dev dependencies are covered by the mandatory renderer/plugin build, while runtime renderer dependencies are exercised by the role-based renderer dependency contract
   - Gradle libraries: `./gradlew testClasses integrationTestClasses`
 - **Dependency Review** remains mandatory with its existing severity gate.
-- **PR Metadata Safety** remains mandatory.
 - **Merge Gate** remains the single stable required context.
 
 The following expensive full-product evidence becomes non-applicable only for a

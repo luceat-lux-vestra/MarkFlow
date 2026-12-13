@@ -1,9 +1,4 @@
-# Repository hardening checks. Pull-request execution is deliberately scoped to
-# hardening-sensitive repository inputs; scheduled/manual runs remain the complete
-# credential-less drift audit. Privileged live GitHub administration readback remains
-# an explicit opt-in boundary and is never inferred from a successful offline audit.
-
-name: Hardening audit
+name: Workflow checks
 
 on:
   pull_request:
@@ -24,56 +19,26 @@ on:
       - 'GOVERNANCE.md'
       - 'docs/architecture/**'
       - 'docs/release/**'
-  schedule:
-    - cron: '17 3 * * 1'
-  workflow_dispatch:
-    inputs:
-      target_sha:
-        description: Exact trusted main commit SHA to audit; defaults to the dispatch ref.
-        required: false
-        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: hardening-audit-${{ inputs.target_sha || github.event.pull_request.number || github.ref }}
+  group: workflow-checks-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
-  audit:
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
-    name: Hardening audit
+  validate:
+    name: Workflow checks
+    if: github.event.pull_request.draft == false
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 20
     steps:
-      - name: Validate dispatched target
-        if: ${{ github.event_name == 'workflow_dispatch' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TARGET_SHA: ${{ inputs.target_sha || github.sha }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-        run: |
-          set -euo pipefail
-          [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Recovery target is not an exact 40-hex commit SHA."; exit 1; }
-          comparison="$(gh api "repos/$GITHUB_REPOSITORY/compare/$TARGET_SHA...$DEFAULT_BRANCH")"
-          status="$(jq -r '.status // empty' <<<"$comparison")"
-          base_sha="$(jq -r '.base_commit.sha // empty' <<<"$comparison")"
-          merge_base_sha="$(jq -r '.merge_base_commit.sha // empty' <<<"$comparison")"
-          if [[ "$base_sha" != "$TARGET_SHA" || "$merge_base_sha" != "$TARGET_SHA" || ( "$status" != "ahead" && "$status" != "identical" ) ]]; then
-            echo "::error::Recovery target is not the current default branch or one of its ancestors."
-            exit 1
-          fi
-          printf 'Validated main-history target: %s\n' "$TARGET_SHA"
-
       - name: Fetch Sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event_name == 'workflow_dispatch' && inputs.target_sha || github.sha }}
+          ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
-
-      - name: Verify squash message guard fixtures
-        run: python3 .github/scripts/check-squash-message-safety.py --self-test
 
       - name: Verify issue metadata reconciliation
         run: node --test .github/scripts/issue-metadata.test.cjs .github/scripts/issue-metadata-workflow.test.cjs
@@ -149,21 +114,31 @@ jobs:
             exit 1
           fi
 
-      - name: Run offline merge-gate audit
-        run: bash .github/scripts/hardening-audit.sh --mode gate --no-network
+      - name: Test CI classifiers and package evidence
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/check-qodana-sarif.py --self-test
+          python3 -I .github/scripts/pr-ci-evidence-scope.py --self-test
+          python3 .github/scripts/docs-only-scope.py --self-test
+          python3 .github/scripts/dependency-pr-fast-lane.py --self-test
+          python3 .github/scripts/runtime-package.py self-test
+          python3 .github/scripts/validate-ci-package-test.py
 
-      - name: Verify repository hardening contract
-        run: bash .github/scripts/repository-hardening-contract.sh
+      - name: Test runtime evidence tooling
+        run: |
+          set -euo pipefail
+          bash .github/scripts/run-full-differential-with-watchdog.sh --self-test
+          python3 .github/scripts/check-starter-driver-diagnostics.py --self-test
+          python3 .github/scripts/targeted-e2e-selection.py --self-test
+          python3 .github/scripts/targeted-e2e-selection.py --root . --self-test
+          bash .github/scripts/install-starter-jcef-apparmor.sh --self-test
+          python3 .github/scripts/check-owned-native-probe-contract.py .github/workflows/native-runtime-evidence.yml .github/scripts/run-owned-native-file-editor-probe.sh
 
       - name: Verify full differential cadence regression fixtures
         run: python3 .github/scripts/check-full-differential-cadence.py
 
       - name: Verify coordinated toolchain declarations and regression fixtures
         run: python3 .github/scripts/check-toolchain-lifecycle.py --self-test
-
-      - name: Check upstream toolchain targets
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-        run: python3 .github/scripts/check-toolchain-lifecycle.py --upstream
 
       - name: Verify protected-main Gradle cache seed guards
         run: bash .github/scripts/check-gradle-cache-seed.sh
@@ -182,30 +157,3 @@ jobs:
 
       - name: Verify Marketplace exact-SHA Qodana evidence controls
         run: python3 .github/scripts/release-qodana-gate.py --self-test
-
-  live-readback:
-    name: Live hardening readback
-    if: ${{ vars.HARDENING_LIVE_READBACK_ENABLED == 'true' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && (github.event_name == 'schedule' || (github.ref_name == github.event.repository.default_branch && inputs.target_sha == '')) }}
-    runs-on: ubuntu-26.04-arm
-    timeout-minutes: 15
-    permissions:
-      contents: read
-    steps:
-      - name: Fetch Sources
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ github.event.repository.default_branch }}
-          persist-credentials: false
-
-      - name: Run authoritative live readback
-        env:
-          GITHUB_REPOSITORY: ${{ github.repository }}
-          HARDENING_AUDIT_TOKEN: ${{ secrets.HARDENING_AUDIT_TOKEN }}
-        run: |
-          set -euo pipefail
-          if [ -z "${HARDENING_AUDIT_TOKEN:-}" ]; then
-            echo "::error::Privileged live readback was explicitly enabled but HARDENING_AUDIT_TOKEN is not provisioned."
-            echo "::error::Disable HARDENING_LIVE_READBACK_ENABLED or provision a least-privilege repository-administration credential."
-            exit 1
-          fi
-          bash .github/scripts/hardening-audit.sh --mode report

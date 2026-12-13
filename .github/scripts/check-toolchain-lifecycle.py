@@ -89,8 +89,7 @@ def resolver_dependency(job):
 # but only with the complete reviewed conjunction of mandatory successes.
 OPTIONAL_DEPENDENCY_GUARD = (
     "    if: " + "$" + "{{ !cancelled() && needs.headEvidence.result == 'success'"
-    " && needs.java-lts.result == 'success'"
-    " && needs.headEvidence.outputs.reuse_product_evidence != 'true' }}"
+    " && needs.java-lts.result == 'success' }}"
 )
 
 
