@@ -41,8 +41,8 @@ applies to an agent's behavior, not only to the text of a prompt or a specific U
   [agent recovery contract](agent-recovery.md) remains authoritative for
   GitHub-specific crash recovery, canonical Issue checkpoint comments,
   and concurrent mutation safety; AGENTS.md and GOVERNANCE.md own local CI/review scope.
-  `AGENTS.md`, product contracts, and the checked-in merge-gate policy own
-  domain and native enforcement obligations. Do not duplicate those authorities here.
+  `AGENTS.md`, product contracts, `GOVERNANCE.md`, the active GitHub ruleset,
+  and actual workflow definitions own domain and native enforcement obligations. Do not duplicate those authorities here.
 
 ## 2. One authorized execution cycle = one bounded work unit
 

@@ -75,8 +75,7 @@ jobs:
           import sys
 
           raw = subprocess.check_output([
-              "git", "diff", "--name-status", "-z", "--find-renames",
-              "--find-copies", "--find-copies-harder", "-l0",
+              "git", "diff", "--name-status", "-z", "--no-renames",
               sys.argv[1], sys.argv[2], "--",
           ], timeout=90)
           fields = raw.split(b"\x00")
@@ -100,12 +99,6 @@ jobs:
                   path = safe_name(fields[pos])
                   pos += 1
                   rows.append(f"{status_names[status]}\t{path}\t\n")
-              elif (status[:1] in (b"R", b"C") and status[1:].isdigit()
-                      and 0 <= int(status[1:]) <= 100 and pos + 1 < len(fields)):
-                  previous, path = map(safe_name, fields[pos:pos + 2])
-                  pos += 2
-                  kind = "renamed" if status[:1] == b"R" else "copied"
-                  rows.append(f"{kind}\t{path}\t{previous}\n")
               else:
                   raise SystemExit("Unsupported changed-file status or arity")
           pathlib.Path(sys.argv[3]).write_text("".join(rows), encoding="utf-8")
