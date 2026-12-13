@@ -1,3 +1,4 @@
+// #695 patched isolated CI acceptance fixture; never merge this branch.
 package com.algorist.markflow.editor.native
 
 import com.intellij.openapi.application.ApplicationManager
