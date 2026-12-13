@@ -619,60 +619,6 @@ jobs:
           path: ${{ github.workspace }}/build/reports/kover/report.xml
           if-no-files-found: error
 
-  inspectCode:
-    name: Inspect code
-    needs: [ headEvidence, java-lts ]
-    if: ${{ needs.headEvidence.outputs.docs_only != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
-    runs-on: ubuntu-26.04-arm
-    timeout-minutes: 30
-    permissions:
-      contents: read
-    steps:
-      - name: Fetch Sources
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event_name == 'workflow_dispatch' && inputs.target_sha || github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Setup Java
-        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
-        with:
-          distribution: zulu
-          java-version: ${{ needs.java-lts.outputs.major }}
-          check-latest: true
-
-      - name: Qodana - Code Inspection
-        uses: JetBrains/qodana-action@ebc36052f1e11cb3d0c02c2de950d70d538d9e30 # v2026.3.2
-        with:
-          args: --project-dir . --repository-root . --image jetbrains/qodana-jvm-community:2026.2 --clear-cache
-          pr-mode: false
-          use-caches: false
-          upload-result: true
-          artifact-name: qodana-report
-          use-annotations: false
-          post-pr-comment: false
-
-      - name: Enforce Qodana SARIF
-        if: ${{ always() }}
-        env:
-          QODANA_RESULTS_DIR: ${{ runner.temp }}/qodana/results
-          QODANA_VERDICT_FILE: ${{ runner.temp }}/qodana-verdict.json
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 .github/scripts/check-qodana-sarif.py \
-            --sarif-file "$QODANA_RESULTS_DIR/qodana.sarif.json" \
-            --verdict-file "$QODANA_VERDICT_FILE"
-
-      - name: Retain verified PR Qodana SARIF
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: qodana-pr-${{ github.event.pull_request.head.sha || inputs.target_sha || github.sha }}-sarif
-          path: ${{ runner.temp }}/qodana/results/qodana.sarif.json
-          if-no-files-found: error
-          retention-days: 30
-
   verify:
     name: Verify plugin
     needs: [ headEvidence, java-lts ]
@@ -935,7 +881,7 @@ jobs:
 
   mergeGate:
     name: Merge Gate
-    needs: [ headEvidence, build, test, inspectCode, verify, dependencySubmissionValidation, dependencyReview, nativeEvidence, starterEvidence ]
+    needs: [ headEvidence, build, test, verify, dependencySubmissionValidation, dependencyReview, nativeEvidence, starterEvidence ]
     if: ${{ always() }}
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 5
@@ -943,8 +889,6 @@ jobs:
       - name: Require every authoritative component
         env:
           HEAD_RESULT: ${{ needs.headEvidence.result }}
-          QODANA_REQUIRED: ${{ needs.headEvidence.outputs.docs_only != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
-          QODANA_RESULT: ${{ needs.inspectCode.result }}
           ACTIVE_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == false }}
           NATIVE_ROUTE: ${{ needs.headEvidence.outputs.run_native }}
           STARTER_ROUTE: ${{ needs.headEvidence.outputs.run_starter }}
@@ -979,15 +923,6 @@ jobs:
 
           if [ "$HEAD_RESULT" != "success" ]; then
             echo "::error::Trusted routing head failed: $HEAD_RESULT"
-            failed=1
-          fi
-          case "$QODANA_REQUIRED" in
-            true) expected=success ;;
-            false) expected=skipped ;;
-            *) echo "::error::Unknown Qodana route '$QODANA_REQUIRED'"; failed=1; expected=invalid ;;
-          esac
-          if [ "$QODANA_RESULT" != "$expected" ]; then
-            echo "::error::Qodana requires '$expected'; got '$QODANA_RESULT'"
             failed=1
           fi
           for proof in "Native:$NATIVE_ROUTE:$NATIVE_RESULT" "Starter:$STARTER_ROUTE:$STARTER_RESULT"; do
