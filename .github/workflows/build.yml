@@ -141,6 +141,16 @@ jobs:
             git show "$ref:$path" > "$output"
           }
 
+          read_dependency_pair() {
+            local path="$1" name="$2"
+            fetch_content "$MERGE_BASE" "$path" "$tmp/base-$name" &&
+              fetch_content "$HEAD_SHA" "$path" "$tmp/head-$name" &&
+              fetch_content "$BASE_SHA" "$path" "$tmp/target-$name" &&
+              fetch_content "$MERGE_SHA" "$path" "$tmp/merged-$name" &&
+              cmp -s "$tmp/base-$name" "$tmp/target-$name" &&
+              cmp -s "$tmp/head-$name" "$tmp/merged-$name"
+          }
+
           if [ "$EVENT_NAME" != "pull_request" ]; then
             echo "Non-PR validation always uses the full product-validation path."
           elif ! [[ "$EXPECTED_COUNT" =~ ^[1-9][0-9]*$ ]]; then
@@ -185,33 +195,17 @@ jobs:
                 fi
 
                 if [ "$npm_only" = true ]; then
-                  for spec in \
-                    "$MERGE_BASE:webview/package.json:base-package.json" \
-                    "$HEAD_SHA:webview/package.json:head-package.json" \
-                    "$MERGE_BASE:webview/package-lock.json:base-package-lock.json" \
-                    "$HEAD_SHA:webview/package-lock.json:head-package-lock.json"; do
-                    ref="${spec%%:*}"
-                    rest="${spec#*:}"
-                    path="${rest%%:*}"
-                    output="${rest#*:}"
-                    if ! fetch_content "$ref" "$path" "$tmp/$output"; then
-                      dep_inputs_ok=false
-                      break
-                    fi
-                  done
-                  if [ "$dep_inputs_ok" = true ]; then
+                  if read_dependency_pair "webview/package.json" "package.json" &&
+                     read_dependency_pair "webview/package-lock.json" "package-lock.json"; then
                     dep_args+=(--base-package-json "$tmp/base-package.json")
                     dep_args+=(--head-package-json "$tmp/head-package.json")
                     dep_args+=(--base-package-lock "$tmp/base-package-lock.json")
                     dep_args+=(--head-package-lock "$tmp/head-package-lock.json")
+                  else
+                    dep_inputs_ok=false
                   fi
                 elif [ "$gradle_catalog_only" = true ]; then
-                  if fetch_content "$MERGE_BASE" "gradle/libs.versions.toml" "$tmp/base-catalog.toml" && \
-                     fetch_content "$HEAD_SHA" "gradle/libs.versions.toml" "$tmp/head-catalog.toml" && \
-                     fetch_content "$BASE_SHA" "gradle/libs.versions.toml" "$tmp/target-catalog.toml" && \
-                     fetch_content "$MERGE_SHA" "gradle/libs.versions.toml" "$tmp/merged-catalog.toml" && \
-                     cmp -s "$tmp/base-catalog.toml" "$tmp/target-catalog.toml" && \
-                     cmp -s "$tmp/head-catalog.toml" "$tmp/merged-catalog.toml"; then
+                  if read_dependency_pair "gradle/libs.versions.toml" "catalog.toml"; then
                     dep_args+=(--base-gradle-catalog "$tmp/base-catalog.toml")
                     dep_args+=(--head-gradle-catalog "$tmp/head-catalog.toml")
                   else

@@ -95,7 +95,7 @@ The workflow must:
 1. compute one bounded Git change range from the event merge-base to PR HEAD; preserve detected rename/copy provenance and reject unsupported records;
 2. load classifiers from the trusted event base SHA;
 3. share that immutable range and its record count with all scope decisions; use GitHub's PR author for the dependency fast lane;
-4. read merge-base/head dependency metadata from the same Git objects; for Gradle, require the target-base catalog to match the merge-base catalog and the synthetic merge catalog to match the PR-head catalog byte-for-byte, otherwise use full CI;
+4. read merge-base/head dependency metadata from the same Git objects; for each required file (both npm manifest and lockfile, or the Gradle catalog), require the target-base bytes to match the merge-base bytes and the synthetic merge bytes to match the PR-head bytes, otherwise use full CI;
 5. validate output shape; classifier self-tests run in workflow checks on changes;
 6. fail closed to full CI on any unavailable/malformed input.
 
