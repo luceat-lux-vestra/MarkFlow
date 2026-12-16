@@ -32,7 +32,7 @@ Required user-path coverage remains:
 - split-editor behavior where the Driver path is stable;
 - renderer-unavailable degraded editing.
 
-For ordinary product PRs, each required stable shard and the canonical journey execute once on fresh CI runners against the shared exact plugin ZIP. The canonical journey itself traverses production native opening/presentation, source reveal, source-local editing and Markdown-aware paste, Undo/Redo, table and task interaction, host resource/navigation discovery, Mermaid/KaTeX rendering, raw-HTML presentation, save, close, reopen, and exact persisted bytes.
+For full-qualification runs (protected `main`, manual dispatch, or PRs labeled `run-full-e2e`), each required stable shard and the canonical journey execute once on fresh CI runners against the shared exact plugin ZIP. The canonical journey itself traverses production native opening/presentation, source reveal, source-local editing and Markdown-aware paste, Undo/Redo, table and task interaction, host resource/navigation discovery, Mermaid/KaTeX rendering, raw-HTML presentation, save, close, reopen, and exact persisted bytes.
 
 ## Deterministic visual acceptance
 
