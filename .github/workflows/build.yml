@@ -134,6 +134,9 @@ jobs:
           dependency_fast_lane=false
           dependency_ecosystem=none
           dependency_reason=not-applicable
+          scope_valid=false
+          docs_scope_ok=false
+          dep_scope_ok=false
 
           fetch_content() {
             local ref="$1" path="$2" output="$3"
@@ -166,6 +169,7 @@ jobs:
                 status=$?
                 if [ "$status" -eq 0 ] && { [ "$result" = "true" ] || [ "$result" = "false" ]; }; then
                   docs_only="$result"
+                  docs_scope_ok=true
                 else
                   echo "::warning::Docs-only classifier failed or returned an invalid result; using full validation."
                   cat "$tmp/docs.err" >&2 || true
@@ -176,6 +180,7 @@ jobs:
 
               if [ "$PR_ACTOR" != "dependabot[bot]" ]; then
                 dependency_reason=actor-not-dependabot
+                dep_scope_ok=true
               elif fetch_content "$BASE_SHA" ".github/scripts/dependency-pr-fast-lane.py" "$tmp/dependency-classifier.py"; then
                 dep_args=(--actor "$PR_ACTOR" --expected-count "$EXPECTED_COUNT")
                 dep_inputs_ok=true
@@ -229,6 +234,7 @@ jobs:
                       dependency_fast_lane="$candidate_fast"
                       dependency_ecosystem="$candidate_ecosystem"
                       dependency_reason="${reason_line#*=}"
+                      dep_scope_ok=true
                     else
                       echo "::warning::Fast-lane classifier returned an invalid fast ecosystem; using full validation."
                     fi
@@ -246,19 +252,25 @@ jobs:
             fi
           fi
 
+          if [ "$docs_scope_ok" = "true" ] && [ "$dep_scope_ok" = "true" ]; then
+            scope_valid=true
+          fi
+
           if [ "$docs_only" = "true" ] && [ "$dependency_fast_lane" = "true" ]; then
             echo "::warning::Conflicting trusted scope classifications; disabling dependency fast lane."
             dependency_fast_lane=false
             dependency_ecosystem=none
             dependency_reason=scope-conflict
+            scope_valid=false
           fi
 
           {
             echo "docs_only=$docs_only"
             echo "dependency_fast_lane=$dependency_fast_lane"
             echo "dependency_ecosystem=$dependency_ecosystem"
+            echo "scope_valid=$scope_valid"
           } >> "$GITHUB_OUTPUT"
-          echo "docs-only fast path: $docs_only"
+          echo "docs-only fast path: $docs_only (scope_valid=$scope_valid)"
           echo "dependency fast lane: $dependency_fast_lane ecosystem=$dependency_ecosystem reason=$dependency_reason"
 
       - name: Route specialized PR evidence using trusted base
@@ -269,6 +281,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           EXPECTED_COUNT: ${{ steps.range.outputs.count }}
           DEPENDENCY_FAST_LANE: ${{ steps.change-scope.outputs.dependency_fast_lane }}
+          SCOPE_VALID: ${{ steps.change-scope.outputs.scope_valid }}
           REQUEST_FULL: ${{ contains(github.event.pull_request.labels.*.name, 'run-full-e2e') }}
         run: |
           set -uo pipefail
@@ -283,13 +296,13 @@ jobs:
             run_starter=false
             echo "Trusted dependency fast lane makes Native/Starter full-product evidence non-applicable."
           elif [ "$EVENT_NAME" = "pull_request" ]; then
-            if [[ "$EXPECTED_COUNT" =~ ^[1-9][0-9]*$ ]]; then
+            if [ "$SCOPE_VALID" = "true" ] && [[ "$EXPECTED_COUNT" =~ ^[1-9][0-9]*$ ]]; then
               full_qualification=false
               run_native=false
               run_starter=false
               echo "Ordinary PR fast route selected; full Plugin Verifier, Kover, Native and Starter qualification runs on main, workflow_dispatch, or PRs labeled run-full-e2e."
             else
-              echo "::warning::Unknown changed-file count; failing closed to full qualification."
+              echo "::warning::Scope classification incomplete or unknown changed-file count (scope_valid=$SCOPE_VALID); failing closed to full qualification."
             fi
           fi
           {
