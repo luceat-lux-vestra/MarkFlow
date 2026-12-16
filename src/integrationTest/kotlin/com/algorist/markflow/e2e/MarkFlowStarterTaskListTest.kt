@@ -129,7 +129,7 @@ class MarkFlowStarterTaskListTest {
                 checker = { (source, checked) -> source == expectedToggledSource && checked == 2 },
             )
 
-            markFlow.save(editor)
+            markFlow.save(editor, fixturePath, expectedToggledSource)
             check(!markFlow.isDirty(editor)) {
                 "saving toggled task list must clear platform dirty tracking"
             }

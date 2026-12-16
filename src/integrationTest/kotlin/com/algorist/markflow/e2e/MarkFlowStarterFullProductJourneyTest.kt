@@ -13,7 +13,6 @@ import com.intellij.ide.starter.project.LocalProjectInfo
 import com.intellij.ide.starter.runner.Starter
 import com.intellij.tools.ide.starter.product.idea.ultimate.IdeaUltimate
 import org.junit.jupiter.api.Test
-import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.time.Duration.Companion.minutes
@@ -236,15 +235,8 @@ class MarkFlowStarterFullProductJourneyTest {
                 val persistenceMarker = "\nCanonical full-product persistence marker"
                 markFlow.appendAtEnd(readme, persistenceMarker)
                 val persistedReadme = readmeSource + persistenceMarker
-                val persistedReadmeBytes = persistedReadme.toByteArray(StandardCharsets.UTF_8)
                 check(markFlow.source(readme) == persistedReadme)
-                markFlow.save(readme)
-                waitFor(
-                    message = "canonical saved bytes reach disk",
-                    timeout = 10.seconds,
-                    getter = { Files.readAllBytes(readmePath) },
-                    checker = { bytes -> bytes.contentEquals(persistedReadmeBytes) },
-                )
+                markFlow.save(readme, readmePath, persistedReadme)
                 markFlow.close(readme)
                 val reopenedReadme = markFlow.openMarkdown("README.md")
                 check(markFlow.source(reopenedReadme) == persistedReadme)
@@ -295,7 +287,7 @@ class MarkFlowStarterFullProductJourneyTest {
                     getter = { markFlow.source(listIndent) to markFlow.listMaxDepth(listIndent) },
                     checker = { (source, depth) -> source == listIndentSource && depth == 0 },
                 )
-                markFlow.save(listIndent)
+                markFlow.save(listIndent, listIndentPath, listIndentSource)
                 check(Files.readString(listIndentPath) == listIndentSource)
                 markFlow.close(listIndent)
 
@@ -352,7 +344,7 @@ class MarkFlowStarterFullProductJourneyTest {
                     getter = { markFlow.source(tasks) },
                     checker = { it == tasksSource },
                 )
-                markFlow.save(tasks)
+                markFlow.save(tasks, tasksPath, tasksSource)
                 check(Files.readString(tasksPath) == tasksSource)
                 markFlow.close(tasks)
 
@@ -587,7 +579,7 @@ graph TD
                     checker = { it == 3 },
                 )
                 check(markFlow.source(production) == productionSource)
-                markFlow.save(production)
+                markFlow.save(production, productionPath, productionSource)
                 check(Files.readString(productionPath) == productionSource)
                 markFlow.close(production)
             }
