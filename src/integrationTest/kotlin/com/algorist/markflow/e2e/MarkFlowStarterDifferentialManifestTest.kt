@@ -631,13 +631,16 @@ class MarkFlowStarterDifferentialManifestTest {
                 Files.write(productFixture, heading.bytes)
             }
             if (!controlledFullCorpus) {
-                selected.firstOrNull { it.comparable }?.let { firstComparable ->
-                    val sharedRefFixture = project.resolve("__markflow_bundled_reference__.md")
-                    check(!Files.exists(sharedRefFixture)) {
-                        "Shared bundled reference fixture collision"
+                selected.filter { it.comparable }
+                    .sortedBy { if (it.id.startsWith("mermaid-")) 0 else 1 }
+                    .firstOrNull()
+                    ?.let { firstComparable ->
+                        val sharedRefFixture = project.resolve("__markflow_bundled_reference__.md")
+                        check(!Files.exists(sharedRefFixture)) {
+                            "Shared bundled reference fixture collision"
+                        }
+                        Files.write(sharedRefFixture, firstComparable.bytes)
                     }
-                    Files.write(sharedRefFixture, firstComparable.bytes)
-                }
             }
             Files.deleteIfExists(output.resolve("shared-reference-close-lifecycle.txt"))
             Files.deleteIfExists(output.resolve("shared-reference-close-failure.txt"))
@@ -2150,6 +2153,7 @@ class MarkFlowStarterDifferentialManifestTest {
                 heartbeat("native-pass-complete")
                 if (!controlledFullCorpus && deferredDriverFailure == null) {
                     val comparableEntries = selected.filter { it.comparable }
+                        .sortedBy { if (it.id.startsWith("mermaid-")) 0 else 1 }
                     if (comparableEntries.isNotEmpty()) {
                         val sharedRefFileName = "__markflow_bundled_reference__.md"
                         val sharedRefPath = project.resolve(sharedRefFileName)
@@ -2430,6 +2434,51 @@ class MarkFlowStarterDifferentialManifestTest {
                                                 generalDocumentPreviewScrollProbe(entry.line)
                                             ) + "\n"
                                         )
+                                    }
+                                    if (entry.id.startsWith("mermaid-")) {
+                                        if (entry.id == "mermaid-flowchart-minimal" ||
+                                            entry.id == "mermaid-gantt"
+                                        ) {
+                                            val requiredLabel = if (entry.id == "mermaid-gantt") {
+                                                "MarkFlow Example Schedule"
+                                            } else {
+                                                "Rendered correctly?"
+                                            }
+                                            waitFor(
+                                                message = "Bundled Preview Mermaid SVG rendered for: " + entry.id,
+                                                timeout = 25.seconds,
+                                                getter = {
+                                                    driver.ui.jcef().callJs(
+                                                        mermaidReferenceSvgProbe(requiredLabel)
+                                                    )
+                                                },
+                                                checker = {
+                                                    it.startsWith(
+                                                        "schema=markflow-reference-mermaid-svg-dom-geometry/v1\n"
+                                                    )
+                                                },
+                                            )
+                                        } else {
+                                            waitFor(
+                                                message = "Bundled Preview Mermaid SVG rendered for: " + entry.id,
+                                                timeout = 25.seconds,
+                                                getter = {
+                                                    driver.ui.jcef().callJs(
+                                                        """
+                                                            (() => {
+                                                              const svgs = Array.from(document.querySelectorAll('svg'));
+                                                              const sized = svgs.filter(svg => {
+                                                                const r = svg.getBoundingClientRect();
+                                                                return r.width > 40 && r.height > 40;
+                                                              });
+                                                              return sized.length > 0 ? 'MERMAID_SVG_READY:' + sized.length : 'WAITING:' + svgs.length;
+                                                            })()
+                                                        """.trimIndent()
+                                                    )
+                                                },
+                                                checker = { it.startsWith("MERMAID_SVG_READY:") },
+                                            )
+                                        }
                                     }
                                     fun captureReferencePaint(): Boolean {
                                         referencePaintAttempts++
