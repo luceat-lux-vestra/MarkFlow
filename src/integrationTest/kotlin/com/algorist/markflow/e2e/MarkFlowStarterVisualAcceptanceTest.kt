@@ -227,6 +227,16 @@ class MarkFlowStarterVisualAcceptanceTest {
                     )
                     val actualPath = actualRoot.resolve("${spec.name}.png")
                     ImageIO.write(image, "png", actualPath.toFile())
+                    if (spec.name == "derived") {
+                        val geometry = driver.withContext(OnDispatcher.EDT) {
+                            visual.displayMathRasterEvidence(editor.editor)
+                        }
+                        Files.writeString(
+                            actualRoot.resolve("derived-math-raster-geometry.txt"),
+                            geometry,
+                            StandardCharsets.UTF_8,
+                        )
+                    }
                     if (spec.name == "structure") {
                         // Keep the screen capture unchanged; sample existing native layout only
                         // after the captured raster and before closing this exact editor.
@@ -666,6 +676,7 @@ private interface NativeVisualAcceptanceE2EBridgeRemote {
     fun contentWidth(editor: Editor): Int
     fun contentHeight(editor: Editor): Int
     fun visualEvidence(editor: Editor): String
+    fun displayMathRasterEvidence(editor: Editor): String
     fun structureGeometryEvidence(editor: Editor): String
 }
 

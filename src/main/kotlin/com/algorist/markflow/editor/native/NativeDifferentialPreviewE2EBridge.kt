@@ -917,22 +917,19 @@ internal object NativeDifferentialPreviewE2EBridge {
         val region = editor.scrollingModel.visibleArea
         val rasterInlays = editor.inlayModel
             .getBlockElementsInRange(0, editor.document.textLength)
-            .filter { it.renderer.javaClass.name.endsWith(".NativeRasterInlayRenderer") }
+            .filter { it.renderer is NativeRasterInlayRenderer }
         val records = rasterInlays.mapIndexed { index, inlay ->
-            val renderer = inlay.renderer
-            val field = renderer.javaClass.getDeclaredField("image")
-            check(field.trySetAccessible()) { "Stage D native raster image field changed" }
-            val image = field.get(renderer) as? java.awt.image.BufferedImage
-                ?: error("Stage D inlay does not contain a decoded BufferedImage")
-            val displayedWidth = inlay.widthInPixels
-            val displayedHeight = inlay.heightInPixels
-            val intrinsicWidth = image.width
-            val intrinsicHeight = image.height
-            check(rasterAspectPreserved(intrinsicWidth, intrinsicHeight, displayedWidth, displayedHeight)) {
-                "Stage D detected nonuniform native raster scaling or collapsed dimensions"
-            }
+            val renderer = inlay.renderer as NativeRasterInlayRenderer
             val bounds = requireNotNull(inlay.bounds) {
                 "Stage D decoded raster lacks a real inlay bounds rectangle"
+            }
+            val raster = renderer.rasterDrawBounds(bounds)
+            val displayedWidth = raster.width
+            val displayedHeight = raster.height
+            val intrinsicWidth = renderer.decodedRasterWidth
+            val intrinsicHeight = renderer.decodedRasterHeight
+            check(rasterAspectPreserved(intrinsicWidth, intrinsicHeight, displayedWidth, displayedHeight)) {
+                "Stage D detected nonuniform native raster scaling or collapsed dimensions"
             }
             val line = editor.document.getLineNumber(inlay.offset.coerceAtMost(editor.document.textLength))
             listOf(
