@@ -630,6 +630,17 @@ class MarkFlowStarterDifferentialManifestTest {
                 check(!Files.exists(productFixture))
                 Files.write(productFixture, heading.bytes)
             }
+            if (!controlledFullCorpus) {
+                selected.firstOrNull { it.comparable }?.let { firstComparable ->
+                    val sharedRefFixture = project.resolve("__markflow_bundled_reference__.md")
+                    check(!Files.exists(sharedRefFixture)) {
+                        "Shared bundled reference fixture collision"
+                    }
+                    Files.write(sharedRefFixture, firstComparable.bytes)
+                }
+            }
+            Files.deleteIfExists(output.resolve("shared-reference-close-lifecycle.txt"))
+            Files.deleteIfExists(output.resolve("shared-reference-close-failure.txt"))
             selected.forEach { entry ->
                 val target = project.resolve(entry.id + ".md")
                 check(!Files.exists(target)) { "Capture fixture collision" }
@@ -2142,11 +2153,10 @@ class MarkFlowStarterDifferentialManifestTest {
                     if (comparableEntries.isNotEmpty()) {
                         val sharedRefFileName = "__markflow_bundled_reference__.md"
                         val sharedRefPath = project.resolve(sharedRefFileName)
-                        check(!Files.exists(sharedRefPath)) {
-                            "Shared bundled reference file collision: $sharedRefFileName"
+                        check(Files.exists(sharedRefPath)) {
+                            "Pre-created shared bundled reference fixture missing: $sharedRefFileName"
                         }
                         val firstEntry = comparableEntries.first()
-                        Files.write(sharedRefPath, firstEntry.bytes)
                         var refOpened:
                             com.intellij.driver.sdk.ui.components.common.JEditorUiComponent? = null
                         var refRemoteEditor: Editor? = null
