@@ -1,0 +1,18 @@
+name: MarkFlow 708 isolated Starter validation
+on:
+  push:
+    branches: [diagnostics/mf708-raster-geometry]
+    paths: [.github/workflows/mf708-diagnostic-once.yml]
+permissions: {}
+jobs:
+  java-lts:
+    uses: ./.github/workflows/java-lts.yml
+    permissions: {}
+  evidence:
+    needs: java-lts
+    uses: ./.github/workflows/starter-driver-e2e.yml
+    with:
+      java_lts: ${{ needs.java-lts.outputs.major }}
+    permissions:
+      contents: read
+      actions: read

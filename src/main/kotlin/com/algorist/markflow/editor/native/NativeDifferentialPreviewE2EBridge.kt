@@ -907,27 +907,22 @@ internal object NativeDifferentialPreviewE2EBridge {
     }
 
     /**
-     * Stage D: read-only native raster dimensions from the actual installed inlays.
-     * Private renderer image access is limited to this test-only bridge and fails
-     * closed if its runtime contract changes. The viewport does not imply a clipped
-     * artifact: a tall inlay may remain reachable by scrolling.
+     * Stage D: measure the decoded image and its actual draw size separately from
+     * the inlay's outer bounds. A tall inlay can remain reachable by scrolling.
      */
     fun nativeRasterGeometry(editor: Editor): String {
         ApplicationManager.getApplication().assertIsDispatchThread()
         val region = editor.scrollingModel.visibleArea
         val rasterInlays = editor.inlayModel
             .getBlockElementsInRange(0, editor.document.textLength)
-            .filter { it.renderer.javaClass.name.endsWith(".NativeRasterInlayRenderer") }
-        val records = rasterInlays.mapIndexed { index, inlay ->
-            val renderer = inlay.renderer
-            val field = renderer.javaClass.getDeclaredField("image")
-            check(field.trySetAccessible()) { "Stage D native raster image field changed" }
-            val image = field.get(renderer) as? java.awt.image.BufferedImage
-                ?: error("Stage D inlay does not contain a decoded BufferedImage")
-            val displayedWidth = inlay.widthInPixels
-            val displayedHeight = inlay.heightInPixels
-            val intrinsicWidth = image.width
-            val intrinsicHeight = image.height
+            .mapNotNull { inlay ->
+                nativeRasterDrawGeometry(inlay.renderer)?.let { inlay to it }
+            }
+        val records = rasterInlays.mapIndexed { index, (inlay, raster) ->
+            val displayedWidth = raster.drawnWidth
+            val displayedHeight = raster.drawnHeight
+            val intrinsicWidth = raster.intrinsicWidth
+            val intrinsicHeight = raster.intrinsicHeight
             check(rasterAspectPreserved(intrinsicWidth, intrinsicHeight, displayedWidth, displayedHeight)) {
                 "Stage D detected nonuniform native raster scaling or collapsed dimensions"
             }

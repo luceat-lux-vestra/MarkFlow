@@ -934,6 +934,17 @@ private fun parseOpaqueHexColor(raw: String?): Color? {
 private const val MERMAID_SURFACE_BORDER_ALPHA = 36
 private const val IDE_SYNC_SURFACE_TINT_WEIGHT = 0.04
 
+internal data class NativeRasterDrawGeometry(
+    val intrinsicWidth: Int,
+    val intrinsicHeight: Int,
+    val drawnWidth: Int,
+    val drawnHeight: Int,
+)
+
+/** E2E evidence from the same dimensions used to paint; never includes card chrome. */
+internal fun nativeRasterDrawGeometry(renderer: EditorCustomElementRenderer): NativeRasterDrawGeometry? =
+    (renderer as? NativeRasterInlayRenderer)?.drawGeometry()
+
 private class NativeRasterInlayRenderer(
     private val editor: Editor,
     var projection: NativeDerivedProjection,
@@ -1004,6 +1015,11 @@ private class NativeRasterInlayRenderer(
         if (previousInterpolation != null) {
             graphics2D.setRenderingHint(RenderingHints.KEY_INTERPOLATION, previousInterpolation)
         }
+    }
+
+    fun drawGeometry(): NativeRasterDrawGeometry {
+        val (width, height) = dimensions()
+        return NativeRasterDrawGeometry(image.width, image.height, width, height)
     }
 
     private fun mermaidChromeInset(): Int =

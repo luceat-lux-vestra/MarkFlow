@@ -2308,6 +2308,12 @@ class MarkFlowStarterDifferentialManifestTest {
                                     1..shrinkRaster.getValue("intrinsic_height")) {
                                 "E11 SHRINK_TO_FIT enlarged or collapsed the rendered PNG"
                             }
+                            check(shrinkRaster.getValue("bounds_width") >
+                                    shrinkRaster.getValue("displayed_width") &&
+                                shrinkRaster.getValue("bounds_height") >
+                                    shrinkRaster.getValue("displayed_height")) {
+                                "E11 must measure the Mermaid raster separately from its padded inlay"
+                            }
                             Files.writeString(
                                 dest.resolve("mermaid-shrink-native-raster-geometry.txt"),
                                 shrinkEvidence
