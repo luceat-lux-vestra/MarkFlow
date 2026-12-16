@@ -24,7 +24,7 @@ is limited to versions of existing dependencies.
 This covers direct, development, and transitive lock-resolution updates.
 
 Dependency add/remove, package scripts/metadata changes, lockfile schema/root
-identity changes, rename/copy, or mixed files fall back to full CI.
+identity changes, added or removed paths, or mixed files fall back to full CI.
 
 ### Gradle
 
@@ -92,7 +92,7 @@ lane; the classifier itself does not gain a per-dependency whitelist.
 
 The workflow must:
 
-1. compute one bounded Git change range from the event merge-base to PR HEAD; preserve detected rename/copy provenance and reject unsupported records;
+1. compute the bounded Git change range from the event merge-base to PR HEAD with `--no-renames`. A move contributes a removal and an addition. A copy from an unchanged source contributes only the destination. Reject unsupported records.
 2. load classifiers from the trusted event base SHA;
 3. share that immutable range and its record count with all scope decisions; use GitHub's PR author for the dependency fast lane;
 4. read merge-base/head dependency metadata from the same Git objects; for each required file (both npm manifest and lockfile, or the Gradle catalog), require the target-base bytes to match the merge-base bytes and the synthetic merge bytes to match the PR-head bytes, otherwise use full CI;
