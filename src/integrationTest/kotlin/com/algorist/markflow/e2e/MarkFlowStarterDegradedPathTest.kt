@@ -244,7 +244,7 @@ class MarkFlowStarterDegradedPathTest {
                         "unsupported raw HTML was normalized or rewritten"
                     }
 
-                    markFlow.save(editor)
+                    markFlow.save(editor, fixturePath, expectedPersistedSource)
                     check(!markFlow.isDirty(editor)) {
                         "saving degraded-path edits must leave the authoritative Document clean"
                     }

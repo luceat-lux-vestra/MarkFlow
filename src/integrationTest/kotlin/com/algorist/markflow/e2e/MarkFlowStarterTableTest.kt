@@ -189,7 +189,7 @@ class MarkFlowStarterTableTest {
             "unsaved table edit changed fixture bytes before explicit save"
         }
 
-        markFlow.save(editor)
+        markFlow.save(editor, fixturePath, expectedEditedSource)
         check(!markFlow.isDirty(editor)) {
             "explicit SaveAll after table edit must clear platform dirty tracking"
         }
