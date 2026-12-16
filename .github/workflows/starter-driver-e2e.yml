@@ -18,6 +18,11 @@ on:
         description: 'Exact current work-branch HEAD SHA for manual targeted validation'
         required: false
         type: string
+      allow_main_ancestor:
+        description: 'Allow validated default-branch ancestor SHAs when called from Build recovery dispatch'
+        required: false
+        type: boolean
+        default: false
       mode:
         description: 'Full canonical suite or bounded manual diagnostic'
         required: false
@@ -82,8 +87,11 @@ jobs:
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.primary_artifact_id == '' }}
         shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
           REQUESTED_SHA: ${{ inputs.target_sha || '' }}
           DISPATCH_SHA: ${{ github.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          ALLOW_MAIN_ANCESTOR: ${{ inputs.allow_main_ancestor || false }}
           SELECTED_MODE: ${{ inputs.mode || 'full' }}
           ANCHOR_DIAGNOSTIC: ${{ inputs.source_anchor_four_case_capture || false }}
           OWNERSHIP_DIAGNOSTIC: ${{ inputs.source_ownership_diagnostic || false }}
@@ -92,7 +100,21 @@ jobs:
           set -euo pipefail
           if [ -n "$REQUESTED_SHA" ]; then
             [[ "$REQUESTED_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Invalid exact target SHA"; exit 1; }
-            [ "$REQUESTED_SHA" = "$DISPATCH_SHA" ] || { echo "::error::Manual target_sha must equal the --ref branch HEAD"; exit 1; }
+            if [ "$REQUESTED_SHA" != "$DISPATCH_SHA" ]; then
+              if [ "$ALLOW_MAIN_ANCESTOR" = "true" ]; then
+                comparison="$(gh api "repos/$GITHUB_REPOSITORY/compare/$REQUESTED_SHA...$DEFAULT_BRANCH")"
+                status="$(jq -r '.status // empty' <<<"$comparison")"
+                base_sha="$(jq -r '.base_commit.sha // empty' <<<"$comparison")"
+                merge_base_sha="$(jq -r '.merge_base_commit.sha // empty' <<<"$comparison")"
+                if [[ "$base_sha" != "$REQUESTED_SHA" || "$merge_base_sha" != "$REQUESTED_SHA" || ( "$status" != "ahead" && "$status" != "identical" ) ]]; then
+                  echo "::error::Recovery target is not the current default branch or one of its ancestors."
+                  exit 1
+                fi
+              else
+                echo "::error::Manual target_sha must equal the --ref branch HEAD"
+                exit 1
+              fi
+            fi
           fi
           if [ "$SELECTED_MODE" = "targeted" ]; then
             [ -n "$REQUESTED_SHA" ] || { echo "::error::Targeted mode requires explicit target_sha"; exit 1; }

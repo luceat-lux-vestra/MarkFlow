@@ -327,7 +327,7 @@ jobs:
     if: ${{ !cancelled() && needs.headEvidence.result == 'success' && needs.java-lts.result == 'success' }}
     env:
       JAVA_LTS_MAJOR: ${{ needs.java-lts.outputs.major }}
-      SHARED_RUNTIME_PACKAGE: ${{ needs.headEvidence.outputs.full_qualification == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (needs.headEvidence.outputs.run_starter == 'true' || (needs.headEvidence.outputs.run_native == 'true' && needs.headEvidence.outputs.docs_only != 'true')) }}
+      SHARED_RUNTIME_PACKAGE: ${{ needs.headEvidence.outputs.full_qualification == 'true' && ((github.event_name == 'pull_request' && github.event.pull_request.draft == false) || github.event_name == 'push') && (needs.headEvidence.outputs.run_starter == 'true' || (needs.headEvidence.outputs.run_native == 'true' && needs.headEvidence.outputs.docs_only != 'true')) }}
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 30
     outputs:
@@ -904,6 +904,7 @@ jobs:
       primary_artifact_id: ${{ needs.build.outputs.runtime_package_id }}
       primary_platform: ${{ needs.build.outputs.runtime_platform }}
       allow_local_primary: ${{ needs.headEvidence.outputs.docs_only == 'true' && needs.headEvidence.outputs.run_starter != 'true' }}
+      force_all_probes: ${{ needs.headEvidence.outputs.full_qualification == 'true' }}
       target_sha: ${{ inputs.target_sha || '' }}
     permissions:
       contents: read
@@ -922,6 +923,7 @@ jobs:
       java_lts: ${{ needs.java-lts.outputs.major }}
       primary_artifact_id: ${{ needs.build.outputs.runtime_package_id }}
       target_sha: ${{ inputs.target_sha || '' }}
+      allow_main_ancestor: ${{ github.event_name == 'workflow_dispatch' }}
     permissions:
       contents: read
       actions: read

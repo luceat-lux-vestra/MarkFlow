@@ -16,6 +16,10 @@ on:
         type: boolean
         required: false
         default: false
+      force_all_probes:
+        type: boolean
+        required: false
+        default: false
       java_lts:
         required: true
         type: string
@@ -106,10 +110,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
           PR_NUMBER: ${{ github.event.pull_request.number || '' }}
+          FORCE_ALL_PROBES: ${{ inputs.force_all_probes }}
         shell: bash
         run: |
           set -euo pipefail
-          if [ "$EVENT_NAME" != "pull_request" ]; then
+          if [ "$EVENT_NAME" != "pull_request" ] || [ "$FORCE_ALL_PROBES" = "true" ]; then
             for key in derived_renderer native_derived_presentation native_editing owned_file_editor_runtime native_host_resources native_image_import native_projection no_jcef_native_editing; do
               printf 'run_%s=true\n' "$key" >> "$GITHUB_OUTPUT"
             done
