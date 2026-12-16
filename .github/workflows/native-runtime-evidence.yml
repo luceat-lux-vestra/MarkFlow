@@ -16,6 +16,10 @@ on:
         type: boolean
         required: false
         default: false
+      force_all_probes:
+        type: boolean
+        required: false
+        default: false
       java_lts:
         required: true
         type: string
@@ -32,8 +36,8 @@ permissions:
   actions: read
 
 concurrency:
-  group: native-runtime-evidence-${{ inputs.target_sha || github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: native-runtime-evidence-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   NATIVE_FLOOR_PLATFORM: '2026.2.3'
@@ -73,6 +77,12 @@ jobs:
           set -euo pipefail
           if [ "$EVENT_NAME" = "pull_request" ]; then
             SOURCE_SHA="$PR_HEAD_SHA"
+          elif [ "$EVENT_NAME" = "push" ]; then
+            test "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH" || {
+              echo "::error::Push Native evidence requires default branch refs/heads/$DEFAULT_BRANCH."
+              exit 1
+            }
+            SOURCE_SHA="$DISPATCH_SHA"
           elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             SOURCE_SHA="${REQUESTED_SHA:-$DISPATCH_SHA}"
           else
@@ -100,10 +110,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
           PR_NUMBER: ${{ github.event.pull_request.number || '' }}
+          FORCE_ALL_PROBES: ${{ inputs.force_all_probes }}
         shell: bash
         run: |
           set -euo pipefail
-          if [ "$EVENT_NAME" != "pull_request" ]; then
+          if [ "$EVENT_NAME" != "pull_request" ] || [ "$FORCE_ALL_PROBES" = "true" ]; then
             for key in derived_renderer native_derived_presentation native_editing owned_file_editor_runtime native_host_resources native_image_import native_projection no_jcef_native_editing; do
               printf 'run_%s=true\n' "$key" >> "$GITHUB_OUTPUT"
             done
@@ -168,7 +179,7 @@ jobs:
           PY
 
       - name: Require canonical package when primary probes are routed
-        if: ${{ github.event_name == 'pull_request' && (steps.route.outputs.run_native_derived_presentation == 'true' || steps.route.outputs.run_native_editing == 'true' || steps.route.outputs.run_native_host_resources == 'true' || steps.route.outputs.run_native_image_import == 'true' || steps.route.outputs.run_native_projection == 'true') && !inputs.allow_local_primary }}
+        if: ${{ (github.event_name == 'pull_request' || inputs.primary_artifact_id != '') && (steps.route.outputs.run_native_derived_presentation == 'true' || steps.route.outputs.run_native_editing == 'true' || steps.route.outputs.run_native_host_resources == 'true' || steps.route.outputs.run_native_image_import == 'true' || steps.route.outputs.run_native_projection == 'true') && !inputs.allow_local_primary }}
         shell: bash
         env:
           PRIMARY_ID: ${{ inputs.primary_artifact_id }}
@@ -179,14 +190,14 @@ jobs:
           [[ "$PRIMARY_PLATFORM" =~ ^[0-9]+(\.[0-9]+)+$ ]] || exit 1
 
       - name: Fetch source for SDK-specific package
-        if: ${{ github.event_name == 'pull_request' && ((steps.route.outputs.run_derived_renderer == 'true' || steps.route.outputs.run_owned_file_editor_runtime == 'true' || steps.route.outputs.run_no_jcef_native_editing == 'true') || (inputs.allow_local_primary && inputs.primary_artifact_id == '' && (steps.route.outputs.run_native_derived_presentation == 'true' || steps.route.outputs.run_native_editing == 'true' || steps.route.outputs.run_native_host_resources == 'true' || steps.route.outputs.run_native_image_import == 'true' || steps.route.outputs.run_native_projection == 'true'))) }}
+        if: ${{ (github.event_name == 'pull_request' || inputs.primary_artifact_id != '') && ((steps.route.outputs.run_derived_renderer == 'true' || steps.route.outputs.run_owned_file_editor_runtime == 'true' || steps.route.outputs.run_no_jcef_native_editing == 'true') || (inputs.allow_local_primary && inputs.primary_artifact_id == '' && (steps.route.outputs.run_native_derived_presentation == 'true' || steps.route.outputs.run_native_editing == 'true' || steps.route.outputs.run_native_host_resources == 'true' || steps.route.outputs.run_native_image_import == 'true' || steps.route.outputs.run_native_projection == 'true'))) }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || (github.event_name == 'workflow_dispatch' && inputs.target_sha || github.sha) }}
           persist-credentials: false
 
       - name: Setup Java for SDK-specific package
-        if: ${{ github.event_name == 'pull_request' && ((steps.route.outputs.run_derived_renderer == 'true' || steps.route.outputs.run_owned_file_editor_runtime == 'true' || steps.route.outputs.run_no_jcef_native_editing == 'true') || (inputs.allow_local_primary && inputs.primary_artifact_id == '' && (steps.route.outputs.run_native_derived_presentation == 'true' || steps.route.outputs.run_native_editing == 'true' || steps.route.outputs.run_native_host_resources == 'true' || steps.route.outputs.run_native_image_import == 'true' || steps.route.outputs.run_native_projection == 'true'))) }}
+        if: ${{ (github.event_name == 'pull_request' || inputs.primary_artifact_id != '') && ((steps.route.outputs.run_derived_renderer == 'true' || steps.route.outputs.run_owned_file_editor_runtime == 'true' || steps.route.outputs.run_no_jcef_native_editing == 'true') || (inputs.allow_local_primary && inputs.primary_artifact_id == '' && (steps.route.outputs.run_native_derived_presentation == 'true' || steps.route.outputs.run_native_editing == 'true' || steps.route.outputs.run_native_host_resources == 'true' || steps.route.outputs.run_native_image_import == 'true' || steps.route.outputs.run_native_projection == 'true'))) }}
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
@@ -194,7 +205,7 @@ jobs:
           check-latest: true
 
       - name: Setup Gradle for SDK-specific package
-        if: ${{ github.event_name == 'pull_request' && ((steps.route.outputs.run_derived_renderer == 'true' || steps.route.outputs.run_owned_file_editor_runtime == 'true' || steps.route.outputs.run_no_jcef_native_editing == 'true') || (inputs.allow_local_primary && inputs.primary_artifact_id == '' && (steps.route.outputs.run_native_derived_presentation == 'true' || steps.route.outputs.run_native_editing == 'true' || steps.route.outputs.run_native_host_resources == 'true' || steps.route.outputs.run_native_image_import == 'true' || steps.route.outputs.run_native_projection == 'true'))) }}
+        if: ${{ (github.event_name == 'pull_request' || inputs.primary_artifact_id != '') && ((steps.route.outputs.run_derived_renderer == 'true' || steps.route.outputs.run_owned_file_editor_runtime == 'true' || steps.route.outputs.run_no_jcef_native_editing == 'true') || (inputs.allow_local_primary && inputs.primary_artifact_id == '' && (steps.route.outputs.run_native_derived_presentation == 'true' || steps.route.outputs.run_native_editing == 'true' || steps.route.outputs.run_native_host_resources == 'true' || steps.route.outputs.run_native_image_import == 'true' || steps.route.outputs.run_native_projection == 'true'))) }}
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
         with:
           cache-read-only: true
@@ -229,13 +240,12 @@ jobs:
           retention-days: 14
 
       - name: Build compatibility SDK package once
-        if: ${{ github.event_name == 'pull_request' && (steps.route.outputs.run_derived_renderer == 'true' || steps.route.outputs.run_owned_file_editor_runtime == 'true' || steps.route.outputs.run_no_jcef_native_editing == 'true') }}
+        if: ${{ (github.event_name == 'pull_request' || inputs.primary_artifact_id != '') && (steps.route.outputs.run_derived_renderer == 'true' || steps.route.outputs.run_owned_file_editor_runtime == 'true' || steps.route.outputs.run_no_jcef_native_editing == 'true') }}
         shell: bash
         env:
           SOURCE_SHA: ${{ steps.resolve.outputs.source_sha }}
         run: |
           set -euo pipefail
-          [ "$GITHUB_EVENT_NAME" = pull_request ]
           [ "$(git rev-parse HEAD)" = "$SOURCE_SHA" ]
           python3 .github/scripts/runtime-package.py self-test
           rm -rf build/distributions
@@ -244,7 +254,7 @@ jobs:
           python3 .github/scripts/runtime-package.py produce --directory build/native-floor-package --source "$SOURCE_SHA" --platform "$NATIVE_FLOOR_PLATFORM"
 
       - name: Upload compatibility SDK package
-        if: ${{ github.event_name == 'pull_request' && (steps.route.outputs.run_derived_renderer == 'true' || steps.route.outputs.run_owned_file_editor_runtime == 'true' || steps.route.outputs.run_no_jcef_native_editing == 'true') }}
+        if: ${{ (github.event_name == 'pull_request' || inputs.primary_artifact_id != '') && (steps.route.outputs.run_derived_renderer == 'true' || steps.route.outputs.run_owned_file_editor_runtime == 'true' || steps.route.outputs.run_no_jcef_native_editing == 'true') }}
         id: floor_upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -326,7 +336,7 @@ jobs:
           cache-read-only: true
 
       - name: Require exact SDK package identity
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
         shell: bash
         env:
           PACKAGE_ID: ${{ needs.target.outputs.floor_package_id }}
@@ -335,21 +345,20 @@ jobs:
           [[ "$PACKAGE_ID" =~ ^[1-9][0-9]*$ ]] || exit 1
 
       - name: Download exact SDK package
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.target.outputs.floor_package_id }}
           path: build/runtime-package
 
       - name: Verify exact SDK package and stage native sandbox input
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
         shell: bash
         env:
           SOURCE_SHA: ${{ needs.target.outputs.source_sha }}
           PACKAGE_PLATFORM: ${{ matrix.platform_version }}
         run: |
           set -euo pipefail
-          [ "$GITHUB_EVENT_NAME" = pull_request ]
           python3 .github/scripts/runtime-package.py consume --consumer native --source "$SOURCE_SHA" --platform "$PACKAGE_PLATFORM"
 
       - name: Start virtual display
@@ -542,7 +551,7 @@ jobs:
           cache-read-only: true
 
       - name: Require exact SDK package identity
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
         shell: bash
         env:
           PACKAGE_ID: ${{ needs.target.outputs.primary_package_id }}
@@ -551,21 +560,20 @@ jobs:
           [[ "$PACKAGE_ID" =~ ^[1-9][0-9]*$ ]] || exit 1
 
       - name: Download exact SDK package
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.target.outputs.primary_package_id }}
           path: build/runtime-package
 
       - name: Verify exact SDK package and stage native sandbox input
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
         shell: bash
         env:
           SOURCE_SHA: ${{ needs.target.outputs.source_sha }}
           PACKAGE_PLATFORM: ${{ needs.target.outputs.primary_platform }}
         run: |
           set -euo pipefail
-          [ "$GITHUB_EVENT_NAME" = pull_request ]
           python3 .github/scripts/runtime-package.py consume --consumer native --source "$SOURCE_SHA" --platform "$PACKAGE_PLATFORM"
 
       - name: Start virtual display
@@ -714,7 +722,7 @@ jobs:
           cache-read-only: true
 
       - name: Require exact SDK package identity
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
         shell: bash
         env:
           PACKAGE_ID: ${{ needs.target.outputs.primary_package_id }}
@@ -723,25 +731,24 @@ jobs:
           [[ "$PACKAGE_ID" =~ ^[1-9][0-9]*$ ]] || exit 1
 
       - name: Download exact SDK package
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.target.outputs.primary_package_id }}
           path: build/runtime-package
 
       - name: Verify exact SDK package and stage native sandbox input
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
         shell: bash
         env:
           SOURCE_SHA: ${{ needs.target.outputs.source_sha }}
           PACKAGE_PLATFORM: ${{ needs.target.outputs.primary_platform }}
         run: |
           set -euo pipefail
-          [ "$GITHUB_EVENT_NAME" = pull_request ]
           python3 .github/scripts/runtime-package.py consume --consumer native --source "$SOURCE_SHA" --platform "$PACKAGE_PLATFORM"
 
       - name: Reject accidental product rebuild in packaged Native mode
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
         shell: bash
         run: |
           set -euo pipefail
@@ -976,7 +983,7 @@ jobs:
           ldconfig -p | grep -F libEGL.so.1
 
       - name: Require exact SDK package identity
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
         shell: bash
         env:
           PACKAGE_ID: ${{ needs.target.outputs.floor_package_id }}
@@ -985,7 +992,7 @@ jobs:
           [[ "$PACKAGE_ID" =~ ^[1-9][0-9]*$ ]] || exit 1
 
       - name: Download exact SDK package
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.target.outputs.floor_package_id }}
@@ -1005,8 +1012,10 @@ jobs:
             [[ "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]
             gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/.github/scripts/run-owned-native-file-editor-probe.sh?ref=$WORKFLOW_SHA" > "$helper"
           else
-            [ "$GITHUB_EVENT_NAME" = pull_request ]
+            [ "$GITHUB_EVENT_NAME" = pull_request ] || [ "$GITHUB_EVENT_NAME" = push ]
             cp .github/scripts/run-owned-native-file-editor-probe.sh "$helper"
+          fi
+          if [ "$GITHUB_EVENT_NAME" != workflow_dispatch ] || { [ -f build/runtime-package/plugin.zip ] && [ -f build/runtime-package/manifest.json ]; }; then
             printf 'package_sha256=%s\n' "$(sha256sum build/runtime-package/plugin.zip | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
             printf 'manifest_sha256=%s\n' "$(sha256sum build/runtime-package/manifest.json | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
           fi
@@ -1140,7 +1149,7 @@ jobs:
           fi
 
       - name: Require exact SDK package identity
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
         shell: bash
         env:
           PACKAGE_ID: ${{ needs.target.outputs.primary_package_id }}
@@ -1149,21 +1158,20 @@ jobs:
           [[ "$PACKAGE_ID" =~ ^[1-9][0-9]*$ ]] || exit 1
 
       - name: Download exact SDK package
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.target.outputs.primary_package_id }}
           path: build/runtime-package
 
       - name: Verify exact SDK package and stage native sandbox input
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
         shell: bash
         env:
           SOURCE_SHA: ${{ needs.target.outputs.source_sha }}
           PACKAGE_PLATFORM: ${{ needs.target.outputs.primary_platform }}
         run: |
           set -euo pipefail
-          [ "$GITHUB_EVENT_NAME" = pull_request ]
           python3 .github/scripts/runtime-package.py consume --consumer native --source "$SOURCE_SHA" --platform "$PACKAGE_PLATFORM"
 
       - name: Start virtual display
@@ -1343,7 +1351,7 @@ jobs:
           fi
 
       - name: Require exact SDK package identity
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
         shell: bash
         env:
           PACKAGE_ID: ${{ needs.target.outputs.primary_package_id }}
@@ -1352,21 +1360,20 @@ jobs:
           [[ "$PACKAGE_ID" =~ ^[1-9][0-9]*$ ]] || exit 1
 
       - name: Download exact SDK package
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.target.outputs.primary_package_id }}
           path: build/runtime-package
 
       - name: Verify exact SDK package and stage native sandbox input
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
         shell: bash
         env:
           SOURCE_SHA: ${{ needs.target.outputs.source_sha }}
           PACKAGE_PLATFORM: ${{ needs.target.outputs.primary_platform }}
         run: |
           set -euo pipefail
-          [ "$GITHUB_EVENT_NAME" = pull_request ]
           python3 .github/scripts/runtime-package.py consume --consumer native --source "$SOURCE_SHA" --platform "$PACKAGE_PLATFORM"
 
       - name: Start virtual display
@@ -1599,7 +1606,7 @@ jobs:
           cache-read-only: true
 
       - name: Require exact SDK package identity
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
         shell: bash
         env:
           PACKAGE_ID: ${{ needs.target.outputs.primary_package_id }}
@@ -1608,21 +1615,20 @@ jobs:
           [[ "$PACKAGE_ID" =~ ^[1-9][0-9]*$ ]] || exit 1
 
       - name: Download exact SDK package
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.target.outputs.primary_package_id }}
           path: build/runtime-package
 
       - name: Verify exact SDK package and stage native sandbox input
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
         shell: bash
         env:
           SOURCE_SHA: ${{ needs.target.outputs.source_sha }}
           PACKAGE_PLATFORM: ${{ needs.target.outputs.primary_platform }}
         run: |
           set -euo pipefail
-          [ "$GITHUB_EVENT_NAME" = pull_request ]
           python3 .github/scripts/runtime-package.py consume --consumer native --source "$SOURCE_SHA" --platform "$PACKAGE_PLATFORM"
 
       - name: Start virtual display
@@ -1870,7 +1876,7 @@ jobs:
           cache-read-only: true
 
       - name: Require exact SDK package identity
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
         shell: bash
         env:
           PACKAGE_ID: ${{ needs.target.outputs.floor_package_id }}
@@ -1879,21 +1885,20 @@ jobs:
           [[ "$PACKAGE_ID" =~ ^[1-9][0-9]*$ ]] || exit 1
 
       - name: Download exact SDK package
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.target.outputs.floor_package_id }}
           path: build/runtime-package
 
       - name: Verify exact SDK package and stage native sandbox input
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
         shell: bash
         env:
           SOURCE_SHA: ${{ needs.target.outputs.source_sha }}
           PACKAGE_PLATFORM: ${{ matrix.platform_version }}
         run: |
           set -euo pipefail
-          [ "$GITHUB_EVENT_NAME" = pull_request ]
           python3 .github/scripts/runtime-package.py consume --consumer native --source "$SOURCE_SHA" --platform "$PACKAGE_PLATFORM"
 
       - name: Start virtual display
