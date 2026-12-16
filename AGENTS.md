@@ -24,11 +24,9 @@ Repository/delivery hardening is separate from runtime Leap work. The repository
 
 Trusted CodeQL `init` / `analyze` pin changes are pre-merge exercised inside the existing Merge-Gate-required read-only trusted-workflow validation lane using the representative Actions language, `build-mode: none`, local SARIF, and `upload: never`. That PR runtime output is untrusted compatibility evidence only and can never replace protected-main scheduled/manual CodeQL or release evidence; routine full PR CodeQL remains disabled.
 
-**Mandatory pre-merge branch-history cleanup:** inspect the work-branch commit history against the current merge-base and review the complete final diff. Before final CI and review, consolidate/remove transient experiment, fixup, checkpoint, and superseded commits into a small coherent, reviewable history; if no rewrite is necessary, explicitly record that the history was inspected and why it is already clean. GitHub Squash Merge does **not** replace this step. A rewritten branch HEAD invalidates earlier exact-HEAD evidence and requires fresh CI/review of the rewritten SHA; update branch refs safely (never rewrite merged `main`).
+Use GitHub native required checks and mergeability. Review substantive changes and unresolved defects; incremental review is sufficient for small follow-ups. Do not force history rewrites, whole-suite reruns, full reviews or composition certificates merely because a SHA or base changed. Squash with the current guarded head and verify the result; never bypass live rules. Material unknowns affecting correctness or security block the dependent decision.
 
-A review PASS belongs only to the exact reviewed PR HEAD SHA. Any new commit invalidates that review and prior HEAD-specific proof as authorization for the new HEAD. The existing #467 replacement-evidence protocol may carry narrowly scoped product evidence only through the current-head gate's explicit provenance and hardening proof; it never carries forward the old review PASS. Before merge re-read fresh `main`, merge-base, ruleset, exact HEAD, required checks, and review threads. Merge only with squash and `expected_head_sha=<reviewed SHA>`, then verify the resulting `main` SHA/tree/signature and post-main checks before closing the linked Task.
-
-Material `UNKNOWN`, `UNVERIFIED`, or insufficient evidence blocks the dependent decision; record the actual evidence status, not a fabricated test FAIL. Native base freshness is non-strict under the current checked-in merge-gate policy and live ruleset; exact current-composition and semantic-interaction proof remains mandatory.
+Optimize PR feedback and aggregate runner work with native cache/concurrency, simpler checks and real bottleneck reduction. Keep required product/host proof where applicable; full Qodana runs through the existing scheduled/manual/release workflow. Do not replay earlier PR CI or poll for prior results.
 
 ## Accepted architecture contracts
 
@@ -151,14 +149,11 @@ reruns. A suspected transient, runner, IDE/platform, toolchain, or environment
 failure may be rerun only when the available evidence makes that hypothesis
 credible.
 
-If remediation changes implementation, a test/oracle, screenshot/runtime
-evidence procedure, Qodana/Plugin Verifier configuration, workflow/policy, or
-another premise of the exact-HEAD proof, invalidate the affected evidence and
-re-run the relevant validation on the new exact final PR HEAD.
+Revalidate materially affected behavior and satisfy current native checks without repeating unrelated validation.
 
-## Strict merge gate
+## Review and merge
 
-Review the exact final PR HEAD for:
+Review substantive changes and unresolved defects for:
 
 - functional correctness and regressions;
 - source authority/fidelity and native IntelliJ semantics;
@@ -174,7 +169,7 @@ Review the exact final PR HEAD for:
 - failure/recovery/edge/adversarial cases;
 - tests/evidence and documentation consistency.
 
-A PASS is valid only for the reviewed HEAD SHA. Any HEAD movement invalidates it.
+Review depth follows the actual change and risk; respect current native merge requirements.
 
 ## Work discipline
 

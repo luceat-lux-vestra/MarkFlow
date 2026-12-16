@@ -40,9 +40,9 @@ applies to an agent's behavior, not only to the text of a prompt or a specific U
   dependent work. Repository-level rules own product semantics. The repository-local
   [agent recovery contract](agent-recovery.md) remains authoritative for
   GitHub-specific crash recovery, canonical Issue checkpoint comments,
-  exact-HEAD evidence, and conditional same-HEAD/base-advancement reuse.
-  `AGENTS.md`, product contracts, and the checked-in merge-gate policy own
-  domain and native enforcement obligations. Do not duplicate those authorities here.
+  and concurrent mutation safety; AGENTS.md and GOVERNANCE.md own local CI/review scope.
+  `AGENTS.md`, product contracts, `GOVERNANCE.md`, the active GitHub ruleset,
+  and actual workflow definitions own domain and native enforcement obligations. Do not duplicate those authorities here.
 
 ## 2. One authorized execution cycle = one bounded work unit
 
@@ -65,16 +65,14 @@ approved bounded automated invocation).
      and enforcement surfaces; establish the complete in-scope finding set;
      fix those findings together; perform local/static/source validation; and
      produce one durable candidate;
-  2. **PR creation + first exact-HEAD CI/enforcement observation**: open the
-     PR, read back its exact HEAD/base/diff, then perform at most one logical
-     CI/enforcement snapshot for that exact revision;
+  2. **PR creation + first CI observation**: open the PR, read back the
+     candidate and diff, then observe applicable checks once;
   3. **comprehensive remediation**, only when required: analyze the complete
      observed failure set and relevant adjacent surfaces, identify root-cause
      clusters, fix all justified in-scope defects together, and produce a new
      exact candidate rather than patching one symptom per authorization;
-  4. **final exact-candidate review + merge**: reconcile final HEAD/base,
-     review the complete candidate and merge preconditions, and merge in the
-     same unit only when every required precondition is already PASS;
+  4. **review + merge**: inspect substantive unreviewed changes and current
+     merge preconditions; merge when applicable requirements are satisfied;
   5. **post-merge verification + target closure + central coordination**:
      verify merged-main state, finish the target's acceptance/housekeeping,
      close its owning work item when justified, and update central rollout
@@ -158,12 +156,8 @@ approved bounded automated invocation).
 ## 4. No CI polling or evidence laundering
 
 - CI observation/judgment may be a standalone unit or the final observation
-  step of a selected **PR creation + first exact-HEAD observation** unit.
-  Perform **one bounded logical observation pass** over the required
-  status/evidence for the exact commit SHA. This pass may use the minimum
-  distinct API endpoints needed for check-runs, workflow-runs, commit
-  statuses, required check identities/rulesets, event, and provenance; it is
-  **not limited to one HTTP request**.
+  step of a selected PR creation unit. Observe current native checks and merge
+  requirements once; use additional endpoints only for material uncertainty.
 - If CI is queued/in progress, report `PENDING` and STOP. If a check is
   missing or provenance cannot be established, report `UNVERIFIED` or
   `BLOCKED` as appropriate and STOP. No waiting loops, repeated status
@@ -183,13 +177,11 @@ approved bounded automated invocation).
   **new single authoritative snapshot** when necessary. This is not permission
   to poll repeatedly within one unit. Never rerun a job to conceal a failing
   result.
-- A passing check proves only what its exact input and provenance covered.
-  A changed PR HEAD invalidates prior HEAD-specific evidence. An unchanged
-  HEAD after base advancement is governed by the strict, conditional
-  [same-HEAD evidence policy](agent-recovery.md#same-head-evidence-after-base-advancement);
-  neither automatic reuse nor automatic re-run is authorized.
-- Do not weaken branch protection, required checks, test coverage, safety
-  verification, or merge queues to obtain a green result.
+- Do not relabel old or skipped checks as new execution. Current native
+  requirements, substantive review and local product validation determine
+  readiness; no mandatory composition certificate or blanket revalidation.
+- Do not bypass live branch rules or remove meaningful tests to force green.
+  Authorized redesign may replace obsolete gates after reconciling enforcement.
 
 ## 5. No hardcoding, fake success, or test-specific bypass
 

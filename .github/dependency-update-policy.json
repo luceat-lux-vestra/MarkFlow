@@ -17,7 +17,7 @@
       "authority": "https://nodejs.org/dist/index.json",
       "mechanism": "Standard nvm lts/*; Gradle resolves the official Node release index and provisions the exact selected artifact without PATH or an updater.",
       "owner": "luceat-lux-vestra/MarkFlow#652",
-      "validation": "Exact resolved version and cache identity; renderer tests; scheduled check against official LTS target; offline reproduction explicitly selects a previously resolved version.",
+      "validation": "Exact resolved version and cache identity; renderer tests; central EG review of official LTS target; offline reproduction explicitly selects a previously resolved version.",
       "provenance": {
         "selector": "lts/*"
       }
@@ -29,17 +29,15 @@
         ".github/actionlint.yaml",
         ".github/scripts/check-dependency-submission.sh",
         ".github/scripts/check-gradle-cache-seed.sh",
-        ".github/scripts/repository-hardening-contract.sh",
         ".github/workflows/build.yml",
         ".github/workflows/codeql.yml",
         ".github/workflows/dependency-submission.yml",
         ".github/workflows/full-differential-acceptance.yml",
         ".github/workflows/gradle-cache-seed.yml",
-        ".github/workflows/hardening-audit.yml",
+        ".github/workflows/workflow-checks.yml",
         ".github/workflows/issue-labeler.yml",
         ".github/workflows/native-runtime-evidence.yml",
         ".github/workflows/pr-labeler.yml",
-        ".github/workflows/pr-metadata-authority.yml",
         ".github/workflows/qodana-full.yml",
         ".github/workflows/release-candidate-repeat.yml",
         ".github/workflows/release-candidate-starter-e2e.yml",
@@ -48,18 +46,18 @@
       ],
       "strategy": "UPDATE_PR",
       "authority": "https://github.com/actions/runner-images and GitHub GA announcements",
-      "mechanism": "Explicit current GA architecture-specific runner; existing scheduled read-only provider check flags drift for ordinary reviewed PR migration. The shard matrix selects suites, not runner infrastructure.",
+      "mechanism": "Explicit current GA architecture-specific runner; central EG read-only dependency drift audit flags drift for ordinary reviewed PR migration. The shard matrix selects suites, not runner infrastructure.",
       "owner": "luceat-lux-vestra/MarkFlow#652",
-      "validation": "Real current-GA ARM64 native, Starter, security and cache gates; deterministic visual capture follows the same current GA owner. Scheduled provider GA check.",
+      "validation": "Real current-GA ARM64 native, Starter, security and cache gates; deterministic visual capture follows the same current GA owner. Central EG provider GA review.",
       "provenance": {
         "label": "ubuntu-26.04-arm"
       }
     },
     {
       "id": "go-stable",
-      "source": ".github/workflows/hardening-audit.yml",
+      "source": ".github/workflows/workflow-checks.yml",
       "source_paths": [
-        ".github/workflows/hardening-audit.yml"
+        ".github/workflows/workflow-checks.yml"
       ],
       "strategy": "CHANNEL",
       "authority": "https://go.dev/dl/",
@@ -88,9 +86,9 @@
     },
     {
       "id": "zizmor-action",
-      "source": ".github/workflows/hardening-audit.yml",
+      "source": ".github/workflows/workflow-checks.yml",
       "source_paths": [
-        ".github/workflows/hardening-audit.yml"
+        ".github/workflows/workflow-checks.yml"
       ],
       "strategy": "DEPENDABOT",
       "authority": "https://github.com/zizmorcore/zizmor-action/releases",
@@ -106,8 +104,7 @@
       "id": "visual-font-evidence",
       "source": ".github/workflows/starter-driver-e2e.yml",
       "source_paths": [
-        ".github/workflows/starter-driver-e2e.yml",
-        ".github/scripts/repository-hardening-contract.sh"
+        ".github/workflows/starter-driver-e2e.yml"
       ],
       "strategy": "REVIEWED_FREEZE",
       "authority": "https://packages.ubuntu.com/",

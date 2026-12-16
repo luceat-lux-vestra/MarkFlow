@@ -24,7 +24,6 @@ The Architecture Leap (#52/#84/#156) and the repository/release hardening tracks
 - `engineering/agent-recovery.md` — crash-recoverable agent checkpoint and reconciliation protocol
 - `engineering/testing-strategy.md` — risk-based test/evidence expectations
 - `engineering/leap-convergence-gate.md` — the convergence evidence contract established for #156 and retained as a regression/release guard
-- `engineering/hardening-audit.md` — repository hardening/readback contract
 - `../CONTRIBUTING.md` — contributor workflow and local validation
 - `../AGENTS.md` — engineering rules for coding agents and reviewers
 

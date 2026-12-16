@@ -1,0 +1,119 @@
+name: Workflow checks
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - '.github/**'
+      - 'gradle/**'
+      - 'gradle.properties'
+      - 'gradlew'
+      - 'gradlew.bat'
+      - 'build.gradle.kts'
+      - 'settings.gradle.kts'
+      - '.nvmrc'
+      - '.java-version'
+      - 'webview/package.json'
+      - 'webview/package-lock.json'
+      - '.run/**'
+      - 'GOVERNANCE.md'
+      - 'docs/architecture/**'
+      - 'docs/release/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: workflow-checks-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Workflow checks
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 20
+    steps:
+      - name: Fetch Sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Verify issue metadata reconciliation
+        run: node --test .github/scripts/issue-metadata.test.cjs .github/scripts/issue-metadata-workflow.test.cjs
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          check-latest: true
+          cache: false
+
+      - name: Install actionlint
+        working-directory: .github/tools/actionlint
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin"
+          go build -mod=mod -o "$RUNNER_TEMP/bin/actionlint" github.com/rhysd/actionlint/cmd/actionlint
+          go version -m "$RUNNER_TEMP/bin/actionlint"
+          "$RUNNER_TEMP/bin/actionlint" -version
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Run actionlint across all workflows
+        run: python3 .github/scripts/check-actions-semantics.py
+
+      - name: Run zizmor across all workflows
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          advanced-security: false
+          online-audits: false
+          token: ${{ github.token }}
+          strict-collection: true
+          fail-on-no-inputs: true
+          annotations: false
+          inputs: .github/workflows
+
+      - name: Test CI classifiers and package evidence
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/check-qodana-sarif.py --self-test
+          python3 -I .github/scripts/pr-ci-evidence-scope.py --self-test
+          python3 .github/scripts/docs-only-scope.py --self-test
+          python3 .github/scripts/dependency-pr-fast-lane.py --self-test
+          python3 .github/scripts/runtime-package.py self-test
+          python3 .github/scripts/validate-ci-package-test.py
+
+      - name: Test runtime evidence tooling
+        run: |
+          set -euo pipefail
+          bash .github/scripts/run-full-differential-with-watchdog.sh --self-test
+          python3 .github/scripts/check-starter-driver-diagnostics.py --self-test
+          python3 .github/scripts/targeted-e2e-selection.py --self-test
+          python3 .github/scripts/targeted-e2e-selection.py --root . --self-test
+          bash .github/scripts/install-starter-jcef-apparmor.sh --self-test
+          python3 .github/scripts/check-owned-native-probe-contract.py .github/workflows/native-runtime-evidence.yml .github/scripts/run-owned-native-file-editor-probe.sh
+
+      - name: Verify full differential cadence regression fixtures
+        run: python3 .github/scripts/check-full-differential-cadence.py
+
+      - name: Verify coordinated toolchain declarations and regression fixtures
+        run: python3 .github/scripts/check-toolchain-lifecycle.py --self-test
+
+      - name: Verify protected-main Gradle cache seed guards
+        run: bash .github/scripts/check-gradle-cache-seed.sh
+
+      - name: Verify dependency submission cutover guards
+        run: bash .github/scripts/check-dependency-submission.sh
+
+      - name: Run release preflight fixtures
+        run: bash .github/scripts/release-preflight-test.sh
+
+      - name: Verify release candidate SARIF policy fixtures
+        run: python3 .github/scripts/release-codeql-verdict.py --self-test
+
+      - name: Verify Marketplace exact-SHA CodeQL evidence controls
+        run: python3 .github/scripts/release-codeql-gate.py --self-test
+
+      - name: Verify Marketplace exact-SHA Qodana evidence controls
+        run: python3 .github/scripts/release-qodana-gate.py --self-test

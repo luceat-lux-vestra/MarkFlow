@@ -21,11 +21,9 @@ MarkFlow is maintained under a proof-obligation review discipline. Public visibi
 5. Give every temporary mechanism an owner and deletion criterion.
 6. Add tests/evidence appropriate to success, failure, recovery, regression, compatibility, lifecycle, edge, ownership and adversarial risk.
 7. Open a pull request using the repository template.
-8. Inspect the work-branch commit log since merge-base and the complete diff. **Before final CI/review**, consolidate/remove experiment, checkpoint, fixup, and superseded commits; record why no history rewrite is needed if already clean. GitHub Squash Merge is not branch-history cleanup.
-9. If branch history is rewritten, use a safe leased ref update; re-run relevant checks on the rewritten exact HEAD. Resolve review conversations and required checks for that HEAD.
-10. Re-review the exact final PR HEAD against fresh `main`, merge-base and live ruleset. Any SHA change invalidates the prior review PASS.
-11. Squash-merge only the reviewed `expected_head_sha`.
-12. Verify resulting `main` SHA/tree/signature and post-main checks before closing the Task.
+8. Review the substantive changes, required checks and unresolved conversations. Use a leased update if a history rewrite is actually needed; do not require a rewrite for ordinary squash merges.
+9. Squash with a guarded current HEAD when applicable requirements are satisfied.
+10. Verify the merge and applicable post-main checks before closing the Task.
 
 ### GitHub Actions lifecycle
 
@@ -33,7 +31,7 @@ Research, experiment, migration, and other temporary workflows should stay off p
 
 Historical Actions runs/artifacts are not automatically evidence. Preserve them when a concrete issue, PR, R2A campaign, security/release decision, benchmark, or migration record consumes them as immutable proof. Orphaned temporary/research/one-off history with no such consumer may be deleted after exact workflow-ID/path/run-count validation; never delete evidence-bearing history solely for sidebar cosmetics. Old run history is not a reason to keep or recreate obsolete workflow source.
 
-Any HEAD change invalidates the prior review PASS and prior exact-HEAD proof as approval of the new HEAD. The existing #467 replacement-evidence protocol is limited to explicitly verified product evidence and current-head hardening proof; it does not replace review of the new HEAD.
+Do not replay earlier PR results or force full review on every SHA. Review and validate material changes; native checks remain binding.
 
 Recommended branch names:
 
@@ -88,7 +86,7 @@ Do not claim a check was run if it was not. Native editor/projection changes req
 
 CI green is necessary but not sufficient. Material `UNKNOWN`, `UNVERIFIED`, or insufficient evidence blocks the dependent decision; preserve the actual evidence status.
 
-Review the exact final HEAD for functional correctness, source fidelity/native IntelliJ semantics, architecture/ownership, migration deletion criteria, lifecycle/stale-work/resource bounds, renderer continuity, error handling/diagnostics, trust boundaries, compatibility, performance evidence, complexity/dead code, failure/recovery/edge/adversarial coverage, scope, and documentation consistency.
+Review substantive changes and unresolved defects for functional correctness, source fidelity/native IntelliJ semantics, architecture/ownership, migration deletion criteria, lifecycle/stale-work/resource bounds, renderer continuity, error handling/diagnostics, trust boundaries, compatibility, performance evidence, complexity/dead code, failure/recovery/edge/adversarial coverage, scope, and documentation consistency.
 
 Deleted browser-editor, source-sync, recovery, and editor-trust mechanisms are not compatibility surfaces. Reintroducing them requires a new independently accepted architecture proof.
 

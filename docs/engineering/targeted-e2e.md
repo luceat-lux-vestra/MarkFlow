@@ -135,7 +135,7 @@ requirements (#348/#309) remain independent.
 - The scheduled full differential workflow remains full-corpus only.
 - A failure or missing source-bound result cannot be reclassified as accepted.
 - Workflow topology edits require hardening/actionlint checks and the normal
-  fail-closed exact-HEAD PR CI before merge.
+  applicable native PR CI before merge.
 
 ## Reuse a plugin ZIP between targeted runs of one exact HEAD
 

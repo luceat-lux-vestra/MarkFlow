@@ -24,7 +24,7 @@ is limited to versions of existing dependencies.
 This covers direct, development, and transitive lock-resolution updates.
 
 Dependency add/remove, package scripts/metadata changes, lockfile schema/root
-identity changes, rename/copy, or mixed files fall back to full CI.
+identity changes, added or removed paths, or mixed files fall back to full CI.
 
 ### Gradle
 
@@ -50,7 +50,6 @@ The required evidence is deliberately bounded:
   - npm: `./gradlew testWebviewDependencyContract`; build/dev dependencies are covered by the mandatory renderer/plugin build, while runtime renderer dependencies are exercised by the role-based renderer dependency contract
   - Gradle libraries: `./gradlew testClasses integrationTestClasses`
 - **Dependency Review** remains mandatory with its existing severity gate.
-- **PR Metadata Safety** remains mandatory.
 - **Merge Gate** remains the single stable required context.
 
 The following expensive full-product evidence becomes non-applicable only for a
@@ -58,12 +57,11 @@ trusted positive fast-lane decision:
 
 - ordinary full JVM/runtime test execution and Kover artifact;
 - Chromium Mermaid acceptance;
-- Qodana full-product inspection;
 - Plugin Verifier;
 - Native Runtime Evidence;
 - Starter Driver E2E / visual evidence.
 
-The normal path is unchanged for every non-fast-lane PR.
+The normal product path applies to other PRs. Full Qodana is independent of PR fast-lane classification and runs on the existing weekly/manual/release paths.
 
 ## Cheap deterministic contract
 
@@ -94,12 +92,11 @@ lane; the classifier itself does not gain a per-dependency whitelist.
 
 The workflow must:
 
-1. enumerate changed files from GitHub with rename/copy provenance;
-2. load the classifier from the exact trusted PR base SHA;
-3. bind classification to GitHub's PR author, base SHA, head SHA, and changed
-   file count;
-4. fetch base/head dependency metadata directly from GitHub;
-5. validate classifier self-tests and output shape;
+1. compute the bounded Git change range from the event merge-base to PR HEAD with `--no-renames`. A move contributes a removal and an addition. A copy from an unchanged source contributes only the destination. Reject unsupported records.
+2. load classifiers from the trusted event base SHA;
+3. share that immutable range and its record count with all scope decisions; use GitHub's PR author for the dependency fast lane;
+4. read merge-base/head dependency metadata from the same Git objects; for each required file (both npm manifest and lockfile, or the Gradle catalog), require the target-base bytes to match the merge-base bytes and the synthetic merge bytes to match the PR-head bytes, otherwise use full CI;
+5. validate output shape; classifier self-tests run in workflow checks on changes;
 6. fail closed to full CI on any unavailable/malformed input.
 
 A PR that edits the workflow, classifier, build scripts, or other policy
