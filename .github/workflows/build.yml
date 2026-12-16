@@ -255,6 +255,11 @@ jobs:
 
           if [ "$docs_scope_ok" = "true" ] && [ "$dep_scope_ok" = "true" ]; then
             scope_valid=true
+          else
+            docs_only=false
+            dependency_fast_lane=false
+            dependency_ecosystem=none
+            dependency_reason=incomplete-classification
           fi
 
           if [ "$EVENT_NAME" = "pull_request" ] && [ "$REQUEST_FULL" = "true" ]; then
@@ -327,7 +332,7 @@ jobs:
     if: ${{ !cancelled() && needs.headEvidence.result == 'success' && needs.java-lts.result == 'success' }}
     env:
       JAVA_LTS_MAJOR: ${{ needs.java-lts.outputs.major }}
-      SHARED_RUNTIME_PACKAGE: ${{ needs.headEvidence.outputs.full_qualification == 'true' && ((github.event_name == 'pull_request' && github.event.pull_request.draft == false) || github.event_name == 'push') && (needs.headEvidence.outputs.run_starter == 'true' || (needs.headEvidence.outputs.run_native == 'true' && needs.headEvidence.outputs.docs_only != 'true')) }}
+      SHARED_RUNTIME_PACKAGE: ${{ needs.headEvidence.outputs.full_qualification == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (needs.headEvidence.outputs.run_starter == 'true' || (needs.headEvidence.outputs.run_native == 'true' && needs.headEvidence.outputs.docs_only != 'true')) }}
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 30
     outputs:
@@ -395,8 +400,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 .github/scripts/runtime-package.py self-test
-          platform="$(python3 .github/scripts/runtime-package.py platform)"
+          if [ -f .github/scripts/runtime-package.py ]; then
+            python3 .github/scripts/runtime-package.py self-test
+            platform="$(python3 .github/scripts/runtime-package.py platform)"
+          else
+            platform="$(sed -n 's/^platformVersion[[:space:]]*=[[:space:]]*\([0-9][0-9.]*\)$/\1/p' gradle.properties | head -n1)"
+            [[ "$platform" =~ ^[0-9]+(\.[0-9]+)+$ ]] || { echo "::error::Missing or invalid platformVersion in gradle.properties."; exit 1; }
+          fi
           printf 'platform=%s\n' "$platform" >> "$GITHUB_OUTPUT"
           printf 'MARKFLOW_EXPECTED_CANONICAL_PLATFORM=%s\n' "$platform" >> "$GITHUB_ENV"
 
@@ -454,11 +464,24 @@ jobs:
         if: env.SHARED_RUNTIME_PACKAGE == 'true'
         shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
           SOURCE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || (github.event_name == 'workflow_dispatch' && inputs.target_sha || github.sha) }}
           PACKAGE_PLATFORM: ${{ steps.runtime_platform.outputs.platform }}
         run: |
           set -euo pipefail
-          python3 .github/scripts/runtime-package.py produce --source "$SOURCE_SHA" --platform "$PACKAGE_PLATFORM"
+          if [ -f .github/scripts/runtime-package.py ]; then
+            python3 .github/scripts/runtime-package.py produce --source "$SOURCE_SHA" --platform "$PACKAGE_PLATFORM"
+          elif [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            [[ "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
+            producer="$(mktemp "$RUNNER_TEMP/markflow-runtime-package.XXXXXX.py")"
+            gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/.github/scripts/runtime-package.py?ref=$WORKFLOW_SHA" > "$producer"
+            [ -s "$producer" ] || exit 1
+            python3 "$producer" produce --source "$SOURCE_SHA" --platform "$PACKAGE_PLATFORM"
+          else
+            echo "::error::Missing .github/scripts/runtime-package.py on non-dispatch target."
+            exit 1
+          fi
 
       - name: Upload exact primary SDK package
         if: env.SHARED_RUNTIME_PACKAGE == 'true'
