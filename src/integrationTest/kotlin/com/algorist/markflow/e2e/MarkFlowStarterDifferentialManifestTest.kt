@@ -26,6 +26,72 @@ import kotlin.time.Duration.Companion.seconds
 
 /** Stage D: capture proof only. Missing captures and visual acceptance never become PASS. */
 class MarkFlowStarterDifferentialManifestTest {
+    private data class NativeCaseCapture(
+        val source: String,
+        val stamp: Long,
+        val nativeViewport: Rectangle,
+        val nativeEnvironment: String,
+        val nativeRasterGeometry: String,
+        val nativeHeadingGeometry: String,
+        val reviewAnchorLine: Int?,
+    )
+
+    private fun parseKeyValueLines(raw: String): Map<String, String> =
+        raw.lineSequence().mapNotNull { line ->
+            val split = line.indexOf('=')
+            if (split <= 0) null else line.substring(0, split) to line.substring(split + 1)
+        }.toMap()
+
+    private fun referenceDomSwapFingerprintProbe(): String =
+        """
+        (() => {
+          const root = document.body || document.documentElement;
+          const html = root ? root.innerHTML : '';
+          const text = root ? (root.innerText || root.textContent || '') : '';
+          let hash = 2166136261 >>> 0;
+          for (let i = 0; i < html.length; i++) {
+            hash ^= html.charCodeAt(i);
+            hash = Math.imul(hash, 16777619) >>> 0;
+          }
+          const embedCount = document.querySelectorAll('svg, iframe, img').length;
+          return [
+            'schema=markflow-ref-dom-swap/v1',
+            'html_len=' + html.length,
+            'html_hash=' + hash.toString(16).padStart(8, '0'),
+            'text_len=' + text.length,
+            'embed_count=' + embedCount
+          ].join('\n');
+        })()
+        """.trimIndent()
+
+    private fun hasValidReferenceDomSwapFingerprint(raw: String): Boolean {
+        val fields = parseKeyValueLines(raw)
+        if (fields["schema"] != "markflow-ref-dom-swap/v1") return false
+        val htmlLen = fields["html_len"]?.toIntOrNull() ?: return false
+        val textLen = fields["text_len"]?.toIntOrNull() ?: return false
+        val embedCount = fields["embed_count"]?.toIntOrNull() ?: return false
+        val htmlHash = fields["html_hash"] ?: return false
+        return htmlLen > 0 && textLen >= 0 && embedCount >= 0 &&
+            htmlHash.matches(Regex("[0-9a-f]{8}"))
+    }
+
+    private fun referenceDomSwapObserved(previous: String, current: String): Boolean =
+        hasValidReferenceDomSwapFingerprint(previous) &&
+            hasValidReferenceDomSwapFingerprint(current) &&
+            previous != current
+
+    private fun referenceDomSwapNegativeControls(): Boolean {
+        val validA = "schema=markflow-ref-dom-swap/v1\nhtml_len=120\nhtml_hash=1a2b3c4d\ntext_len=40\nembed_count=0"
+        val validB = "schema=markflow-ref-dom-swap/v1\nhtml_len=180\nhtml_hash=9f8e7d6c\ntext_len=55\nembed_count=1"
+        val emptyHtml = "schema=markflow-ref-dom-swap/v1\nhtml_len=0\nhtml_hash=811c9dc5\ntext_len=0\nembed_count=0"
+        val wrongSchema = validB.replace("markflow-ref-dom-swap/v1", "wrong-schema/v0")
+        return referenceDomSwapObserved(validA, validB) &&
+            !referenceDomSwapObserved(validA, validA) &&
+            !referenceDomSwapObserved(validA, emptyHtml) &&
+            !referenceDomSwapObserved(validA, wrongSchema) &&
+            !hasValidReferenceDomSwapFingerprint("NOT_READY")
+    }
+
     // Keep #646's exact native-close predicate and deadline. A timeout remains
     // fatal even if the browser closes during this diagnostic observation.
     private fun awaitBundledReferenceClose(
@@ -333,6 +399,9 @@ class MarkFlowStarterDifferentialManifestTest {
         }
         check(controlledReferenceScreenshotNegativeControls()) {
             "#353 controlled reference OS screenshot negative controls failed"
+        }
+        check(referenceDomSwapNegativeControls()) {
+            "#698 single-instance bundled Preview DOM swap negative controls failed"
         }
         // Stage D capture completion and full #353 acceptance are separate
         // contracts. Never infer release approval from a successful bounded
@@ -705,6 +774,7 @@ class MarkFlowStarterDifferentialManifestTest {
                     preview.sourceAnchorViewportNegativeControls()
                 }) { "Stage E31 source-anchor viewport negative controls failed" }
                 driver.withContext(OnDispatcher.EDT) { visual.prepareEditorChromeBeforeOpen() }
+                val nativeCaptures = mutableMapOf<String, NativeCaseCapture>()
                 for ((index, entry) in selected.withIndex()) {
                     currentCaseNumber = index + 1
                     val dest = output.resolve(entry.id)
@@ -716,17 +786,7 @@ class MarkFlowStarterDifferentialManifestTest {
                     var caseRemoteEditor: Editor? = null
                     var caseStamp: Long? = null
                     var caseFailure: Throwable? = null
-                    var caseReferenceBrowserTracked = false
                     var controlledPlatformPreviewBaseline: String? = null
-                    var referencePaintAttempts = 0
-                    var referencePaintVisible = 0
-                    var referencePaintPngWrites = 0
-                    var referencePaintAnchorRecaptures = 0
-                    var referencePaintIdleNanos = 0L
-                    var referencePaintCaptureNanos = 0L
-                    var referencePaintPngNanos = 0L
-                    var referencePaintBlankPngNanos = 0L
-                    var referencePaintPredicateNanos = 0L
                     try {
                         val editor = markFlow.openMarkdown(entry.id + ".md")
                         caseEditor = editor
@@ -1499,757 +1559,6 @@ class MarkFlowStarterDifferentialManifestTest {
                             heartbeat("case-controlled-no-reference", entry.id)
                         }
                         if (!controlledFullCorpus) {
-                        var refIdentity = "NOT_APPLICABLE_BY_MANIFEST"
-                        var reference: Rectangle? = null
-                        if (entry.comparable) {
-                            heartbeat("case-reference-open", entry.id)
-                            refIdentity = driver.withContext(OnDispatcher.EDT) {
-                                preview.showReferenceAtSourceLine(remoteEditor, entry.line)
-                            }
-                            waitFor(
-                                message = "Bundled preview visible: " + entry.id,
-                                timeout = 30.seconds,
-                                getter = { driver.withContext(OnDispatcher.EDT) {
-                                    preview.referenceShowing(remoteEditor)
-                                } },
-                                checker = { it }
-                            )
-                            waitFor(
-                                message = "Bundled Preview panel ready: " + entry.id,
-                                timeout = 20.seconds,
-                                getter = { driver.withContext(OnDispatcher.EDT) {
-                                    preview.referencePanelShowing(remoteEditor)
-                                } },
-                                checker = { it }
-                            )
-                            heartbeat("case-reference-panel-ready", entry.id)
-                            reference = driver.withContext(OnDispatcher.EDT) {
-                                val xywh = preview.referenceBounds(remoteEditor).split(',').map(String::toInt)
-                                check(xywh.size == 4)
-                                Rectangle(xywh[0], xywh[1], xywh[2], xywh[3])
-                            }
-                            heartbeat("case-reference-visible", entry.id)
-                            if (entry.parent == "review-only-general-document") {
-                                waitFor(
-                                    message = "Preview shows SAME general-document section: " + entry.id,
-                                    timeout = 35.seconds,
-                                    getter = { driver.ui.jcef().callJs(
-                                        generalDocumentPreviewScrollProbe(entry.line)
-                                    ) },
-                                    checker = { it.contains("target_visible=true") &&
-                                        it.startsWith("schema=markflow-real-jcef-review-scroll/v1") }
-                                )
-                                Files.writeString(
-                                    dest.resolve("preview-real-scroll-position.txt"),
-                                    driver.ui.jcef().callJs(
-                                        generalDocumentPreviewScrollProbe(entry.line)
-                                    ) + "\n"
-                                )
-                            }
-                            fun captureReferencePaint(): Boolean {
-                                // Measure the existing proof path without changing the raster,
-                                // write order, polling, failure diagnostics or readiness predicate.
-                                referencePaintAttempts++
-                                val idleStart = System.nanoTime()
-                                robot.waitForIdle()
-                                val captureStart = System.nanoTime()
-                                referencePaintIdleNanos += captureStart - idleStart
-                                val image = robot.createScreenCapture(requireNotNull(reference))
-                                val pngStart = System.nanoTime()
-                                referencePaintCaptureNanos += pngStart - captureStart
-                                check(ImageIO.write(
-                                    image, "png", dest.resolve("intellij-preview.png").toFile()
-                                ))
-                                val predicateStart = System.nanoTime()
-                                val pngElapsed = predicateStart - pngStart
-                                referencePaintPngNanos += pngElapsed
-                                referencePaintPngWrites++
-                                val visible = diagnostics.referenceHasVisibleContent(image)
-                                referencePaintPredicateNanos += System.nanoTime() - predicateStart
-                                if (visible) {
-                                    referencePaintVisible++
-                                } else {
-                                    referencePaintBlankPngNanos += pngElapsed
-                                }
-                                return visible
-                            }
-                            // Source-anchored capture and full acceptance share the same
-                            // read-only readiness boundary. The #497 diagnostic intentionally
-                            // records unresolved ownership, so it must not require an owner.
-                            // Explicit scroll and pre/post-capture checks remain mandatory.
-                            val firstPaintSourceProof: Pair<String, Set<String>>? =
-                                if (!requiresReferenceFirstPaintSourceProof(
-                                        contract, sourceOwnershipDiagnostic
-                                    )) null else {
-                                    val target = entry.sourceTarget
-                                    if (target != null && useSourceRangeProbeForCase(
-                                            contract, entry.id, explicitCaseIds, sourceRangeCaptureDiagnostic
-                                        )
-                                    ) {
-                                        controlledReferenceSourceRangeViewportProbe(
-                                            target.startOffset, target.endOffsetExclusive
-                                        ) to setOf(
-                                            "schema=markflow-498-source-range-viewport/v2",
-                                            "source_start_offset=${target.startOffset}",
-                                            "source_end_offset_exclusive=${target.endOffsetExclusive}",
-                                            "ownership_status=OWNED",
-                                            "identity_owner_connected=true",
-                                            "visual_representative_status=OWNED_VISUAL_REPRESENTATIVE",
-                                            "target_connected=true",
-                                            "target_scroll_requested=false",
-                                            "negative_controls=true",
-                                        )
-                                    } else if (reviewAnchorLine != null) {
-                                        val offset = source.split('\n').take(reviewAnchorLine)
-                                            .sumOf { it.length + 1 }
-                                        controlledReferenceSourceAnchorViewportProbe(offset) to setOf(
-                                            "schema=markflow-controlled-reference-source-anchor-viewport/v1",
-                                            "source_offset=$offset",
-                                            "target_connected=true",
-                                            "target_scroll_requested=false",
-                                            "negative_controls=true",
-                                        )
-                                    } else null
-                                }
-                            var firstPaintRasterVisible = false
-                            fun captureReviewedReferenceFirstPaint(): Boolean {
-                                firstPaintRasterVisible = captureReferencePaint()
-                                if (!firstPaintRasterVisible) return false
-                                val proof = firstPaintSourceProof ?: return true
-                                val evidence = driver.ui.jcef().callJs(proof.first)
-                                Files.writeString(
-                                    dest.resolve("reference-first-paint-dom.txt"),
-                                    evidence + "\n", StandardCharsets.UTF_8
-                                )
-                                return referenceFirstPaintReady(firstPaintRasterVisible, evidence, proof.second)
-                            }
-                            if (contract == "acceptance") {
-                                // FULL_CORPUS_REFERENCE_BLANK_RECOVERY_ONCE:
-                                // after many sequential document switches the bundled JCEF
-                                // Preview can remain blank or lack its source DOM while its Swing surface is
-                                // still showing. One source-preserving native->preview cycle is
-                                // allowed before failing closed. This is reference-side recovery,
-                                // never acceptance relaxation or a MarkFlow renderer retry.
-                                when (val firstPaintFailure = runCatching {
-                                    waitFor(
-                                        message = "Bundled JCEF first paint: " + entry.id,
-                                        timeout = 20.seconds,
-                                        getter = ::captureReviewedReferenceFirstPaint,
-                                        checker = { it }
-                                    )
-                                }.exceptionOrNull()) {
-                                    null -> Unit
-                                    is WaitForException -> {
-                                        val beforeRecoveryCaret = driver.withContext(OnDispatcher.EDT) {
-                                            preview.primaryCaretOffset(remoteEditor)
-                                        }
-                                        val firstCapture = dest.resolve("intellij-preview.png")
-                                        if (Files.exists(firstCapture)) {
-                                            Files.write(
-                                                dest.resolve("intellij-preview-before-recovery.png"),
-                                                Files.readAllBytes(firstCapture)
-                                            )
-                                        }
-                                        val firstDomProof = dest.resolve("reference-first-paint-dom.txt")
-                                        if (Files.exists(firstDomProof)) {
-                                            Files.write(
-                                                dest.resolve("reference-first-paint-dom-before-recovery.txt"),
-                                                Files.readAllBytes(firstDomProof)
-                                            )
-                                        }
-                                        val firstFailureLifecycle =
-                                            driver.withContext(OnDispatcher.EDT) {
-                                                preview.previewLifecycleEvidence(remoteEditor)
-                                            }
-                                        System.err.println(
-                                            "FULL_DIFFERENTIAL_REFERENCE_FIRST_PAINT_FAILURE case=" +
-                                                entry.id + "\n" + firstFailureLifecycle
-                                        )
-                                        Files.writeString(
-                                            dest.resolve("reference-recovery.txt"),
-                                            "schema=markflow-reference-blank-recovery/v1\n" +
-                                                "case_id=" + entry.id + "\n" +
-                                                (if (firstPaintRasterVisible)
-                                                    "initial_result=SOURCE_NOT_READY_AFTER_20S\n"
-                                                else "initial_result=BLANK_AFTER_20S\n") +
-                                                "recovery_attempts=1\n" +
-                                                "phase=first-paint-failure\n" +
-                                                firstFailureLifecycle,
-                                            StandardCharsets.UTF_8
-                                        )
-                                        driver.withContext(OnDispatcher.EDT) {
-                                            preview.restoreNative(remoteEditor)
-                                        }
-                                        waitFor(
-                                            message = "Bundled Preview panel detached for recovery: " +
-                                                entry.id,
-                                            timeout = 20.seconds,
-                                            getter = { driver.withContext(OnDispatcher.EDT) {
-                                                preview.completeNativeRestore(remoteEditor)
-                                            } },
-                                            checker = { it }
-                                        )
-                                        Files.writeString(
-                                            dest.resolve("reference-recovery.txt"),
-                                            "detached_before_retry=true\n" +
-                                                driver.withContext(OnDispatcher.EDT) {
-                                                    preview.previewLifecycleEvidence(remoteEditor)
-                                                } +
-                                                "phase=native-close-wait-start\n" +
-                                                driver.withContext(OnDispatcher.EDT) {
-                                                    preview.detachedReferenceBrowserEvidence()
-                                                },
-                                            StandardCharsets.UTF_8,
-                                            java.nio.file.StandardOpenOption.APPEND
-                                        )
-                                        awaitBundledReferenceClose(
-                                            message = "Bundled Preview native browser closed for recovery: " +
-                                                entry.id,
-                                            evidence = dest.resolve("reference-recovery.txt"),
-                                            closed = { driver.withContext(OnDispatcher.EDT) {
-                                                preview.detachedReferenceBrowserClosed()
-                                            } },
-                                            snapshot = { driver.withContext(OnDispatcher.EDT) {
-                                                preview.detachedReferenceBrowserEvidence()
-                                            } },
-                                        )
-                                        heartbeat("case-reference-browser-closed", entry.id)
-                                        Files.writeString(
-                                            dest.resolve("reference-recovery.txt"),
-                                            "phase=native-close-complete\n" +
-                                                driver.withContext(OnDispatcher.EDT) {
-                                                    preview.detachedReferenceBrowserEvidence()
-                                                },
-                                            StandardCharsets.UTF_8,
-                                            java.nio.file.StandardOpenOption.APPEND
-                                        )
-                                        check(driver.withContext(OnDispatcher.EDT) {
-                                            preview.sourceText(remoteEditor) == source &&
-                                                preview.sourceStamp(remoteEditor) == stamp &&
-                                                preview.primaryCaretOffset(remoteEditor) ==
-                                                    beforeRecoveryCaret &&
-                                                !preview.sourceUnsaved(remoteEditor)
-                                        }) {
-                                            "Bundled Preview recovery altered authoritative source state: " +
-                                                entry.id
-                                        }
-                                        refIdentity = driver.withContext(OnDispatcher.EDT) {
-                                            preview.showReferenceAtSourceLine(remoteEditor, entry.line)
-                                        }
-                                        waitFor(
-                                            message = "Bundled preview visible after recovery: " +
-                                                entry.id,
-                                            timeout = 30.seconds,
-                                            getter = { driver.withContext(OnDispatcher.EDT) {
-                                                preview.referenceShowing(remoteEditor)
-                                            } },
-                                            checker = { it }
-                                        )
-                                        waitFor(
-                                            message = "Bundled Preview panel ready after recovery: " +
-                                                entry.id,
-                                            timeout = 20.seconds,
-                                            getter = { driver.withContext(OnDispatcher.EDT) {
-                                                preview.referencePanelShowing(remoteEditor)
-                                            } },
-                                            checker = { it }
-                                        )
-                                        val retryLifecycle = driver.withContext(OnDispatcher.EDT) {
-                                            preview.previewLifecycleEvidence(remoteEditor)
-                                        }
-                                        System.err.println(
-                                            "FULL_DIFFERENTIAL_REFERENCE_REATTACHED case=" +
-                                                entry.id + "\n" + retryLifecycle
-                                        )
-                                        Files.writeString(
-                                            dest.resolve("reference-recovery.txt"),
-                                            "reattached_after_retry=true\n" +
-                                                "phase=after-reattach\n" +
-                                                retryLifecycle,
-                                            StandardCharsets.UTF_8,
-                                            java.nio.file.StandardOpenOption.APPEND
-                                        )
-                                        reference = driver.withContext(OnDispatcher.EDT) {
-                                            val xywh = preview.referenceBounds(remoteEditor)
-                                                .split(',').map(String::toInt)
-                                            check(xywh.size == 4)
-                                            Rectangle(xywh[0], xywh[1], xywh[2], xywh[3])
-                                        }
-                                        try {
-                                            waitFor(
-                                                message = "Bundled JCEF paints after single recovery: " +
-                                                    entry.id,
-                                                timeout = 60.seconds,
-                                                getter = ::captureReviewedReferenceFirstPaint,
-                                                checker = { it }
-                                            )
-                                        } catch (cause: WaitForException) {
-                                            val failedRetryLifecycle =
-                                                driver.withContext(OnDispatcher.EDT) {
-                                                    preview.previewLifecycleEvidence(remoteEditor)
-                                                }
-                                            System.err.println(
-                                                "FULL_DIFFERENTIAL_REFERENCE_RECOVERY_PAINT_FAILURE case=" +
-                                                    entry.id + "\n" + failedRetryLifecycle
-                                            )
-                                            Files.writeString(
-                                                dest.resolve("reference-recovery.txt"),
-                                                "phase=recovery-paint-failure\n" +
-                                                    failedRetryLifecycle,
-                                                StandardCharsets.UTF_8,
-                                                java.nio.file.StandardOpenOption.APPEND
-                                            )
-                                            throw cause
-                                        }
-                                        check(driver.withContext(OnDispatcher.EDT) {
-                                            preview.sourceText(remoteEditor) == source &&
-                                                preview.sourceStamp(remoteEditor) == stamp &&
-                                                preview.primaryCaretOffset(remoteEditor) ==
-                                                    beforeRecoveryCaret &&
-                                                !preview.sourceUnsaved(remoteEditor)
-                                        }) {
-                                            "Bundled Preview recovery changed authoritative source state: " +
-                                                entry.id
-                                        }
-                                        Files.writeString(
-                                            dest.resolve("reference-recovery.txt"),
-                                            "recovery_result=PAINTED\n",
-                                            StandardCharsets.UTF_8,
-                                            java.nio.file.StandardOpenOption.APPEND
-                                        )
-                                    }
-                                    else -> throw firstPaintFailure
-                                }
-                            } else {
-                                waitFor(
-                                    message = "Bundled JCEF paints nonblank source: " + entry.id,
-                                    timeout = 60.seconds,
-                                    getter = ::captureReviewedReferenceFirstPaint,
-                                    checker = { it }
-                                )
-                            }
-                            if (sourceOwnershipDiagnostic && reviewAnchorLine != null) {
-                                // #497 is evidence-only. Preserve the real pinned platform
-                                // scroll result before applying either compatibility
-                                // re-resolution strategy, then compare the exact IDEA
-                                // 2026.2.3 line-end target with MarkFlow's historical
-                                // line-start target. Do not turn either observation into
-                                // an acceptance verdict in this diagnostic mode.
-                                driver.withContext(OnDispatcher.EDT) {
-                                    preview.showReferenceAtSourceLine(remoteEditor, reviewAnchorLine)
-                                }
-                                // The platform scroll is asynchronous. Do not gate #497
-                                // ownership evidence on an immediate raster sample: the
-                                // Preview was already proven paint-ready before this diagnostic
-                                // block, and this phase is about live DOM/source ownership.
-                                val coordinates = driver.withContext(OnDispatcher.EDT) {
-                                    preview.referenceSourcePositionCoordinates(
-                                        remoteEditor, reviewAnchorLine
-                                    )
-                                }
-                                Files.writeString(
-                                    dest.resolve("source-position-coordinates.txt"),
-                                    coordinates + "\n", StandardCharsets.UTF_8
-                                )
-                                val coordinateMap = coordinates.lineSequence()
-                                    .mapNotNull { line ->
-                                        val split = line.indexOf('=')
-                                        if (split <= 0) null else
-                                            line.substring(0, split) to line.substring(split + 1)
-                                    }.toMap()
-                                val lineStart = requireNotNull(
-                                    coordinateMap["document_line_start_offset"]?.toIntOrNull()
-                                )
-                                val lineEnd = requireNotNull(
-                                    coordinateMap["document_line_end_offset"]?.toIntOrNull()
-                                )
-                                val platformLineEnd = requireNotNull(
-                                    coordinateMap["platform_visual_line_end_offset"]?.toIntOrNull()
-                                )
-                                val ownershipProbe = referenceSourceOwnershipDomProbe(
-                                    lineStart, lineEnd, platformLineEnd
-                                )
-                                Files.writeString(
-                                    dest.resolve("preview-source-ownership-platform-scroll.txt"),
-                                    driver.ui.jcef().callJs(ownershipProbe) + "\n",
-                                    StandardCharsets.UTF_8
-                                )
-                                val platformReResolve = driver.withContext(OnDispatcher.EDT) {
-                                    preview.reResolveReferenceAtPlatformLineEnd(
-                                        remoteEditor, reviewAnchorLine
-                                    )
-                                }
-                                Files.writeString(
-                                    dest.resolve("preview-platform-target-reresolve.txt"),
-                                    platformReResolve + "\n", StandardCharsets.UTF_8
-                                )
-                                // Re-resolution mutates scroll state asynchronously. Retain
-                                // the DOM/source-position state first; raster readiness is not
-                                // an ownership invariant and is intentionally non-gating here.
-                                Files.writeString(
-                                    dest.resolve("preview-source-ownership-platform-target.txt"),
-                                    driver.ui.jcef().callJs(ownershipProbe) + "\n",
-                                    StandardCharsets.UTF_8
-                                )
-                                val lineStartReResolve = driver.withContext(OnDispatcher.EDT) {
-                                    preview.reResolveReferenceSourceAnchor(
-                                        remoteEditor, reviewAnchorLine
-                                    )
-                                }
-                                Files.writeString(
-                                    dest.resolve("preview-line-start-reresolve.txt"),
-                                    lineStartReResolve + "\n", StandardCharsets.UTF_8
-                                )
-                                // Keep the historical line-start comparison evidence-only.
-                                // A transient blank raster after scrolling must not suppress
-                                // the ownership snapshot that #497 exists to collect.
-                                Files.writeString(
-                                    dest.resolve("preview-source-ownership-line-start.txt"),
-                                    driver.ui.jcef().callJs(ownershipProbe) + "\n",
-                                    StandardCharsets.UTF_8
-                                )
-                            } else if (
-                                entry.sourceTarget != null &&
-                                useSourceRangeProbeForCase(
-                                    contract, entry.id, explicitCaseIds, sourceRangeCaptureDiagnostic
-                                )
-                            ) {
-                                // #502/#353: list markers may map to multiple Preview nodes.
-                                // Use #498's exact logical range, unique owner and same-owner
-                                // visual representative for bounded and full acceptance.
-                                // Never fall back to arbitrary closest visible/text content.
-                                val target = requireNotNull(entry.sourceTarget)
-                                check(target.sourceSha256 == sha(entry.bytes)) {
-                                    "#498 exact source target SHA drifted: " + entry.id
-                                }
-                                check(target.startOffset < target.endOffsetExclusive &&
-                                    target.endOffsetExclusive <= source.length &&
-                                    source.substring(target.startOffset, target.endOffsetExclusive) ==
-                                        target.text) {
-                                    "#498 exact logical source range drifted: " + entry.id
-                                }
-                                Files.writeString(
-                                    dest.resolve("source-range-target.txt"),
-                                    listOf(
-                                        "schema=markflow-498-reviewed-source-target/v1",
-                                        "case_id=" + entry.id,
-                                        "fixture_path=" + entry.path,
-                                        "source_sha256=" + target.sourceSha256,
-                                        "source_line_zero_based=" + target.line,
-                                        "source_start_offset=" + target.startOffset,
-                                        "source_end_offset_exclusive=" + target.endOffsetExclusive,
-                                        "target_text_sha256=" +
-                                            sha(target.text.toByteArray(StandardCharsets.UTF_8)),
-                                        "coordinate_space=LOGICAL_SOURCE_OFFSET",
-                                    ).joinToString("\n") + "\n",
-                                    StandardCharsets.UTF_8,
-                                )
-                                val reResolve = driver.withContext(OnDispatcher.EDT) {
-                                    preview.reResolveReferenceSourceOffset(
-                                        remoteEditor, target.startOffset
-                                    )
-                                }
-                                Files.writeString(
-                                    dest.resolve("preview-source-range-reresolve.txt"),
-                                    reResolve + "\n", StandardCharsets.UTF_8
-                                )
-                                val scrollProbe = controlledReferenceSourceRangeViewportProbe(
-                                    target.startOffset,
-                                    target.endOffsetExclusive,
-                                    scrollTargetIntoView = true,
-                                )
-                                val scrollEvidence = driver.ui.jcef().callJs(scrollProbe)
-                                Files.writeString(
-                                    dest.resolve("preview-source-range-scroll.txt"),
-                                    scrollEvidence + "\n", StandardCharsets.UTF_8
-                                )
-                                check(scrollEvidence.lineSequence().any {
-                                    it == "ownership_status=OWNED"
-                                }) { "#498 bundled Preview exact source range is not uniquely owned" }
-                                check(scrollEvidence.lineSequence().any {
-                                    it == "target_scroll_requested=true"
-                                }) { "#498 bundled Preview exact source-range scroll was not requested" }
-                                val viewportProbe = controlledReferenceSourceRangeViewportProbe(
-                                    target.startOffset, target.endOffsetExclusive
-                                )
-                                waitFor(
-                                    message = "Bundled Preview exact source range visible: " + entry.id,
-                                    timeout = 20.seconds,
-                                    getter = { driver.ui.jcef().callJs(viewportProbe) },
-                                    checker = { evidence ->
-                                        evidence.lineSequence().any {
-                                            it == "ownership_status=OWNED"
-                                        } && evidence.lineSequence().any {
-                                            it == "target_visible=true"
-                                        }
-                                    }
-                                )
-                                val anchored = driver.ui.jcef().callJs(viewportProbe)
-                                Files.writeString(
-                                    dest.resolve("preview-source-range-viewport.txt"),
-                                    anchored + "\n", StandardCharsets.UTF_8
-                                )
-                                check(anchored.lineSequence().any {
-                                    it == "ownership_status=OWNED"
-                                } && anchored.lineSequence().any {
-                                    it == "target_visible=true"
-                                }) { "#498 bundled Preview exact source range drifted before screenshot" }
-                                referencePaintAnchorRecaptures++
-                                check(captureReferencePaint()) {
-                                    "#498 reviewed bundled Preview source-range capture is blank"
-                                }
-                                val screenshotBoundary = driver.ui.jcef().callJs(viewportProbe)
-                                Files.writeString(
-                                    dest.resolve("preview-source-range-screenshot-boundary.txt"),
-                                    screenshotBoundary + "\n", StandardCharsets.UTF_8
-                                )
-                                check(screenshotBoundary.lineSequence().any {
-                                    it == "ownership_status=OWNED"
-                                } && screenshotBoundary.lineSequence().any {
-                                    it == "target_visible=true"
-                                }) { "#498 bundled Preview source range drifted at screenshot boundary" }
-                            } else if (reviewAnchorLine != null) {
-                                // A successfully painted JCEF surface may still be scrolled
-                                // to an unrelated earlier section. Reissue the real bundled
-                                // Preview navigation only after its panel is ready, then apply
-                                // the shared IDEA 2026.2.3 current-DOM compatibility guard.
-                                driver.withContext(OnDispatcher.EDT) {
-                                    preview.showReferenceAtSourceLine(remoteEditor, reviewAnchorLine)
-                                    preview.reResolveReferenceSourceAnchor(remoteEditor, reviewAnchorLine)
-                                }
-                                val offset = source.split('\n').take(reviewAnchorLine)
-                                    .sumOf { it.length + 1 }
-                                // The platform source-scroll contract only promises to
-                                // intersect the selected node; it previously clipped the
-                                // first task-list/table row by ~10 CSS px. Resolve the
-                                // exact md-src-pos target in the live bundled DOM and
-                                // center it before the read-only screenshot oracle.
-                                val targetScroll = driver.ui.jcef().callJs(
-                                    controlledReferenceSourceAnchorViewportProbe(
-                                        offset, scrollTargetIntoView = true
-                                    )
-                                )
-                                // Always retain the raw live-DOM response, even when the
-                                // source owner is missing/ambiguous and the probe fails closed.
-                                Files.writeString(
-                                    dest.resolve("preview-source-anchor-scroll.txt"),
-                                    targetScroll + "\n", StandardCharsets.UTF_8
-                                )
-                                check(targetScroll.lineSequence().any {
-                                    it == "target_scroll_requested=true"
-                                }) {
-                                    "Bundled Preview exact source-target scroll was not requested: " +
-                                        targetScroll.take(500)
-                                }
-                                val probe = controlledReferenceSourceAnchorViewportProbe(offset)
-                                waitFor(
-                                    message = "Bundled Preview fully visible source anchor: " + entry.id,
-                                    timeout = 20.seconds,
-                                    getter = { driver.ui.jcef().callJs(probe) },
-                                    checker = { evidence -> evidence.lineSequence().any {
-                                        it == "target_visible=true"
-                                    } }
-                                )
-                                val anchored = driver.ui.jcef().callJs(probe)
-                                check(anchored.lineSequence().any {
-                                    it == "target_visible=true"
-                                }) { "Bundled Preview source anchor drifted before screenshot" }
-                                referencePaintAnchorRecaptures++
-                                check(captureReferencePaint()) {
-                                    "Reviewed bundled Preview source-anchor capture is blank"
-                                }
-                                // Prove the retained image still shows this source
-                                // section after Robot capture, not an earlier JCEF DOM.
-                                val screenshotAnchor = driver.ui.jcef().callJs(probe)
-                                Files.writeString(
-                                    dest.resolve("preview-source-anchor-viewport.txt"),
-                                    screenshotAnchor + "\n", StandardCharsets.UTF_8
-                                )
-                                check(screenshotAnchor.lineSequence().any {
-                                    it == "target_visible=true"
-                                }) { "Bundled Preview source anchor drifted at screenshot boundary" }
-                            }
-                            heartbeat("case-reference-painted", entry.id)
-                        } else {
-                            check(entry.id in expectedNonComparableIds) {
-                                "Only manifest-declared non-comparable cases may omit IntelliJ Preview: " +
-                                    entry.id
-                            }
-                            Files.writeString(
-                                dest.resolve("reference-disposition.txt"),
-                                "schema=markflow-differential-reference-disposition/v1\n" +
-                                    "case_id=" + entry.id + "\n" +
-                                    "intellij_preview=NOT_APPLICABLE_BY_MANIFEST\n" +
-                                    "visual_reference_expectation=" + entry.visualExpectation + "\n" +
-                                    "classification=" + entry.classification + "\n"
-                            )
-                        }
-                        // E10: independently measure the genuine Preview Mermaid SVG.
-                        // Source-identifying text selects a real diagram rather than any
-                        // incidental IDE/browser icon. These are DIAGNOSTIC values until
-                        // a maintainer has reviewed a structural viewport contract.
-                        if (entry.id == "mermaid-flowchart-minimal" || entry.id == "mermaid-gantt") {
-                            val requiredLabel = if (entry.id == "mermaid-gantt") {
-                                "MarkFlow Example Schedule"
-                            } else {
-                                "Rendered correctly?"
-                            }
-                            val svgEvidence = driver.ui.jcef().callJs(
-                                mermaidReferenceSvgProbe(requiredLabel)
-                            )
-                            Files.writeString(
-                                dest.resolve("intellij-mermaid-svg-dom-geometry.txt"),
-                                svgEvidence + "\n", StandardCharsets.UTF_8
-                            )
-                            check(svgEvidence.startsWith(
-                                "schema=markflow-reference-mermaid-svg-dom-geometry/v1\n"
-                            )) {
-                                "E10 genuine bundled Mermaid SVG not source-identifiable; " +
-                                    "retained reference probe: " + svgEvidence.take(500)
-                            }
-                            val nativeRow = nativeRasterGeometry.lineSequence().single {
-                                it.startsWith("index=")
-                            }.split('\t').associate { property ->
-                                val fields = property.split('=', limit = 2)
-                                check(fields.size == 2) { "E10 native raster field malformed" }
-                                fields[0] to fields[1]
-                            }
-                            val svgRows = svgEvidence.lineSequence()
-                                .filter { '=' in it }.associate {
-                                    it.substringBefore('=') to it.substringAfter('=')
-                                }
-                            fun nativeDimension(name: String): Int =
-                                requireNotNull(nativeRow[name]?.toIntOrNull()) {
-                                    "E10 native raster missing " + name
-                                }
-                            fun svgDimension(name: String): Double =
-                                requireNotNull(svgRows[name]?.toDoubleOrNull()) {
-                                    "E10 reference SVG missing " + name
-                                }
-                            val nativeDisplayedWidth = nativeDimension("displayed_width")
-                            val nativeDisplayedHeight = nativeDimension("displayed_height")
-                            val svgCssWidth = svgDimension("svg_css_width")
-                            val svgCssHeight = svgDimension("svg_css_height")
-                            check(svgCssWidth.isFinite() && svgCssWidth > 0.0 &&
-                                svgCssHeight.isFinite() && svgCssHeight > 0.0)
-                            Files.writeString(
-                                dest.resolve("mermaid-native-reference-size-diagnostic.tsv"),
-                                "schema=markflow-mermaid-native-reference-size/v1\n" +
-                                    "gate=DIAGNOSTIC_ONLY_NO_REVIEWED_THRESHOLD\n" +
-                                    "case_id\tartifact_width_px\tartifact_height_px\t" +
-                                    "native_width_px\tnative_height_px\t" +
-                                    "reference_svg_width_css_px\treference_svg_height_css_px\t" +
-                                    "native_to_reference_width_ratio\tnative_to_reference_height_ratio\n" +
-                                    listOf(entry.id,
-                                        nativeDimension("intrinsic_width"),
-                                        nativeDimension("intrinsic_height"),
-                                        nativeDisplayedWidth, nativeDisplayedHeight,
-                                        svgCssWidth, svgCssHeight,
-                                        nativeDisplayedWidth / svgCssWidth,
-                                        nativeDisplayedHeight / svgCssHeight
-                                    ).joinToString("\t") + "\n"
-                            )
-                        }
-                        // Stage E2: real bundled JCEF DOM headings, identified by exact
-                        // source text and ordered source lines, not screenshot offsets.
-                        // Driver JCEF JS queries run against the loaded platform preview.
-                        if (entry.id == "md-atx-headings-h1-h6") {
-                            val dom = driver.ui.jcef()
-                            val referenceHeadingLedger = dom.callJs(headingReferenceDomProbe)
-                            check(referenceHeadingLedger.startsWith(
-                                "schema=markflow-reference-heading-dom-geometry/v1\n"
-                            )) { "Platform JCEF DOM heading probe not authoritative" }
-                            val result = compareHeadingSourceCheckpoints(
-                                nativeHeadingGeometry, referenceHeadingLedger
-                            )
-                            Files.writeString(
-                                dest.resolve("intellij-heading-dom-geometry.txt"),
-                                referenceHeadingLedger + "\n", StandardCharsets.UTF_8
-                            )
-                            Files.writeString(
-                                dest.resolve("source-heading-relative-drift.tsv"),
-                                result, StandardCharsets.UTF_8
-                            )
-                            // Stage E5: never gate a source-line Y against a DOM
-                            // element top. They describe different layout objects.
-                            // Preserve the legacy diagnostic series, but compare the
-                            // actual installed native inlay rectangles separately.
-                            val boxLedger = compareRenderedHeadingBoxes(
-                                nativeHeadingGeometry, referenceHeadingLedger
-                            )
-                            Files.writeString(
-                                dest.resolve("source-heading-rendered-box-drift.tsv"),
-                                boxLedger, StandardCharsets.UTF_8
-                            )
-                            // E6: match actual following source paragraphs to the real
-                            // Preview DOM Range text rectangles, not outer CSS boxes.
-                            val sourceLines = source.split('\n')
-                            for (index in 0 until 6) {
-                                val sourceLine = 4 * index + 2
-                                check(sourceLines[sourceLine] == "Paragraph after H" + (index + 1) + ".") {
-                                    "Stage E6 fixture source identity changed"
-                                }
-                            }
-                            val paragraphDom = dom.callJs(followingParagraphDomProbe)
-                            check(paragraphDom.startsWith(
-                                "schema=markflow-reference-paragraph-text-range/v1\n"
-                            )) { "Genuine platform paragraph text ranges unavailable" }
-                            val paragraphDelta = compareFollowingTextAnchors(
-                                nativeHeadingGeometry, paragraphDom
-                            )
-                            Files.writeString(
-                                dest.resolve("intellij-following-paragraph-dom-geometry.txt"),
-                                paragraphDom + "\n", StandardCharsets.UTF_8
-                            )
-                            Files.writeString(
-                                dest.resolve("source-following-text-line-drift.tsv"),
-                                paragraphDelta, StandardCharsets.UTF_8
-                            )
-                            Files.writeString(
-                                dest.resolve("heading-layout-reference-policy.txt"),
-                                "schema=markflow-heading-reference-policy/v1\n" +
-                                    "policy=PREVIEW_DIAGNOSTIC_ONLY_MARKFLOW_FIRST\n" +
-                                    "markflow_heading_contract=OWNED_SOURCE_GEOMETRY_AND_REVIEWED_GOLDEN\n" +
-                                    "preview_pixel_or_y_parity=NOT_REQUIRED\n"
-                            )
-                        }
-                        check(driver.withContext(OnDispatcher.EDT) {
-                            preview.sourceText(remoteEditor)
-                        } == source)
-                        check(driver.withContext(OnDispatcher.EDT) {
-                            preview.sourceStamp(remoteEditor)
-                        } == stamp)
-                        check(!driver.withContext(OnDispatcher.EDT) {
-                            preview.sourceUnsaved(remoteEditor)
-                        })
-                        if (entry.comparable) {
-                            driver.withContext(OnDispatcher.EDT) {
-                                preview.restoreNative(remoteEditor)
-                            }
-                            caseReferenceBrowserTracked = true
-                            waitFor(
-                                message = "Native restored: " + entry.id, timeout = 20.seconds,
-                                getter = { driver.withContext(OnDispatcher.EDT) {
-                                    preview.completeNativeRestore(remoteEditor)
-                                } },
-                                checker = { it }
-                            )
-                        } else {
-                            check(driver.withContext(OnDispatcher.EDT) {
-                                preview.nativeShowing(remoteEditor)
-                            }) { "Native editor disappeared without opening a reference surface" }
-                        }
-                        check(markFlow.source(editor) == source)
-                        check(Files.readAllBytes(project.resolve(entry.id + ".md")).contentEquals(entry.bytes))
-                        Files.writeString(dest.resolve("identity.txt"),
-                            Files.readString(dest.resolve("identity.txt")) +
-                                "reference=" + refIdentity + "\nnative_viewport=" +
-                                native.width + "x" + native.height + "\npreview_viewport=" +
-                                (reference?.let { it.width.toString() + "x" + it.height }
-                                    ?: "NOT_APPLICABLE") + "\n" + nativeEnvironment)
-                        if (entry.comparable) {
-                            diagnostics.writeDiagnosticPair(dest, sha(entry.bytes), entry.line)
-                        }
                         // E11: keep the measured FIT_TO_VIEWPORT capture as A, then
                         // measure the *same* production Editor with the existing
                         // SHRINK_TO_FIT setting as B. This is a test-only A/B:
@@ -2643,10 +1952,50 @@ class MarkFlowStarterDifferentialManifestTest {
                                 }
                             }
                         }
-                        // Mark the case captured only after all mandatory product/reference evidence completed.
-                        heartbeat("case-evidence-complete", entry.id)
-                        states[entry.id] = "CAPTURED_UNVERIFIED"
-                        heartbeat("case-complete", entry.id)
+                        check(markFlow.source(editor) == source)
+                        check(Files.readAllBytes(project.resolve(entry.id + ".md")).contentEquals(entry.bytes))
+                            nativeCaptures[entry.id] = NativeCaseCapture(
+                                source = source,
+                                stamp = stamp,
+                                nativeViewport = native,
+                                nativeEnvironment = nativeEnvironment,
+                                nativeRasterGeometry = nativeRasterGeometry,
+                                nativeHeadingGeometry = nativeHeadingGeometry,
+                                reviewAnchorLine = reviewAnchorLine,
+                            )
+                            if (entry.comparable) {
+                                heartbeat("case-native-complete", entry.id)
+                            } else {
+                                check(entry.id in expectedNonComparableIds) {
+                                    "Only manifest-declared non-comparable cases may omit IntelliJ Preview: " +
+                                        entry.id
+                                }
+                                Files.writeString(
+                                    dest.resolve("reference-disposition.txt"),
+                                    "schema=markflow-differential-reference-disposition/v1\n" +
+                                        "case_id=" + entry.id + "\n" +
+                                        "intellij_preview=NOT_APPLICABLE_BY_MANIFEST\n" +
+                                        "visual_reference_expectation=" + entry.visualExpectation + "\n" +
+                                        "classification=" + entry.classification + "\n"
+                                )
+                                Files.writeString(
+                                    dest.resolve("identity.txt"),
+                                    Files.readString(dest.resolve("identity.txt")) +
+                                        "reference=NOT_APPLICABLE_BY_MANIFEST\nnative_viewport=" +
+                                        native.width + "x" + native.height +
+                                        "\npreview_viewport=NOT_APPLICABLE\n" + nativeEnvironment
+                                )
+                                Files.writeString(
+                                    dest.resolve("reference-lifecycle.txt"),
+                                    "schema=markflow-differential-reference-reuse/v1\n" +
+                                        "case_id=" + entry.id + "\n" +
+                                        "phase=not-applicable-by-manifest\n",
+                                    StandardCharsets.UTF_8,
+                                )
+                                heartbeat("case-evidence-complete", entry.id)
+                                states[entry.id] = "CAPTURED_UNVERIFIED"
+                                heartbeat("case-complete", entry.id)
+                            }
                         }
                     } catch (cause: Throwable) {
                         caseFailure = cause
@@ -2661,29 +2010,6 @@ class MarkFlowStarterDifferentialManifestTest {
                                 " case_id=" + entry.id + " body_returned=" + (caseFailure == null) +
                                 " " + caseTimings.fields()
                         )
-                        if (referencePaintAttempts > 0) {
-                            // One bounded diagnostic record per attempted case; nanoseconds
-                            // measure completed operations, not waitFor sleep or DOM probes.
-                            println(
-                                "MARKFLOW_REFERENCE_PAINT_TIMING schema=markflow-reference-paint-timing/v1" +
-                                    " source_head=" + sourceHead + " case_id=" + entry.id +
-                                    " attempts=" + referencePaintAttempts +
-                                    " visible=" + referencePaintVisible +
-                                    " png_writes=" + referencePaintPngWrites +
-                                    " anchor_recaptures=" + referencePaintAnchorRecaptures +
-                                    " idle_ns=" + referencePaintIdleNanos +
-                                    " capture_ns=" + referencePaintCaptureNanos +
-                                    " png_ns=" + referencePaintPngNanos +
-                                    " blank_png_ns=" + referencePaintBlankPngNanos +
-                                    " predicate_ns=" + referencePaintPredicateNanos
-                            )
-                        }
-                        // FULL_CORPUS_CASE_EDITOR_LIFECYCLE_CLOSE:
-                        // Every manifest case owns a TextEditorWithPreview. Leaving
-                        // prior cases open accumulates bundled JCEF clients until the
-                        // platform remote CEF router fails. Restore the native editor,
-                        // prove source identity is still intact, then close the whole
-                        // editor before the next case creates another Preview.
                         val opened = caseEditor
                         val remote = caseRemoteEditor
                         if (opened != null && remote != null &&
@@ -2701,10 +2027,6 @@ class MarkFlowStarterDifferentialManifestTest {
                                     "Case lifecycle close observed source identity drift: " +
                                         entry.id
                                 }
-                                // Hide the exact retained Preview first. IntelliJ's
-                                // MarkdownPreviewFileEditor disposes its JCEF-backed panel from the
-                                // componentHidden lifecycle callback; prove that detach completed
-                                // before closing the owning TextEditorWithPreview.
                                 if (controlledFullCorpus) {
                                     val before = checkNotNull(controlledPlatformPreviewBaseline) {
                                         "Missing pre-controlled platform Preview ownership snapshot"
@@ -2728,12 +2050,6 @@ class MarkFlowStarterDifferentialManifestTest {
                                         snapshot.lineSequence().single {
                                             it.startsWith("$key=")
                                         }.substringAfter('=')
-                                    // A Markdown FileEditor can eagerly retain a Preview panel
-                                    // even while SHOW_EDITOR is selected. A non-null panel is
-                                    // NOT evidence of a newly opened browser. Prove that
-                                    // Controlled JCEF did not change that pre-existing owner:
-                                    // layout, panel identity, wrapper identity and child counts
-                                    // must remain exact, and no Preview panel may be showing.
                                     val ownershipKeys = listOf(
                                         "layout", "preview_disposed", "panel_attached",
                                         "panel_identity", "panel_class", "wrapper_identity",
@@ -2751,77 +2067,22 @@ class MarkFlowStarterDifferentialManifestTest {
                                             "; see reference-lifecycle.txt"
                                     }
                                 } else {
-                                Files.writeString(
-                                    dest.resolve("reference-lifecycle.txt"),
-                                    "phase=before-hide\n" +
-                                        driver.withContext(OnDispatcher.EDT) {
-                                            preview.previewLifecycleEvidence(remote)
-                                        },
-                                    StandardCharsets.UTF_8
-                                )
-                                val cleanupNeedsNativeClose = if (entry.comparable) {
-                                    if (!caseReferenceBrowserTracked) {
-                                        driver.withContext(OnDispatcher.EDT) {
-                                            preview.restoreNative(remote)
-                                        }
-                                        caseReferenceBrowserTracked = true
-                                    }
-                                    true
-                                } else {
-                                    false
-                                }
-                                if (cleanupNeedsNativeClose) {
-                                    waitFor(
-                                        message = "Bundled Preview panel detached before close: " +
-                                            entry.id,
-                                        timeout = 20.seconds,
-                                        getter = { driver.withContext(OnDispatcher.EDT) {
-                                            preview.completeNativeRestore(remote)
-                                        } },
-                                        checker = { it }
-                                    )
-                                    Files.writeString(
-                                        dest.resolve("reference-lifecycle.txt"),
-                                        "phase=after-hide\n" +
-                                            driver.withContext(OnDispatcher.EDT) {
-                                                preview.previewLifecycleEvidence(remote)
-                                            } +
-                                            "phase=native-close-wait-start\n" +
-                                            driver.withContext(OnDispatcher.EDT) {
-                                                preview.detachedReferenceBrowserEvidence()
-                                            },
-                                        StandardCharsets.UTF_8,
-                                        java.nio.file.StandardOpenOption.APPEND
-                                    )
-                                    awaitBundledReferenceClose(
-                                        message = "Bundled Preview native browser closed before next case: " +
-                                            entry.id,
-                                        evidence = dest.resolve("reference-lifecycle.txt"),
-                                        closed = { driver.withContext(OnDispatcher.EDT) {
-                                            preview.detachedReferenceBrowserClosed()
-                                        } },
-                                        snapshot = { driver.withContext(OnDispatcher.EDT) {
-                                            preview.detachedReferenceBrowserEvidence()
-                                        } },
-                                    )
-                                    heartbeat("case-reference-native-close-complete", entry.id)
-                                    Files.writeString(
-                                        dest.resolve("reference-lifecycle.txt"),
-                                        "phase=native-close-complete\n" +
-                                            driver.withContext(OnDispatcher.EDT) {
-                                                preview.detachedReferenceBrowserEvidence()
-                                            },
-                                        StandardCharsets.UTF_8,
-                                        java.nio.file.StandardOpenOption.APPEND
-                                    )
-                                } else {
                                     check(driver.withContext(OnDispatcher.EDT) {
                                         preview.nativeShowing(remote) &&
                                             !preview.referencePanelAttached(remote)
                                     }) {
-                                        "Diagnostic-only case lost native layout before close: " + entry.id
+                                        "Native Pass 1 unexpectedly attached bundled Preview: " + entry.id
                                     }
-                                }
+                                    Files.writeString(
+                                        dest.resolve("native-lifecycle.txt"),
+                                        "schema=markflow-native-pass1-cleanup/v1\n" +
+                                            "case_id=" + entry.id + "\n" +
+                                            "phase=native-only\n" +
+                                            driver.withContext(OnDispatcher.EDT) {
+                                                preview.previewLifecycleEvidence(remote)
+                                            },
+                                        StandardCharsets.UTF_8,
+                                    )
                                 }
                                 markFlow.closeMarkdown(remote, entry.id + ".md")
                                 waitFor(
@@ -2853,12 +2114,7 @@ class MarkFlowStarterDifferentialManifestTest {
                                             )) + "\n" +
                                         cleanupError.stackTraceToString() + "\n"
                                 )
-                                val original = caseFailure
-                                if (original == null) {
-                                    deferredDriverFailure = cleanupError
-                                } else {
-                                    original.addSuppressed(cleanupError)
-                                }
+                                deferredDriverFailure = cleanupError
                             }
                         }
                         if (opened != null && remote != null &&
@@ -2877,6 +2133,1002 @@ class MarkFlowStarterDifferentialManifestTest {
                     if (deferredDriverFailure != null) {
                         heartbeat("case-fatal-deferred-to-ide-close", entry.id)
                         return
+                    }
+                }
+                heartbeat("native-pass-complete")
+                if (!controlledFullCorpus && deferredDriverFailure == null) {
+                    val comparableEntries = selected.filter { it.comparable }
+                    if (comparableEntries.isNotEmpty()) {
+                        val sharedRefFileName = "__markflow_bundled_reference__.md"
+                        val sharedRefPath = project.resolve(sharedRefFileName)
+                        check(!Files.exists(sharedRefPath)) {
+                            "Shared bundled reference file collision: $sharedRefFileName"
+                        }
+                        val firstEntry = comparableEntries.first()
+                        Files.write(sharedRefPath, firstEntry.bytes)
+                        var refOpened:
+                            com.intellij.driver.sdk.ui.components.common.JEditorUiComponent? = null
+                        var refRemoteEditor: Editor? = null
+                        var refFailure: Throwable? = null
+                        var lastComparableEntry: Case = firstEntry
+                        var lastNormalizedSource: String =
+                            String(firstEntry.bytes, StandardCharsets.UTF_8)
+                                .replace("\r\n", "\n").replace('\r', '\n')
+                        var lastRefStamp: Long? = null
+                        var baselinePanelIdentity: String? = null
+                        var baselineCefIdentity: String? = null
+                        var previousBytes: ByteArray = firstEntry.bytes
+                        var previewAttached = false
+                        var reference: Rectangle? = null
+                        var refIdentity = ""
+                        try {
+                            heartbeat("shared-reference-open-start", firstEntry.id)
+                            val openedRef = markFlow.openMarkdown(sharedRefFileName)
+                            refOpened = openedRef
+                            markFlow.assertProductionProjectionAttached(openedRef)
+                            val remoteRef = openedRef.editor
+                            refRemoteEditor = remoteRef
+                            val refTimings = ReadinessTimings()
+                            driver.withContext(OnDispatcher.EDT) { visual.prepare(remoteRef) }
+                            driver.withContext(OnDispatcher.EDT) {
+                                visual.normalizeEditorChromeForCapture(remoteRef)
+                            }
+                            stabilizeNativeCaptureViewport(
+                                remoteRef,
+                                firstEntry.id,
+                                "before-shared-reference",
+                                refTimings,
+                            )
+                            lastRefStamp = driver.withContext(OnDispatcher.EDT) {
+                                preview.sourceStamp(remoteRef)
+                            }
+                            heartbeat("case-reference-open", firstEntry.id)
+                            refIdentity = driver.withContext(OnDispatcher.EDT) {
+                                preview.showReferenceAtSourceLine(remoteRef, firstEntry.line)
+                            }
+                            previewAttached = true
+                            waitFor(
+                                message = "Bundled preview visible: " + firstEntry.id,
+                                timeout = 30.seconds,
+                                getter = { driver.withContext(OnDispatcher.EDT) {
+                                    preview.referenceShowing(remoteRef)
+                                } },
+                                checker = { it }
+                            )
+                            waitFor(
+                                message = "Bundled Preview panel ready: " + firstEntry.id,
+                                timeout = 20.seconds,
+                                getter = { driver.withContext(OnDispatcher.EDT) {
+                                    preview.referencePanelShowing(remoteRef)
+                                } },
+                                checker = { it }
+                            )
+                            val initialBrowserIdentity = parseKeyValueLines(
+                                driver.withContext(OnDispatcher.EDT) {
+                                    preview.referenceBrowserIdentity(remoteRef)
+                                }
+                            )
+                            baselinePanelIdentity = requireNotNull(
+                                initialBrowserIdentity["panel_identity"]
+                            ) { "Shared bundled Preview missing baseline panel_identity" }
+                            baselineCefIdentity = requireNotNull(
+                                initialBrowserIdentity["cef_identity"]
+                            ) { "Shared bundled Preview missing baseline cef_identity" }
+                            check(initialBrowserIdentity["cef_browser_closed"] == "false" &&
+                                initialBrowserIdentity["jbcef_disposed"] == "false") {
+                                "Shared bundled Preview not live after initial attach: " +
+                                    initialBrowserIdentity
+                            }
+                            heartbeat("case-reference-panel-ready", firstEntry.id)
+                            reference = driver.withContext(OnDispatcher.EDT) {
+                                val xywh = preview.referenceBounds(remoteRef).split(',').map(String::toInt)
+                                check(xywh.size == 4)
+                                Rectangle(xywh[0], xywh[1], xywh[2], xywh[3])
+                            }
+                            heartbeat("case-reference-visible", firstEntry.id)
+                            for ((refIndex, entry) in comparableEntries.withIndex()) {
+                                val dest = output.resolve(entry.id)
+                                val nativeCapture = requireNotNull(nativeCaptures[entry.id]) {
+                                    "Missing Pass 1 native capture for " + entry.id
+                                }
+                                val source = nativeCapture.source
+                                val normalizedSource = source.replace("\r\n", "\n").replace('\r', '\n')
+                                val reviewAnchorLine = nativeCapture.reviewAnchorLine
+                                lastComparableEntry = entry
+                                lastNormalizedSource = normalizedSource
+                                var reusedFromPreviousCase = refIndex > 0
+                                var referencePaintAttempts = 0
+                                var referencePaintVisible = 0
+                                var referencePaintPngWrites = 0
+                                var referencePaintAnchorRecaptures = 0
+                                var referencePaintIdleNanos = 0L
+                                var referencePaintCaptureNanos = 0L
+                                var referencePaintPngNanos = 0L
+                                var referencePaintBlankPngNanos = 0L
+                                var referencePaintPredicateNanos = 0L
+                                try {
+                                    if (refIndex > 0) {
+                                        if (!previousBytes.contentEquals(entry.bytes)) {
+                                            val previousDomFingerprint = driver.ui.jcef().callJs(
+                                                referenceDomSwapFingerprintProbe()
+                                            )
+                                            check(hasValidReferenceDomSwapFingerprint(previousDomFingerprint)) {
+                                                "Bundled Preview pre-swap DOM fingerprint invalid before " +
+                                                    entry.id + ": " + previousDomFingerprint.take(300)
+                                            }
+                                            heartbeat("case-reference-swap-start", entry.id)
+                                            lastRefStamp = driver.withContext(OnDispatcher.EDT) {
+                                                preview.replaceReferenceDocumentText(
+                                                    remoteRef, normalizedSource
+                                                )
+                                            }
+                                            check(driver.withContext(OnDispatcher.EDT) {
+                                                preview.sourceText(remoteRef) == normalizedSource &&
+                                                    preview.sourceStamp(remoteRef) == lastRefStamp &&
+                                                    !preview.sourceUnsaved(remoteRef)
+                                            }) {
+                                                "Bundled Preview document swap failed source check: " + entry.id
+                                            }
+                                            refIdentity = driver.withContext(OnDispatcher.EDT) {
+                                                preview.showReferenceAtSourceLine(remoteRef, entry.line)
+                                            }
+                                            waitFor(
+                                                message = "Bundled Preview DOM swapped for case: " + entry.id,
+                                                timeout = 30.seconds,
+                                                getter = { driver.ui.jcef().callJs(
+                                                    referenceDomSwapFingerprintProbe()
+                                                ) },
+                                                checker = { currentDomFingerprint ->
+                                                    referenceDomSwapObserved(
+                                                        previousDomFingerprint, currentDomFingerprint
+                                                    )
+                                                }
+                                            )
+                                            heartbeat("case-reference-swap-dom-ready", entry.id)
+                                        } else {
+                                            refIdentity = driver.withContext(OnDispatcher.EDT) {
+                                                preview.showReferenceAtSourceLine(remoteRef, entry.line)
+                                            }
+                                        }
+                                        previousBytes = entry.bytes
+                                        waitFor(
+                                            message = "Bundled preview visible on reused instance: " +
+                                                entry.id,
+                                            timeout = 30.seconds,
+                                            getter = { driver.withContext(OnDispatcher.EDT) {
+                                                preview.referenceShowing(remoteRef)
+                                            } },
+                                            checker = { it }
+                                        )
+                                        waitFor(
+                                            message = "Bundled Preview panel ready on reused instance: " +
+                                                entry.id,
+                                            timeout = 20.seconds,
+                                            getter = { driver.withContext(OnDispatcher.EDT) {
+                                                preview.referencePanelShowing(remoteRef)
+                                            } },
+                                            checker = { it }
+                                        )
+                                        val currentIdentity = parseKeyValueLines(
+                                            driver.withContext(OnDispatcher.EDT) {
+                                                preview.referenceBrowserIdentity(remoteRef)
+                                            }
+                                        )
+                                        check(currentIdentity["panel_identity"] == baselinePanelIdentity &&
+                                            currentIdentity["cef_identity"] == baselineCefIdentity &&
+                                            currentIdentity["cef_browser_closed"] == "false" &&
+                                            currentIdentity["jbcef_disposed"] == "false") {
+                                            "Bundled Preview recreated or closed browser across swap at " +
+                                                entry.id + ": expected panel=" + baselinePanelIdentity +
+                                                " cef=" + baselineCefIdentity + " got=" + currentIdentity
+                                        }
+                                        reference = driver.withContext(OnDispatcher.EDT) {
+                                            val xywh = preview.referenceBounds(remoteRef)
+                                                .split(',').map(String::toInt)
+                                            check(xywh.size == 4)
+                                            Rectangle(xywh[0], xywh[1], xywh[2], xywh[3])
+                                        }
+                                        heartbeat("case-reference-visible", entry.id)
+                                    }
+                                    if (entry.parent == "review-only-general-document") {
+                                        waitFor(
+                                            message = "Preview shows SAME general-document section: " +
+                                                entry.id,
+                                            timeout = 35.seconds,
+                                            getter = { driver.ui.jcef().callJs(
+                                                generalDocumentPreviewScrollProbe(entry.line)
+                                            ) },
+                                            checker = { it.contains("target_visible=true") &&
+                                                it.startsWith("schema=markflow-real-jcef-review-scroll/v1") }
+                                        )
+                                        Files.writeString(
+                                            dest.resolve("preview-real-scroll-position.txt"),
+                                            driver.ui.jcef().callJs(
+                                                generalDocumentPreviewScrollProbe(entry.line)
+                                            ) + "\n"
+                                        )
+                                    }
+                                    fun captureReferencePaint(): Boolean {
+                                        referencePaintAttempts++
+                                        val idleStart = System.nanoTime()
+                                        robot.waitForIdle()
+                                        val captureStart = System.nanoTime()
+                                        referencePaintIdleNanos += captureStart - idleStart
+                                        val image = robot.createScreenCapture(requireNotNull(reference))
+                                        val pngStart = System.nanoTime()
+                                        referencePaintCaptureNanos += pngStart - captureStart
+                                        check(ImageIO.write(
+                                            image, "png", dest.resolve("intellij-preview.png").toFile()
+                                        ))
+                                        val predicateStart = System.nanoTime()
+                                        val pngElapsed = predicateStart - pngStart
+                                        referencePaintPngNanos += pngElapsed
+                                        referencePaintPngWrites++
+                                        val visible = diagnostics.referenceHasVisibleContent(image)
+                                        referencePaintPredicateNanos += System.nanoTime() - predicateStart
+                                        if (visible) {
+                                            referencePaintVisible++
+                                        } else {
+                                            referencePaintBlankPngNanos += pngElapsed
+                                        }
+                                        return visible
+                                    }
+                                    val firstPaintSourceProof: Pair<String, Set<String>>? =
+                                        if (!requiresReferenceFirstPaintSourceProof(
+                                                contract, sourceOwnershipDiagnostic
+                                            )) null else {
+                                            val target = entry.sourceTarget
+                                            if (target != null && useSourceRangeProbeForCase(
+                                                    contract, entry.id, explicitCaseIds,
+                                                    sourceRangeCaptureDiagnostic
+                                                )
+                                            ) {
+                                                controlledReferenceSourceRangeViewportProbe(
+                                                    target.startOffset, target.endOffsetExclusive
+                                                ) to setOf(
+                                                    "schema=markflow-498-source-range-viewport/v2",
+                                                    "source_start_offset=${target.startOffset}",
+                                                    "source_end_offset_exclusive=${target.endOffsetExclusive}",
+                                                    "ownership_status=OWNED",
+                                                    "identity_owner_connected=true",
+                                                    "visual_representative_status=OWNED_VISUAL_REPRESENTATIVE",
+                                                    "target_connected=true",
+                                                    "target_scroll_requested=false",
+                                                    "negative_controls=true",
+                                                )
+                                            } else if (reviewAnchorLine != null) {
+                                                val offset = source.split('\n').take(reviewAnchorLine)
+                                                    .sumOf { it.length + 1 }
+                                                controlledReferenceSourceAnchorViewportProbe(offset) to setOf(
+                                                    "schema=markflow-controlled-reference-source-anchor-viewport/v1",
+                                                    "source_offset=$offset",
+                                                    "target_connected=true",
+                                                    "target_scroll_requested=false",
+                                                    "negative_controls=true",
+                                                )
+                                            } else null
+                                        }
+                                    var firstPaintRasterVisible = false
+                                    fun captureReviewedReferenceFirstPaint(): Boolean {
+                                        firstPaintRasterVisible = captureReferencePaint()
+                                        if (!firstPaintRasterVisible) return false
+                                        val proof = firstPaintSourceProof ?: return true
+                                        val evidence = driver.ui.jcef().callJs(proof.first)
+                                        Files.writeString(
+                                            dest.resolve("reference-first-paint-dom.txt"),
+                                            evidence + "\n", StandardCharsets.UTF_8
+                                        )
+                                        return referenceFirstPaintReady(
+                                            firstPaintRasterVisible, evidence, proof.second
+                                        )
+                                    }
+                                    if (contract == "acceptance") {
+                                        when (val firstPaintFailure = runCatching {
+                                            waitFor(
+                                                message = "Bundled JCEF first paint: " + entry.id,
+                                                timeout = 20.seconds,
+                                                getter = ::captureReviewedReferenceFirstPaint,
+                                                checker = { it }
+                                            )
+                                        }.exceptionOrNull()) {
+                                            null -> Unit
+                                            is WaitForException -> {
+                                                val beforeRecoveryCaret = driver.withContext(OnDispatcher.EDT) {
+                                                    preview.primaryCaretOffset(remoteRef)
+                                                }
+                                                val firstCapture = dest.resolve("intellij-preview.png")
+                                                if (Files.exists(firstCapture)) {
+                                                    Files.write(
+                                                        dest.resolve("intellij-preview-before-recovery.png"),
+                                                        Files.readAllBytes(firstCapture)
+                                                    )
+                                                }
+                                                val firstDomProof = dest.resolve("reference-first-paint-dom.txt")
+                                                if (Files.exists(firstDomProof)) {
+                                                    Files.write(
+                                                        dest.resolve("reference-first-paint-dom-before-recovery.txt"),
+                                                        Files.readAllBytes(firstDomProof)
+                                                    )
+                                                }
+                                                val firstFailureLifecycle =
+                                                    driver.withContext(OnDispatcher.EDT) {
+                                                        preview.previewLifecycleEvidence(remoteRef)
+                                                    }
+                                                System.err.println(
+                                                    "FULL_DIFFERENTIAL_REFERENCE_FIRST_PAINT_FAILURE case=" +
+                                                        entry.id + "\n" + firstFailureLifecycle
+                                                )
+                                                Files.writeString(
+                                                    dest.resolve("reference-recovery.txt"),
+                                                    "schema=markflow-reference-blank-recovery/v1\n" +
+                                                        "case_id=" + entry.id + "\n" +
+                                                        (if (firstPaintRasterVisible)
+                                                            "initial_result=SOURCE_NOT_READY_AFTER_20S\n"
+                                                        else "initial_result=BLANK_AFTER_20S\n") +
+                                                        "recovery_attempts=1\n" +
+                                                        "phase=first-paint-failure\n" +
+                                                        firstFailureLifecycle,
+                                                    StandardCharsets.UTF_8
+                                                )
+                                                driver.withContext(OnDispatcher.EDT) {
+                                                    preview.restoreNative(remoteRef)
+                                                }
+                                                waitFor(
+                                                    message = "Bundled Preview panel detached for recovery: " +
+                                                        entry.id,
+                                                    timeout = 20.seconds,
+                                                    getter = { driver.withContext(OnDispatcher.EDT) {
+                                                        preview.completeNativeRestore(remoteRef)
+                                                    } },
+                                                    checker = { it }
+                                                )
+                                                Files.writeString(
+                                                    dest.resolve("reference-recovery.txt"),
+                                                    "detached_before_retry=true\n" +
+                                                        driver.withContext(OnDispatcher.EDT) {
+                                                            preview.previewLifecycleEvidence(remoteRef)
+                                                        } +
+                                                        "phase=native-close-wait-start\n" +
+                                                        driver.withContext(OnDispatcher.EDT) {
+                                                            preview.detachedReferenceBrowserEvidence()
+                                                        },
+                                                    StandardCharsets.UTF_8,
+                                                    java.nio.file.StandardOpenOption.APPEND
+                                                )
+                                                awaitBundledReferenceClose(
+                                                    message = "Bundled Preview native browser closed for recovery: " +
+                                                        entry.id,
+                                                    evidence = dest.resolve("reference-recovery.txt"),
+                                                    closed = { driver.withContext(OnDispatcher.EDT) {
+                                                        preview.detachedReferenceBrowserClosed()
+                                                    } },
+                                                    snapshot = { driver.withContext(OnDispatcher.EDT) {
+                                                        preview.detachedReferenceBrowserEvidence()
+                                                    } },
+                                                )
+                                                heartbeat("case-reference-browser-closed", entry.id)
+                                                Files.writeString(
+                                                    dest.resolve("reference-recovery.txt"),
+                                                    "phase=native-close-complete\n" +
+                                                        driver.withContext(OnDispatcher.EDT) {
+                                                            preview.detachedReferenceBrowserEvidence()
+                                                        },
+                                                    StandardCharsets.UTF_8,
+                                                    java.nio.file.StandardOpenOption.APPEND
+                                                )
+                                                check(driver.withContext(OnDispatcher.EDT) {
+                                                    preview.sourceText(remoteRef) == normalizedSource &&
+                                                        (lastRefStamp == null ||
+                                                            preview.sourceStamp(remoteRef) == lastRefStamp) &&
+                                                        preview.primaryCaretOffset(remoteRef) ==
+                                                            beforeRecoveryCaret &&
+                                                        !preview.sourceUnsaved(remoteRef)
+                                                }) {
+                                                    "Bundled Preview recovery changed authoritative source state: " +
+                                                        entry.id
+                                                }
+                                                refIdentity = driver.withContext(OnDispatcher.EDT) {
+                                                    preview.showReferenceAtSourceLine(remoteRef, entry.line)
+                                                }
+                                                waitFor(
+                                                    message = "Bundled preview visible after recovery: " +
+                                                        entry.id,
+                                                    timeout = 30.seconds,
+                                                    getter = { driver.withContext(OnDispatcher.EDT) {
+                                                        preview.referenceShowing(remoteRef)
+                                                    } },
+                                                    checker = { it }
+                                                )
+                                                waitFor(
+                                                    message = "Bundled Preview panel ready after recovery: " +
+                                                        entry.id,
+                                                    timeout = 20.seconds,
+                                                    getter = { driver.withContext(OnDispatcher.EDT) {
+                                                        preview.referencePanelShowing(remoteRef)
+                                                    } },
+                                                    checker = { it }
+                                                )
+                                                val retryIdentity = parseKeyValueLines(
+                                                    driver.withContext(OnDispatcher.EDT) {
+                                                        preview.referenceBrowserIdentity(remoteRef)
+                                                    }
+                                                )
+                                                baselinePanelIdentity = retryIdentity["panel_identity"]
+                                                baselineCefIdentity = retryIdentity["cef_identity"]
+                                                reusedFromPreviousCase = false
+                                                val retryLifecycle = driver.withContext(OnDispatcher.EDT) {
+                                                    preview.previewLifecycleEvidence(remoteRef)
+                                                }
+                                                System.err.println(
+                                                    "FULL_DIFFERENTIAL_REFERENCE_REATTACHED case=" +
+                                                        entry.id + "\n" + retryLifecycle
+                                                )
+                                                Files.writeString(
+                                                    dest.resolve("reference-recovery.txt"),
+                                                    "reattached_after_retry=true\n" +
+                                                        "phase=after-reattach\n" +
+                                                        retryLifecycle,
+                                                    StandardCharsets.UTF_8,
+                                                    java.nio.file.StandardOpenOption.APPEND
+                                                )
+                                                reference = driver.withContext(OnDispatcher.EDT) {
+                                                    val xywh = preview.referenceBounds(remoteRef)
+                                                        .split(',').map(String::toInt)
+                                                    check(xywh.size == 4)
+                                                    Rectangle(xywh[0], xywh[1], xywh[2], xywh[3])
+                                                }
+                                                try {
+                                                    waitFor(
+                                                        message = "Bundled JCEF paints after single recovery: " +
+                                                            entry.id,
+                                                        timeout = 60.seconds,
+                                                        getter = ::captureReviewedReferenceFirstPaint,
+                                                        checker = { it }
+                                                    )
+                                                } catch (cause: WaitForException) {
+                                                    val failedRetryLifecycle =
+                                                        driver.withContext(OnDispatcher.EDT) {
+                                                            preview.previewLifecycleEvidence(remoteRef)
+                                                        }
+                                                    System.err.println(
+                                                        "FULL_DIFFERENTIAL_REFERENCE_RECOVERY_PAINT_FAILURE case=" +
+                                                            entry.id + "\n" + failedRetryLifecycle
+                                                    )
+                                                    Files.writeString(
+                                                        dest.resolve("reference-recovery.txt"),
+                                                        "phase=recovery-paint-failure\n" +
+                                                            failedRetryLifecycle,
+                                                        StandardCharsets.UTF_8,
+                                                        java.nio.file.StandardOpenOption.APPEND
+                                                    )
+                                                    throw cause
+                                                }
+                                                check(driver.withContext(OnDispatcher.EDT) {
+                                                    preview.sourceText(remoteRef) == normalizedSource &&
+                                                        (lastRefStamp == null ||
+                                                            preview.sourceStamp(remoteRef) == lastRefStamp) &&
+                                                        preview.primaryCaretOffset(remoteRef) ==
+                                                            beforeRecoveryCaret &&
+                                                        !preview.sourceUnsaved(remoteRef)
+                                                }) {
+                                                    "Bundled Preview recovery changed authoritative source state: " +
+                                                        entry.id
+                                                }
+                                                Files.writeString(
+                                                    dest.resolve("reference-recovery.txt"),
+                                                    "recovery_result=PAINTED\n",
+                                                    StandardCharsets.UTF_8,
+                                                    java.nio.file.StandardOpenOption.APPEND
+                                                )
+                                            }
+                                            else -> throw firstPaintFailure
+                                        }
+                                    } else {
+                                        waitFor(
+                                            message = "Bundled JCEF paints nonblank source: " + entry.id,
+                                            timeout = 60.seconds,
+                                            getter = ::captureReviewedReferenceFirstPaint,
+                                            checker = { it }
+                                        )
+                                    }
+                                    if (sourceOwnershipDiagnostic && reviewAnchorLine != null) {
+                                        driver.withContext(OnDispatcher.EDT) {
+                                            preview.showReferenceAtSourceLine(remoteRef, reviewAnchorLine)
+                                        }
+                                        val coordinates = driver.withContext(OnDispatcher.EDT) {
+                                            preview.referenceSourcePositionCoordinates(
+                                                remoteRef, reviewAnchorLine
+                                            )
+                                        }
+                                        Files.writeString(
+                                            dest.resolve("source-position-coordinates.txt"),
+                                            coordinates + "\n", StandardCharsets.UTF_8
+                                        )
+                                        val coordinateMap = parseKeyValueLines(coordinates)
+                                        val lineStart = requireNotNull(
+                                            coordinateMap["document_line_start_offset"]?.toIntOrNull()
+                                        )
+                                        val lineEnd = requireNotNull(
+                                            coordinateMap["document_line_end_offset"]?.toIntOrNull()
+                                        )
+                                        val platformLineEnd = requireNotNull(
+                                            coordinateMap["platform_visual_line_end_offset"]?.toIntOrNull()
+                                        )
+                                        val ownershipProbe = referenceSourceOwnershipDomProbe(
+                                            lineStart, lineEnd, platformLineEnd
+                                        )
+                                        Files.writeString(
+                                            dest.resolve("preview-source-ownership-platform-scroll.txt"),
+                                            driver.ui.jcef().callJs(ownershipProbe) + "\n",
+                                            StandardCharsets.UTF_8
+                                        )
+                                        val platformReResolve = driver.withContext(OnDispatcher.EDT) {
+                                            preview.reResolveReferenceAtPlatformLineEnd(
+                                                remoteRef, reviewAnchorLine
+                                            )
+                                        }
+                                        Files.writeString(
+                                            dest.resolve("preview-platform-target-reresolve.txt"),
+                                            platformReResolve + "\n", StandardCharsets.UTF_8
+                                        )
+                                        Files.writeString(
+                                            dest.resolve("preview-source-ownership-platform-target.txt"),
+                                            driver.ui.jcef().callJs(ownershipProbe) + "\n",
+                                            StandardCharsets.UTF_8
+                                        )
+                                        val lineStartReResolve = driver.withContext(OnDispatcher.EDT) {
+                                            preview.reResolveReferenceSourceAnchor(
+                                                remoteRef, reviewAnchorLine
+                                            )
+                                        }
+                                        Files.writeString(
+                                            dest.resolve("preview-line-start-reresolve.txt"),
+                                            lineStartReResolve + "\n", StandardCharsets.UTF_8
+                                        )
+                                        Files.writeString(
+                                            dest.resolve("preview-source-ownership-line-start.txt"),
+                                            driver.ui.jcef().callJs(ownershipProbe) + "\n",
+                                            StandardCharsets.UTF_8
+                                        )
+                                    } else if (entry.sourceTarget != null && useSourceRangeProbeForCase(
+                                            contract, entry.id, explicitCaseIds, sourceRangeCaptureDiagnostic
+                                        )
+                                    ) {
+                                        val target = entry.sourceTarget
+                                        val scrollProbe = controlledReferenceSourceRangeViewportProbe(
+                                            target.startOffset, target.endOffsetExclusive,
+                                            scrollTargetIntoView = true
+                                        )
+                                        val scrollRequested = driver.withContext(OnDispatcher.EDT) {
+                                            preview.reResolveReferenceSourceOffset(
+                                                remoteRef, target.startOffset
+                                            )
+                                        }
+                                        val scrollDomResult = driver.ui.jcef().callJs(scrollProbe)
+                                        Files.writeString(
+                                            dest.resolve("preview-source-range-scroll.txt"),
+                                            scrollRequested + "\n" + scrollDomResult + "\n",
+                                            StandardCharsets.UTF_8
+                                        )
+                                        check(scrollDomResult.lineSequence().any {
+                                            it == "ownership_status=OWNED"
+                                        } && scrollDomResult.lineSequence().any {
+                                            it == "target_scroll_requested=true"
+                                        }) {
+                                            "#498 bundled Preview exact source range did not resolve: " +
+                                                scrollDomResult.take(500)
+                                        }
+                                        val viewportProbe = controlledReferenceSourceRangeViewportProbe(
+                                            target.startOffset, target.endOffsetExclusive
+                                        )
+                                        waitFor(
+                                            message = "#498 bundled Preview exact source range visible: " + entry.id,
+                                            timeout = 20.seconds,
+                                            getter = { driver.ui.jcef().callJs(viewportProbe) },
+                                            checker = { evidence ->
+                                                evidence.lineSequence().any {
+                                                    it == "ownership_status=OWNED"
+                                                } && evidence.lineSequence().any {
+                                                    it == "target_visible=true"
+                                                }
+                                            }
+                                        )
+                                        val anchored = driver.ui.jcef().callJs(viewportProbe)
+                                        Files.writeString(
+                                            dest.resolve("preview-source-range-viewport.txt"),
+                                            anchored + "\n", StandardCharsets.UTF_8
+                                        )
+                                        check(anchored.lineSequence().any {
+                                            it == "ownership_status=OWNED"
+                                        } && anchored.lineSequence().any {
+                                            it == "target_visible=true"
+                                        }) { "#498 bundled Preview exact source range drifted before screenshot" }
+                                        referencePaintAnchorRecaptures++
+                                        check(captureReferencePaint()) {
+                                            "#498 reviewed bundled Preview source-range capture is blank"
+                                        }
+                                        val screenshotBoundary = driver.ui.jcef().callJs(viewportProbe)
+                                        Files.writeString(
+                                            dest.resolve("preview-source-range-screenshot-boundary.txt"),
+                                            screenshotBoundary + "\n", StandardCharsets.UTF_8
+                                        )
+                                        check(screenshotBoundary.lineSequence().any {
+                                            it == "ownership_status=OWNED"
+                                        } && screenshotBoundary.lineSequence().any {
+                                            it == "target_visible=true"
+                                        }) { "#498 bundled Preview source range drifted at screenshot boundary" }
+                                    } else if (reviewAnchorLine != null) {
+                                        driver.withContext(OnDispatcher.EDT) {
+                                            preview.showReferenceAtSourceLine(remoteRef, reviewAnchorLine)
+                                            preview.reResolveReferenceSourceAnchor(remoteRef, reviewAnchorLine)
+                                        }
+                                        val offset = source.split('\n').take(reviewAnchorLine)
+                                            .sumOf { it.length + 1 }
+                                        val targetScroll = driver.ui.jcef().callJs(
+                                            controlledReferenceSourceAnchorViewportProbe(
+                                                offset, scrollTargetIntoView = true
+                                            )
+                                        )
+                                        Files.writeString(
+                                            dest.resolve("preview-source-anchor-scroll.txt"),
+                                            targetScroll + "\n", StandardCharsets.UTF_8
+                                        )
+                                        check(targetScroll.lineSequence().any {
+                                            it == "target_scroll_requested=true"
+                                        }) {
+                                            "Bundled Preview exact source-target scroll was not requested: " +
+                                                targetScroll.take(500)
+                                        }
+                                        val probe = controlledReferenceSourceAnchorViewportProbe(offset)
+                                        waitFor(
+                                            message = "Bundled Preview fully visible source anchor: " + entry.id,
+                                            timeout = 20.seconds,
+                                            getter = { driver.ui.jcef().callJs(probe) },
+                                            checker = { evidence -> evidence.lineSequence().any {
+                                                it == "target_visible=true"
+                                            } }
+                                        )
+                                        val anchored = driver.ui.jcef().callJs(probe)
+                                        check(anchored.lineSequence().any {
+                                            it == "target_visible=true"
+                                        }) { "Bundled Preview source anchor drifted before screenshot" }
+                                        referencePaintAnchorRecaptures++
+                                        check(captureReferencePaint()) {
+                                            "Reviewed bundled Preview source-anchor capture is blank"
+                                        }
+                                        val screenshotAnchor = driver.ui.jcef().callJs(probe)
+                                        Files.writeString(
+                                            dest.resolve("preview-source-anchor-viewport.txt"),
+                                            screenshotAnchor + "\n", StandardCharsets.UTF_8
+                                        )
+                                        check(screenshotAnchor.lineSequence().any {
+                                            it == "target_visible=true"
+                                        }) { "Bundled Preview source anchor drifted at screenshot boundary" }
+                                    }
+                                    heartbeat("case-reference-painted", entry.id)
+                                    if (entry.id == "mermaid-flowchart-minimal" || entry.id == "mermaid-gantt") {
+                                        val requiredLabel = if (entry.id == "mermaid-gantt") {
+                                            "MarkFlow Example Schedule"
+                                        } else {
+                                            "Rendered correctly?"
+                                        }
+                                        val svgEvidence = driver.ui.jcef().callJs(
+                                            mermaidReferenceSvgProbe(requiredLabel)
+                                        )
+                                        Files.writeString(
+                                            dest.resolve("intellij-mermaid-svg-dom-geometry.txt"),
+                                            svgEvidence + "\n", StandardCharsets.UTF_8
+                                        )
+                                        check(svgEvidence.startsWith(
+                                            "schema=markflow-reference-mermaid-svg-dom-geometry/v1\n"
+                                        )) {
+                                            "E10 genuine bundled Mermaid SVG not source-identifiable; " +
+                                                "retained reference probe: " + svgEvidence.take(500)
+                                        }
+                                        val nativeRow = nativeCapture.nativeRasterGeometry.lineSequence().single {
+                                            it.startsWith("index=")
+                                        }.split('\t').associate { property ->
+                                            val fields = property.split('=', limit = 2)
+                                            check(fields.size == 2) { "E10 native raster field malformed" }
+                                            fields[0] to fields[1]
+                                        }
+                                        val svgRows = parseKeyValueLines(svgEvidence)
+                                        fun nativeDimension(name: String): Int =
+                                            requireNotNull(nativeRow[name]?.toIntOrNull()) {
+                                                "E10 native raster missing " + name
+                                            }
+                                        fun svgDimension(name: String): Double =
+                                            requireNotNull(svgRows[name]?.toDoubleOrNull()) {
+                                                "E10 reference SVG missing " + name
+                                            }
+                                        val nativeDisplayedWidth = nativeDimension("displayed_width")
+                                        val nativeDisplayedHeight = nativeDimension("displayed_height")
+                                        val svgCssWidth = svgDimension("svg_css_width")
+                                        val svgCssHeight = svgDimension("svg_css_height")
+                                        check(svgCssWidth.isFinite() && svgCssWidth > 0.0 &&
+                                            svgCssHeight.isFinite() && svgCssHeight > 0.0)
+                                        Files.writeString(
+                                            dest.resolve("mermaid-native-reference-size-diagnostic.tsv"),
+                                            "schema=markflow-mermaid-native-reference-size/v1\n" +
+                                                "gate=DIAGNOSTIC_ONLY_NO_REVIEWED_THRESHOLD\n" +
+                                                "case_id\tartifact_width_px\tartifact_height_px\t" +
+                                                "native_width_px\tnative_height_px\t" +
+                                                "reference_svg_width_css_px\treference_svg_height_css_px\t" +
+                                                "native_to_reference_width_ratio\tnative_to_reference_height_ratio\n" +
+                                                listOf(entry.id,
+                                                    nativeDimension("intrinsic_width"),
+                                                    nativeDimension("intrinsic_height"),
+                                                    nativeDisplayedWidth, nativeDisplayedHeight,
+                                                    svgCssWidth, svgCssHeight,
+                                                    nativeDisplayedWidth / svgCssWidth,
+                                                    nativeDisplayedHeight / svgCssHeight
+                                                ).joinToString("\t") + "\n"
+                                        )
+                                    }
+                                    if (entry.id == "md-atx-headings-h1-h6") {
+                                        val dom = driver.ui.jcef()
+                                        val referenceHeadingLedger = dom.callJs(headingReferenceDomProbe)
+                                        check(referenceHeadingLedger.startsWith(
+                                            "schema=markflow-reference-heading-dom-geometry/v1\n"
+                                        )) { "Platform JCEF DOM heading probe not authoritative" }
+                                        val result = compareHeadingSourceCheckpoints(
+                                            nativeCapture.nativeHeadingGeometry, referenceHeadingLedger
+                                        )
+                                        Files.writeString(
+                                            dest.resolve("intellij-heading-dom-geometry.txt"),
+                                            referenceHeadingLedger + "\n", StandardCharsets.UTF_8
+                                        )
+                                        Files.writeString(
+                                            dest.resolve("source-heading-relative-drift.tsv"),
+                                            result, StandardCharsets.UTF_8
+                                        )
+                                        val boxLedger = compareRenderedHeadingBoxes(
+                                            nativeCapture.nativeHeadingGeometry, referenceHeadingLedger
+                                        )
+                                        Files.writeString(
+                                            dest.resolve("source-heading-rendered-box-drift.tsv"),
+                                            boxLedger, StandardCharsets.UTF_8
+                                        )
+                                        val sourceLines = source.split('\n')
+                                        for (lineIdx in 0 until 6) {
+                                            val sourceLine = 4 * lineIdx + 2
+                                            check(sourceLines[sourceLine] == "Paragraph after H" + (lineIdx + 1) + ".") {
+                                                "Stage E6 fixture source identity changed"
+                                            }
+                                        }
+                                        val paragraphDom = dom.callJs(followingParagraphDomProbe)
+                                        check(paragraphDom.startsWith(
+                                            "schema=markflow-reference-paragraph-text-range/v1\n"
+                                        )) { "Genuine platform paragraph text ranges unavailable" }
+                                        val paragraphDelta = compareFollowingTextAnchors(
+                                            nativeCapture.nativeHeadingGeometry, paragraphDom
+                                        )
+                                        Files.writeString(
+                                            dest.resolve("intellij-following-paragraph-dom-geometry.txt"),
+                                            paragraphDom + "\n", StandardCharsets.UTF_8
+                                        )
+                                        Files.writeString(
+                                            dest.resolve("source-following-text-line-drift.tsv"),
+                                            paragraphDelta, StandardCharsets.UTF_8
+                                        )
+                                        Files.writeString(
+                                            dest.resolve("heading-layout-reference-policy.txt"),
+                                            "schema=markflow-heading-reference-policy/v1\n" +
+                                                "policy=PREVIEW_DIAGNOSTIC_ONLY_MARKFLOW_FIRST\n" +
+                                                "markflow_heading_contract=OWNED_SOURCE_GEOMETRY_AND_REVIEWED_GOLDEN\n" +
+                                                "preview_pixel_or_y_parity=NOT_REQUIRED\n"
+                                        )
+                                    }
+                                    check(driver.withContext(OnDispatcher.EDT) {
+                                        preview.sourceText(remoteRef) == normalizedSource &&
+                                            (lastRefStamp == null ||
+                                                preview.sourceStamp(remoteRef) == lastRefStamp) &&
+                                            !preview.sourceUnsaved(remoteRef)
+                                    }) { "Bundled Preview document drifted during capture: " + entry.id }
+                                    Files.writeString(
+                                        dest.resolve("identity.txt"),
+                                        Files.readString(dest.resolve("identity.txt")) +
+                                            "reference=" + refIdentity + "\nnative_viewport=" +
+                                            nativeCapture.nativeViewport.width + "x" +
+                                            nativeCapture.nativeViewport.height +
+                                            "\npreview_viewport=" +
+                                            (reference?.let { it.width.toString() + "x" + it.height }
+                                                ?: "NOT_APPLICABLE") + "\n" +
+                                            nativeCapture.nativeEnvironment
+                                    )
+                                    diagnostics.writeDiagnosticPair(dest, sha(entry.bytes), entry.line)
+                                    Files.writeString(
+                                        dest.resolve("reference-lifecycle.txt"),
+                                        "schema=markflow-differential-reference-reuse/v1\n" +
+                                            "case_id=" + entry.id + "\n" +
+                                            "reuse_mode=single-browser-document-swap\n" +
+                                            "reused_from_previous_case=" + reusedFromPreviousCase + "\n" +
+                                            "panel_identity=" + baselinePanelIdentity + "\n" +
+                                            "cef_identity=" + baselineCefIdentity + "\n" +
+                                            driver.withContext(OnDispatcher.EDT) {
+                                                preview.previewLifecycleEvidence(remoteRef)
+                                            },
+                                        StandardCharsets.UTF_8,
+                                    )
+                                    heartbeat("case-evidence-complete", entry.id)
+                                    states[entry.id] = "CAPTURED_UNVERIFIED"
+                                    heartbeat("case-complete", entry.id)
+                                } catch (cause: Throwable) {
+                                    refFailure = cause
+                                    heartbeat("case-failed", entry.id)
+                                    Files.writeString(dest.resolve("failure.txt"),
+                                        cause.javaClass.name + ": " + cause.message + "\n")
+                                    deferredDriverFailure = cause
+                                    break
+                                } finally {
+                                    if (referencePaintAttempts > 0) {
+                                        println(
+                                            "MARKFLOW_REFERENCE_PAINT_TIMING schema=markflow-reference-paint-timing/v1" +
+                                                " source_head=" + sourceHead + " case_id=" + entry.id +
+                                                " attempts=" + referencePaintAttempts +
+                                                " visible=" + referencePaintVisible +
+                                                " png_writes=" + referencePaintPngWrites +
+                                                " anchor_recaptures=" + referencePaintAnchorRecaptures +
+                                                " idle_ns=" + referencePaintIdleNanos +
+                                                " capture_ns=" + referencePaintCaptureNanos +
+                                                " png_ns=" + referencePaintPngNanos +
+                                                " blank_png_ns=" + referencePaintBlankPngNanos +
+                                                " predicate_ns=" + referencePaintPredicateNanos
+                                        )
+                                    }
+                                }
+                            }
+                        } catch (cause: Throwable) {
+                            refFailure = cause
+                            heartbeat("case-failed", lastComparableEntry.id)
+                            Files.writeString(
+                                output.resolve(lastComparableEntry.id).resolve("failure.txt"),
+                                cause.javaClass.name + ": " + cause.message + "\n"
+                            )
+                            deferredDriverFailure = cause
+                        } finally {
+                            val opened = refOpened
+                            val remote = refRemoteEditor
+                            if (opened != null && remote != null &&
+                                refFailure == null && deferredDriverFailure == null) {
+                                heartbeat("shared-reference-cleanup-start", lastComparableEntry.id)
+                                val sharedCloseEvidence = output.resolve("shared-reference-close-lifecycle.txt")
+                                val lastCaseLifecycle = output.resolve(lastComparableEntry.id)
+                                    .resolve("reference-lifecycle.txt")
+                                val cleanup = runCatching {
+                                    check(driver.withContext(OnDispatcher.EDT) {
+                                        preview.sourceText(remote) == lastNormalizedSource &&
+                                            (lastRefStamp == null ||
+                                                preview.sourceStamp(remote) == lastRefStamp) &&
+                                            !preview.sourceUnsaved(remote)
+                                    }) {
+                                        "Shared reference close observed source identity drift: " +
+                                            lastComparableEntry.id
+                                    }
+                                    val beforeHide = "phase=before-hide\n" +
+                                        driver.withContext(OnDispatcher.EDT) {
+                                            preview.previewLifecycleEvidence(remote)
+                                        }
+                                    Files.writeString(sharedCloseEvidence, beforeHide, StandardCharsets.UTF_8)
+                                    Files.writeString(
+                                        lastCaseLifecycle,
+                                        beforeHide,
+                                        StandardCharsets.UTF_8,
+                                        java.nio.file.StandardOpenOption.CREATE,
+                                        java.nio.file.StandardOpenOption.APPEND,
+                                    )
+                                    if (previewAttached) {
+                                        driver.withContext(OnDispatcher.EDT) {
+                                            preview.restoreNative(remote)
+                                        }
+                                        waitFor(
+                                            message = "Bundled Preview panel detached before close: " +
+                                                lastComparableEntry.id,
+                                            timeout = 20.seconds,
+                                            getter = { driver.withContext(OnDispatcher.EDT) {
+                                                preview.completeNativeRestore(remote)
+                                            } },
+                                            checker = { it }
+                                        )
+                                        val waitStartEvidence = "phase=after-hide\n" +
+                                            driver.withContext(OnDispatcher.EDT) {
+                                                preview.previewLifecycleEvidence(remote)
+                                            } +
+                                            "phase=native-close-wait-start\n" +
+                                            driver.withContext(OnDispatcher.EDT) {
+                                                preview.detachedReferenceBrowserEvidence()
+                                            }
+                                        Files.writeString(
+                                            sharedCloseEvidence,
+                                            waitStartEvidence,
+                                            StandardCharsets.UTF_8,
+                                            java.nio.file.StandardOpenOption.APPEND,
+                                        )
+                                        Files.writeString(
+                                            lastCaseLifecycle,
+                                            waitStartEvidence,
+                                            StandardCharsets.UTF_8,
+                                            java.nio.file.StandardOpenOption.APPEND,
+                                        )
+                                        awaitBundledReferenceClose(
+                                            message = "Bundled Preview native browser closed after shared reuse: " +
+                                                lastComparableEntry.id,
+                                            evidence = sharedCloseEvidence,
+                                            closed = { driver.withContext(OnDispatcher.EDT) {
+                                                preview.detachedReferenceBrowserClosed()
+                                            } },
+                                            snapshot = { driver.withContext(OnDispatcher.EDT) {
+                                                preview.detachedReferenceBrowserEvidence()
+                                            } },
+                                        )
+                                        heartbeat("case-reference-native-close-complete", lastComparableEntry.id)
+                                        val closeCompleteEvidence = "phase=native-close-complete\n" +
+                                            driver.withContext(OnDispatcher.EDT) {
+                                                preview.detachedReferenceBrowserEvidence()
+                                            }
+                                        Files.writeString(
+                                            sharedCloseEvidence,
+                                            closeCompleteEvidence,
+                                            StandardCharsets.UTF_8,
+                                            java.nio.file.StandardOpenOption.APPEND,
+                                        )
+                                        Files.writeString(
+                                            lastCaseLifecycle,
+                                            closeCompleteEvidence,
+                                            StandardCharsets.UTF_8,
+                                            java.nio.file.StandardOpenOption.APPEND,
+                                        )
+                                    }
+                                    markFlow.closeMarkdown(remote, sharedRefFileName)
+                                    waitFor(
+                                        message = "MarkFlow derived JCEF runtime returns to baseline after shared reuse",
+                                        timeout = 20.seconds,
+                                        getter = {
+                                            driver.withContext(OnDispatcher.EDT) {
+                                                rendererLifecycle.liveRuntimeCount()
+                                            }
+                                        },
+                                        checker = { live -> live == rendererBaseline },
+                                    )
+                                    heartbeat("shared-reference-cleanup-complete", lastComparableEntry.id)
+                                }
+                                val cleanupError = cleanup.exceptionOrNull()
+                                if (cleanupError != null) {
+                                    states[lastComparableEntry.id] = "CAPTURE_FAILED"
+                                    heartbeat("case-failed", lastComparableEntry.id)
+                                    val failureText = "schema=markflow-manifest-cleanup-failure/v1\n" +
+                                        "case_id=" + lastComparableEntry.id + "\n" +
+                                        "reason=" + cleanupError.javaClass.name + ": " +
+                                            (cleanupError.message ?: "NO_MESSAGE") + "\n" +
+                                        cleanupError.stackTraceToString() + "\n"
+                                    Files.writeString(
+                                        output.resolve("shared-reference-close-failure.txt"),
+                                        failureText,
+                                        StandardCharsets.UTF_8,
+                                    )
+                                    Files.writeString(
+                                        output.resolve(lastComparableEntry.id).resolve("cleanup-failure.txt"),
+                                        failureText,
+                                        StandardCharsets.UTF_8,
+                                    )
+                                    deferredDriverFailure = cleanupError
+                                }
+                            } else if (opened != null && remote != null) {
+                                heartbeat("shared-reference-cleanup-deferred-to-ide-close", lastComparableEntry.id)
+                                Files.writeString(
+                                    output.resolve("shared-reference-close-lifecycle.txt"),
+                                    "phase=deferred-to-ide-close-after-fatal-case\n" +
+                                        "reason=preserve-primary-failure-and-exit-driver-cleanly\n",
+                                    StandardCharsets.UTF_8,
+                                    java.nio.file.StandardOpenOption.CREATE,
+                                    java.nio.file.StandardOpenOption.APPEND,
+                                )
+                            }
+                            try {
+                                Files.deleteIfExists(sharedRefPath)
+                            } catch (_: Exception) {
+                            }
+                        }
                     }
                 }
                 heartbeat("case-loop-complete")
@@ -4973,6 +5225,8 @@ private interface DifferentialManifestPreviewRemote {
     fun restoreNativeEditorFontSize(editor: Editor): String
     fun nativeHeadingGeometryNegativeControls(): Boolean
     fun sourceText(editor: Editor): String
+    fun replaceReferenceDocumentText(editor: Editor, text: String): Long
+    fun referenceBrowserIdentity(editor: Editor): String
     fun sourceStamp(editor: Editor): Long
     fun primaryCaretOffset(editor: Editor): Int
     fun sourceUnsaved(editor: Editor): Boolean

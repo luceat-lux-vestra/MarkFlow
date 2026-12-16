@@ -1,11 +1,13 @@
 package com.algorist.markflow.editor.native
 
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.fileEditor.FileEditor
 import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.fileEditor.ex.FileEditorProviderManager
+import com.intellij.psi.PsiDocumentManager
 import java.awt.AWTEvent
 import java.awt.Component
 import java.awt.Container
@@ -1844,6 +1846,17 @@ internal object NativeDifferentialPreviewE2EBridge {
     fun sourceText(editor: Editor): String {
         ApplicationManager.getApplication().assertIsDispatchThread()
         return editor.document.text
+    }
+    fun replaceReferenceDocumentText(editor: Editor, text: String): Long {
+        ApplicationManager.getApplication().assertIsDispatchThread()
+        val project = requireNotNull(editor.project) { "Differential reference editor has no project" }
+        val normalized = text.replace("\r\n", "\n").replace('\r', '\n')
+        WriteCommandAction.runWriteCommandAction(project) {
+            editor.document.setText(normalized)
+        }
+        PsiDocumentManager.getInstance(project).commitDocument(editor.document)
+        FileDocumentManager.getInstance().saveDocument(editor.document)
+        return editor.document.modificationStamp
     }
     fun sourceStamp(editor: Editor): Long {
         ApplicationManager.getApplication().assertIsDispatchThread()
