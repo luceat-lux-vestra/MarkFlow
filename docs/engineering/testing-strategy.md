@@ -2,6 +2,14 @@
 
 MarkFlow uses risk-based proof obligations. Helper-level tests are useful, but the changed contract must be exercised at the narrowest level that can actually falsify it. CI green is necessary, never sufficient.
 
+## When CI runs each suite
+
+Ordinary product PRs run packaging, platform and web tests, applicable native probes and policy checks. A trusted, complete change list permits deferring Starter, visual acceptance, Kover and Plugin Verifier to the main push. If classification fails, the ready PR runs full qualification.
+
+Apply `run-full-e2e` to a ready PR to require the full suites through the same **Merge Gate**. Keep the label on subsequent revisions that need full qualification. Check the run for that request before merging. The main push reuses its own package and verifies the merged revision. A failed qualification disqualifies that revision from release. Keep the separate release-candidate and Qodana obligations.
+
+Successful ordinary Starter runs retain the job verdict. On failure, download the one-day diagnostic artifact and extract `evidence.tar.zst` using `tar --zstd -xf evidence.tar.zst` on Linux. A targeted manual dispatch also returns its explicitly requested capture.
+
 ## Baseline automated checks
 
 For ordinary code changes, maintain coverage across applicable layers:

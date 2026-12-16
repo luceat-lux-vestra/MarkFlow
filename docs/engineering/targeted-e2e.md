@@ -1,9 +1,7 @@
 # Targeted E2E development loop (#515)
 
 Manual diagnostic runs are **not** canonical required PR checks and **not**
-reviewed 89-case release acceptance. Keep the ordinary work branch private to
-development until the final candidate is stable, because an open PR triggers the
-normal broad Build workflow again on every push.
+reviewed 89-case release acceptance. Use `run-full-e2e` on a ready PR for pre-merge qualification. See [CI timing and artifacts](testing-strategy.md#when-ci-runs-each-suite).
 
 ## Exact branch HEAD
 

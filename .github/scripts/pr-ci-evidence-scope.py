@@ -22,21 +22,22 @@ def safe_path(p):
                 "\x00" not in p and "\n" not in p and "\r" not in p)
 
 
-def classify(rows, count):
+def classify(rows, count, *, require_complete=False):
+    unknown = None if require_complete else (True, True)
     if not re.fullmatch(r"[1-9][0-9]*", count) or len(rows) != int(count):
-        return True, True
+        return unknown
     changed, targets = set(), set()
     for row in rows:
         cells = row.split("\t")
         if len(cells) != 3:
-            return True, True
+            return unknown
         status, filename, previous = cells
         if status not in STATUSES or not safe_path(filename) or filename in targets:
-            return True, True
+            return unknown
         if status == "renamed" and not safe_path(previous):
-            return True, True
+            return unknown
         if previous and not safe_path(previous):
-            return True, True
+            return unknown
         targets.add(filename)
         changed.add(filename)
         if previous:
@@ -63,6 +64,9 @@ def self_test():
     assert classify(["renamed\tdocs/new.md\tsrc/integrationTest/Old.kt"], "1") == (False, True)
     assert classify(["renamed\tdocs/new.md\t"], "1") == (True, True)
     assert classify(row("README.md"), "2") == (True, True)
+    assert classify(row("README.md"), "2", require_complete=True) is None
+    assert classify(row("README.md") * 2, "2", require_complete=True) is None
+    assert classify(row("gradle.properties"), "1", require_complete=True) == (True, True)
     assert classify(row("README.md"), "unknown") == (True, True)
     assert classify(["invalid\tREADME.md\t"], "1") == (True, True)
     assert classify(["modified\t../escape\t"], "1") == (True, True)
@@ -73,11 +77,16 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--expected-count")
+    parser.add_argument("--require-complete", action="store_true")
     a = parser.parse_args()
     if a.self_test:
         self_test()
         return
-    n, s = classify(sys.stdin.read().splitlines(), a.expected_count or "")
+    decision = classify(sys.stdin.read().splitlines(), a.expected_count or "",
+                        require_complete=a.require_complete)
+    if decision is None:
+        raise SystemExit("Cannot defer qualification without a complete change set")
+    n, s = decision
     print(f"run_native={str(n).lower()}")
     print(f"run_starter={str(s).lower()}")
 

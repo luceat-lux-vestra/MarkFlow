@@ -180,3 +180,29 @@ with tempfile.TemporaryDirectory() as directory:
         if (result.returncode == 0) != accepted or result.stdout.strip() != witness:
             raise SystemExit(f"dispatch validator control failed: {event}/{path}/{present}")
 print("dispatch validator selection: five controls passed")
+
+# Run the actual final verdict. A missing route or skipped full suite must
+# never qualify the requested revision.
+gate = workflow_step(workflow, "Require every authoritative component")
+for event, full, required, starter, allowed in (
+    ("pull_request", "false", "false", "skipped", True),
+    ("pull_request", "false", "true", "skipped", False),
+    ("pull_request", "true", "true", "success", True),
+    ("pull_request", "true", "true", "failure", False),
+    ("pull_request", "true", "false", "skipped", False),
+    ("pull_request", "", "false", "skipped", False),
+    ("push", "true", "true", "success", True),
+    ("push", "true", "true", "skipped", False),
+    ("workflow_dispatch", "true", "true", "skipped", True),
+):
+    active = event == "pull_request"
+    env = dict(os.environ, GITHUB_EVENT_NAME=event, FULL=full, REQUIRED_FULL=required,
+               ACTIVE_PR=str(active).lower(), NATIVE_ROUTE="true", STARTER_ROUTE=full,
+               NATIVE_RESULT="success" if active else "skipped", STARTER_RESULT=starter,
+               BUILD_RESULT="success", TEST_RESULT="success", HEAD_RESULT="success",
+               DEPENDENCY_SUBMISSION_VALIDATION_RESULT="success", VERIFY_PLUGIN_RESULT="success",
+               DEPENDENCY_REVIEW_RESULT="success")
+    r = subprocess.run(["bash", "-c", gate], env=env, capture_output=True, text=True)
+    if (r.returncode == 0) != allowed:
+        raise SystemExit(f"Tier verdict mismatch {event}/{full}/{required}/{starter}: {r.stdout}{r.stderr}")
+print("Tier verdicts: nine controls passed")

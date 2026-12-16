@@ -6,7 +6,9 @@
 name: Build
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       target_sha:
@@ -20,15 +22,17 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ inputs.target_sha || github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.action == 'labeled' && github.event.label.name != 'run-full-e2e' && github.run_id || github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   java-lts:
+    if: github.event.action != 'labeled' || github.event.label.name == 'run-full-e2e'
     uses: $/.github/workflows/java-lts.yml
     permissions: {}
 
   headEvidence:
+    if: github.event.action != 'labeled' || github.event.label.name == 'run-full-e2e'
     name: Head validation evidence
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 15
@@ -38,6 +42,7 @@ jobs:
       dependency_ecosystem: ${{ steps.change-scope.outputs.dependency_ecosystem }}
       run_native: ${{ steps.evidence-scope.outputs.run_native }}
       run_starter: ${{ steps.evidence-scope.outputs.run_starter }}
+      full: ${{ steps.evidence-scope.outputs.full }}
     steps:
       - name: Fetch PR change range
         id: range-checkout
@@ -116,6 +121,7 @@ jobs:
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
+          REQUEST_FULL: ${{ contains(github.event.pull_request.labels.*.name, 'run-full-e2e') }}
           PR_ACTOR: ${{ github.event.pull_request.user.login }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -144,8 +150,8 @@ jobs:
               cmp -s "$tmp/head-$name" "$tmp/merged-$name"
           }
 
-          if [ "$EVENT_NAME" != "pull_request" ]; then
-            echo "Non-PR validation always uses the full product-validation path."
+          if [ "$EVENT_NAME" != "pull_request" ] || [ "$REQUEST_FULL" = true ]; then
+            echo "Full validation requested."
           elif ! [[ "$EXPECTED_COUNT" =~ ^[1-9][0-9]*$ ]]; then
             echo "::warning::Changed-file count is empty or malformed; using full validation."
           else
@@ -260,6 +266,7 @@ jobs:
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
+          REQUEST_FULL: ${{ contains(github.event.pull_request.labels.*.name, 'run-full-e2e') }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           EXPECTED_COUNT: ${{ steps.range.outputs.count }}
           DEPENDENCY_FAST_LANE: ${{ steps.change-scope.outputs.dependency_fast_lane }}
@@ -267,7 +274,11 @@ jobs:
           set -uo pipefail
           run_native=true
           run_starter=true
-          if [ "$EVENT_NAME" = "pull_request" ] && [ "$DEPENDENCY_FAST_LANE" = "true" ]; then
+          full=true
+          if [ "$EVENT_NAME" = pull_request ] && [ "$REQUEST_FULL" = true ]; then
+            echo "Full PR qualification includes both runtime suites."
+          elif [ "$EVENT_NAME" = "pull_request" ] && [ "$DEPENDENCY_FAST_LANE" = "true" ]; then
+            full=false
             run_native=false
             run_starter=false
             echo "Trusted dependency fast lane makes Native/Starter full-product evidence non-applicable."
@@ -278,14 +289,17 @@ jobs:
               echo "::warning::Unknown changed-file count; schedule both proofs."
             elif ! git show "$BASE_SHA:.github/scripts/pr-ci-evidence-scope.py" > "$tmp/router.py"; then
               echo "::warning::Trusted router unavailable; schedule both proofs."
-            elif python3 -I "$tmp/router.py" --expected-count "$EXPECTED_COUNT" \
+            elif python3 -I "$tmp/router.py" --require-complete --expected-count "$EXPECTED_COUNT" \
               < "$RUNNER_TEMP/markflow-pr-files.tsv" > "$tmp/routes" && \
               [ "$(wc -l < "$tmp/routes")" -eq 2 ]; then
               native_line="$(grep -E '^run_native=(true|false)$' "$tmp/routes" || true)"
               starter_line="$(grep -E '^run_starter=(true|false)$' "$tmp/routes" || true)"
               if [ -n "$native_line" ] && [ -n "$starter_line" ]; then
                 run_native="${native_line#*=}"
-                run_starter="${starter_line#*=}"
+                # Only a valid trusted decision permits deferring Starter
+                # and multi-version verification until the main push.
+                full=false
+                run_starter=false
               else
                 echo "::warning::Malformed router outputs; schedule both proofs."
               fi
@@ -293,8 +307,11 @@ jobs:
               echo "::warning::Router failed; schedule both proofs."
             fi
           fi
-          echo "run_native=$run_native" >> "$GITHUB_OUTPUT"
-          echo "run_starter=$run_starter" >> "$GITHUB_OUTPUT"
+          {
+            echo "full=$full"
+            echo "run_native=$run_native"
+            echo "run_starter=$run_starter"
+          } >> "$GITHUB_OUTPUT"
           echo "Specialized evidence route: native=$run_native starter=$run_starter"
 
   build:
@@ -304,7 +321,7 @@ jobs:
     if: ${{ !cancelled() && needs.headEvidence.result == 'success' && needs.java-lts.result == 'success' }}
     env:
       JAVA_LTS_MAJOR: ${{ needs.java-lts.outputs.major }}
-      SHARED_RUNTIME_PACKAGE: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == false && (needs.headEvidence.outputs.run_starter == 'true' || (needs.headEvidence.outputs.run_native == 'true' && needs.headEvidence.outputs.docs_only != 'true')) }}
+      SHARED_RUNTIME_PACKAGE: ${{ github.event_name == 'push' || github.event_name == 'pull_request' && github.event.pull_request.draft == false && (needs.headEvidence.outputs.run_starter == 'true' || (needs.headEvidence.outputs.run_native == 'true' && needs.headEvidence.outputs.docs_only != 'true')) }}
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 30
     outputs:
@@ -431,7 +448,7 @@ jobs:
         if: env.SHARED_RUNTIME_PACKAGE == 'true'
         shell: bash
         env:
-          SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           PACKAGE_PLATFORM: ${{ steps.runtime_platform.outputs.platform }}
         run: |
           set -euo pipefail
@@ -533,6 +550,8 @@ jobs:
           esac
 
       - name: Run Tests
+        env:
+          ORG_GRADLE_PROJECT_fastCi: ${{ needs.headEvidence.outputs.full == 'false' }}
         if: ${{ needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' }}
         shell: bash
         run: |
@@ -558,9 +577,10 @@ jobs:
           bash .github/scripts/run-test-with-diagnostics.sh
 
       - name: Upload stalled-test diagnostic evidence
-        if: ${{ always() && needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' }}
+        if: ${{ failure() && needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
+          retention-days: 1
           name: arm64-test-hang-diagnostics
           path: ${{ runner.temp }}/markflow-test-hang/evidence/
           if-no-files-found: ignore
@@ -620,11 +640,12 @@ jobs:
         if: ${{ needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' && failure() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
+          retention-days: 1
           name: tests-result
           path: ${{ github.workspace }}/build/reports/tests
 
       - name: Upload Kover Coverage Report
-        if: ${{ needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' }}
+        if: needs.headEvidence.outputs.full == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: kover-coverage
@@ -639,24 +660,19 @@ jobs:
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 30
     steps:
-      - name: Docs-only fast path
-        if: ${{ needs.headEvidence.outputs.docs_only == 'true' }}
-        run: echo "Trusted-base changed-file classification proved this PR is documentation-only; heavy product validation is skipped."
-
-
-      - name: Dependency fast lane
-        if: ${{ needs.headEvidence.outputs.dependency_fast_lane == 'true' }}
-        run: echo "Trusted ordinary-dependency fast lane makes Plugin Verifier non-applicable."
+      - name: Defer multi-version verification to main
+        if: needs.headEvidence.outputs.full == 'false'
+        run: echo "Plugin Verifier runs on main or explicit full qualification."
 
       - name: Fetch Sources
-        if: ${{ needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
+        if: ${{ needs.headEvidence.outputs.full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event_name == 'workflow_dispatch' && inputs.target_sha || github.sha }}
           persist-credentials: false
 
       - name: Setup Java
-        if: ${{ needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
+        if: ${{ needs.headEvidence.outputs.full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
@@ -665,19 +681,20 @@ jobs:
 
 
       - name: Setup Gradle
-        if: ${{ needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
+        if: ${{ needs.headEvidence.outputs.full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
         with:
           cache-read-only: true
 
       - name: Run Plugin Verification tasks
-        if: ${{ needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
+        if: ${{ needs.headEvidence.outputs.full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
         run: ./gradlew verifyPlugin
 
       - name: Collect Plugin Verifier Result
-        if: ${{ needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && always() }}
+        if: ${{ needs.headEvidence.outputs.full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && failure() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
+          retention-days: 1
           name: pluginVerifier-result
           path: ${{ github.workspace }}/build/reports/pluginVerifier
 
@@ -879,7 +896,7 @@ jobs:
   starterEvidence:
     name: Starter Driver E2E
     needs: [ headEvidence, java-lts, build ]
-    if: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == false && needs.headEvidence.outputs.run_starter == 'true' }}
+    if: ${{ github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.draft == false && needs.headEvidence.outputs.run_starter == 'true') }}
     # Compatibility: actionlint v1.7.12 rejects GitHub's new `$/` syntax.
     # See rhysd/actionlint#711; preserve local reusable workflow validation.
     # Only this exact same-commit call defers zizmor's self-repository migration.
@@ -892,15 +909,17 @@ jobs:
       actions: read
 
   mergeGate:
-    name: Merge Gate
+    name: ${{ github.event.action == 'labeled' && github.event.label.name != 'run-full-e2e' && 'Unrelated label' || 'Merge Gate' }}
     needs: [ headEvidence, build, test, verify, dependencySubmissionValidation, dependencyReview, nativeEvidence, starterEvidence ]
-    if: ${{ always() }}
+    if: always() && (github.event.action != 'labeled' || github.event.label.name == 'run-full-e2e')
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 5
     steps:
       - name: Require every authoritative component
         env:
           HEAD_RESULT: ${{ needs.headEvidence.result }}
+          FULL: ${{ needs.headEvidence.outputs.full }}
+          REQUIRED_FULL: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'run-full-e2e') }}
           ACTIVE_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == false }}
           NATIVE_ROUTE: ${{ needs.headEvidence.outputs.run_native }}
           STARTER_ROUTE: ${{ needs.headEvidence.outputs.run_starter }}
@@ -937,12 +956,19 @@ jobs:
             echo "::error::Trusted routing head failed: $HEAD_RESULT"
             failed=1
           fi
+          case "$FULL" in
+            true) [ "$STARTER_ROUTE" = true ] || failed=1 ;;
+            false) [ "$REQUIRED_FULL" = false ] && [ "$STARTER_ROUTE" = false ] || failed=1 ;;
+            *) failed=1 ;;
+          esac
           for proof in "Native:$NATIVE_ROUTE:$NATIVE_RESULT" "Starter:$STARTER_ROUTE:$STARTER_RESULT"; do
             name="${proof%%:*}"
             rest="${proof#*:}"
             route="${rest%%:*}"
             result="${rest#*:}"
-            if [ "$ACTIVE_PR" = "true" ]; then
+            if [ "$GITHUB_EVENT_NAME" = push ] && [ "$name" = Starter ]; then
+              expected=success
+            elif [ "$ACTIVE_PR" = "true" ]; then
               case "$route" in
                 true) expected=success ;;
                 false) expected=skipped ;;

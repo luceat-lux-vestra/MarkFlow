@@ -387,7 +387,9 @@ tasks.named<Test>("test") {
 }
 
 // Configure Kover coverage reporting.
+val fastCi = providers.gradleProperty("fastCi").orNull == "true"
 kover {
+    if (fastCi) disable()
     currentProject {
         instrumentation {
             // Starter/Driver is an explicit real-IDE acceptance gate. Keep Kover's onCheck report
@@ -398,7 +400,7 @@ kover {
     reports {
         total {
             xml {
-                onCheck = true
+                onCheck = !fastCi
             }
         }
     }
