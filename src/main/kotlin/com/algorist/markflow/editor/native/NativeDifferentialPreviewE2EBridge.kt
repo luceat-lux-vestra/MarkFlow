@@ -1,6 +1,7 @@
 package com.algorist.markflow.editor.native
 
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.WriteIntentReadAction
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.fileEditor.FileEditor
@@ -1850,19 +1851,23 @@ internal object NativeDifferentialPreviewE2EBridge {
     }
     fun replaceReferenceDocumentText(editor: Editor, text: String): Long {
         ApplicationManager.getApplication().assertIsDispatchThread()
-        val file = fileFor(editor)
-        require(file.name == "__markflow_bundled_reference__.md") {
-            "Differential document swap is restricted to __markflow_bundled_reference__.md: " +
-                file.name
+        return WriteIntentReadAction.compute<Long> {
+            val file = fileFor(editor)
+            require(file.name == "__markflow_bundled_reference__.md") {
+                "Differential document swap is restricted to __markflow_bundled_reference__.md: " +
+                    file.name
+            }
+            val project = requireNotNull(editor.project) {
+                "Differential reference editor has no project"
+            }
+            val normalized = text.replace("\r\n", "\n").replace('\r', '\n')
+            WriteCommandAction.runWriteCommandAction(project) {
+                editor.document.setText(normalized)
+            }
+            PsiDocumentManager.getInstance(project).commitDocument(editor.document)
+            FileDocumentManager.getInstance().saveDocument(editor.document)
+            editor.document.modificationStamp
         }
-        val project = requireNotNull(editor.project) { "Differential reference editor has no project" }
-        val normalized = text.replace("\r\n", "\n").replace('\r', '\n')
-        WriteCommandAction.runWriteCommandAction(project) {
-            editor.document.setText(normalized)
-        }
-        PsiDocumentManager.getInstance(project).commitDocument(editor.document)
-        FileDocumentManager.getInstance().saveDocument(editor.document)
-        return editor.document.modificationStamp
     }
     fun sourceStamp(editor: Editor): Long {
         ApplicationManager.getApplication().assertIsDispatchThread()
