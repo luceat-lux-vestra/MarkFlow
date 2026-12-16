@@ -2311,9 +2311,38 @@ class MarkFlowStarterDifferentialManifestTest {
                                             if (entry.id.startsWith("mermaid-")) {
                                                 val offset = normalizedSource.split('\n').take(entry.line)
                                                     .sumOf { it.length + 1 }
+                                                val reloadMarkerId = "mf_" + refIndex + "_" + System.nanoTime()
+                                                driver.ui.jcef().callJs(
+                                                    "(() => { window.__mfPreReloadMarker = '$reloadMarkerId'; return 'armed'; })()"
+                                                )
                                                 driver.withContext(OnDispatcher.EDT) {
                                                     preview.reloadReferencePreview(remoteRef, offset)
                                                 }
+                                                var lastReloadFingerprint: String? = null
+                                                waitFor(
+                                                    message = "Bundled Preview reloaded fresh document: " + entry.id,
+                                                    timeout = 30.seconds,
+                                                    getter = {
+                                                        driver.ui.jcef().callJs(
+                                                            "(() => (window.__mfPreReloadMarker === '$reloadMarkerId' ? 'OLD' : 'NEW') + '|' + (" +
+                                                                referenceDomSwapFingerprintProbe() + "))()"
+                                                        )
+                                                    },
+                                                    checker = { state ->
+                                                        val sep = state.indexOf('|')
+                                                        if (sep <= 0) {
+                                                            false
+                                                        } else {
+                                                            val phase = state.substring(0, sep)
+                                                            val fp = state.substring(sep + 1)
+                                                            val ok = phase == "NEW" &&
+                                                                hasValidReferenceDomSwapFingerprint(fp) &&
+                                                                fp == lastReloadFingerprint
+                                                            lastReloadFingerprint = fp
+                                                            ok
+                                                        }
+                                                    },
+                                                )
                                             }
                                         } else {
                                             val previousScrollY = if (entry.line != previousEntryLine &&
