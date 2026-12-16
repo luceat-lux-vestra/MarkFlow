@@ -1869,6 +1869,20 @@ internal object NativeDifferentialPreviewE2EBridge {
             editor.document.modificationStamp
         }
     }
+    fun reloadReferencePreview(editor: Editor, offset: Int) {
+        ApplicationManager.getApplication().assertIsDispatchThread()
+        val file = fileFor(editor)
+        require(file.name == "__markflow_bundled_reference__.md") {
+            "Differential preview reload is restricted to __markflow_bundled_reference__.md: " +
+                file.name
+        }
+        val (_, preview) = editors(editor)
+        val panel = checkNotNull(previewPanel(preview)) {
+            "Bundled Markdown Preview panel is not attached"
+        }
+        val method = panel.javaClass.getMethod("reloadWithOffset", Int::class.javaPrimitiveType)
+        method.invoke(panel, offset.coerceAtLeast(0))
+    }
     fun sourceStamp(editor: Editor): Long {
         ApplicationManager.getApplication().assertIsDispatchThread()
         return editor.document.modificationStamp

@@ -2308,6 +2308,13 @@ class MarkFlowStarterDifferentialManifestTest {
                                                 }
                                             )
                                             heartbeat("case-reference-swap-dom-ready", entry.id)
+                                            if (entry.id.startsWith("mermaid-")) {
+                                                val offset = normalizedSource.split('\n').take(entry.line)
+                                                    .sumOf { it.length + 1 }
+                                                driver.withContext(OnDispatcher.EDT) {
+                                                    preview.reloadReferencePreview(remoteRef, offset)
+                                                }
+                                            }
                                         } else {
                                             val previousScrollY = if (entry.line != previousEntryLine &&
                                                 entry.parent != "review-only-general-document"
@@ -5385,6 +5392,7 @@ private interface DifferentialManifestPreviewRemote {
     fun nativeHeadingGeometryNegativeControls(): Boolean
     fun sourceText(editor: Editor): String
     fun replaceReferenceDocumentText(editor: Editor, text: String): Long
+    fun reloadReferencePreview(editor: Editor, offset: Int)
     fun referenceBrowserIdentity(editor: Editor): String
     fun sourceStamp(editor: Editor): Long
     fun primaryCaretOffset(editor: Editor): Int
