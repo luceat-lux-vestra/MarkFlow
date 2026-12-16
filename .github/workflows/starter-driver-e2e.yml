@@ -581,7 +581,7 @@ jobs:
           fi
 
       - name: Pack shard diagnostics on failure
-        if: ${{ failure() || (github.event_name == 'workflow_dispatch' && (inputs.mode == 'targeted' || inputs.source_anchor_four_case_capture || inputs.source_ownership_diagnostic || inputs.source_range_capture_diagnostic)) }}
+        if: ${{ failure() || cancelled() || (github.event_name == 'workflow_dispatch' && (inputs.mode == 'targeted' || inputs.source_anchor_four_case_capture || inputs.source_ownership_diagnostic || inputs.source_range_capture_diagnostic)) }}
         env:
           SHARD: ${{ matrix.shard }}
           RUN_ID: ${{ github.run_id }}
@@ -594,20 +594,34 @@ jobs:
             build/e2e-evidence \
             build/test-results/integrationTest \
             build/reports/tests/integrationTest \
-            build/e2e-package/manifest.txt \
-            out/ide-tests \
-            build/idea-sandbox \
-            "$RUNNER_TEMP/markflow-starter-driver-xvfb.log"; do
+            build/e2e-package/manifest.txt; do
             if [ -e "$candidate" ]; then
               paths+=("$candidate")
             fi
           done
+          if [ -d out/ide-tests ]; then
+            while IFS= read -r -d '' log_dir; do
+              paths+=("$log_dir")
+            done < <(find out/ide-tests -type d -name log -print0)
+          fi
+          if [ -d build/idea-sandbox ]; then
+            while IFS= read -r -d '' idea_log; do
+              paths+=("$idea_log")
+            done < <(find build/idea-sandbox -type f -path '*/log/idea.log' -print0)
+          fi
+          tar_args=()
           if [ "${#paths[@]}" -gt 0 ]; then
-            tar --zstd -cf "$out" --ignore-failed-read "${paths[@]}"
+            tar_args+=("${paths[@]}")
+          fi
+          if [ -e "$RUNNER_TEMP/markflow-starter-driver-xvfb.log" ]; then
+            tar_args+=(-C "$RUNNER_TEMP" markflow-starter-driver-xvfb.log)
+          fi
+          if [ "${#tar_args[@]}" -gt 0 ]; then
+            tar --zstd -cf "$out" --ignore-failed-read "${tar_args[@]}"
           fi
 
       - name: Upload shard diagnostics
-        if: ${{ failure() || (github.event_name == 'workflow_dispatch' && (inputs.mode == 'targeted' || inputs.source_anchor_four_case_capture || inputs.source_ownership_diagnostic || inputs.source_range_capture_diagnostic)) }}
+        if: ${{ failure() || cancelled() || (github.event_name == 'workflow_dispatch' && (inputs.mode == 'targeted' || inputs.source_anchor_four_case_capture || inputs.source_ownership_diagnostic || inputs.source_range_capture_diagnostic)) }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: starter-driver-e2e-${{ matrix.shard }}-${{ github.run_id }}
@@ -800,7 +814,7 @@ jobs:
           }
 
       - name: Pack visual diagnostics on failure
-        if: ${{ failure() || (github.event_name == 'workflow_dispatch' && inputs.mode == 'targeted') }}
+        if: ${{ failure() || cancelled() || (github.event_name == 'workflow_dispatch' && inputs.mode == 'targeted') }}
         env:
           RUN_ID: ${{ github.run_id }}
         shell: bash
@@ -813,20 +827,34 @@ jobs:
             build/test-results/integrationTest \
             build/reports/tests/integrationTest \
             build/e2e-package/manifest.txt \
-            build/e2e-package/visual-font-provenance.txt \
-            out/ide-tests \
-            build/idea-sandbox \
-            "$RUNNER_TEMP/markflow-visual-xvfb.log"; do
+            build/e2e-package/visual-font-provenance.txt; do
             if [ -e "$candidate" ]; then
               paths+=("$candidate")
             fi
           done
+          if [ -d out/ide-tests ]; then
+            while IFS= read -r -d '' log_dir; do
+              paths+=("$log_dir")
+            done < <(find out/ide-tests -type d -name log -print0)
+          fi
+          if [ -d build/idea-sandbox ]; then
+            while IFS= read -r -d '' idea_log; do
+              paths+=("$idea_log")
+            done < <(find build/idea-sandbox -type f -path '*/log/idea.log' -print0)
+          fi
+          tar_args=()
           if [ "${#paths[@]}" -gt 0 ]; then
-            tar --zstd -cf "$out" --ignore-failed-read "${paths[@]}"
+            tar_args+=("${paths[@]}")
+          fi
+          if [ -e "$RUNNER_TEMP/markflow-visual-xvfb.log" ]; then
+            tar_args+=(-C "$RUNNER_TEMP" markflow-visual-xvfb.log)
+          fi
+          if [ "${#tar_args[@]}" -gt 0 ]; then
+            tar --zstd -cf "$out" --ignore-failed-read "${tar_args[@]}"
           fi
 
       - name: Upload visual diagnostics
-        if: ${{ failure() || (github.event_name == 'workflow_dispatch' && inputs.mode == 'targeted') }}
+        if: ${{ failure() || cancelled() || (github.event_name == 'workflow_dispatch' && inputs.mode == 'targeted') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: starter-driver-visual-${{ github.run_id }}

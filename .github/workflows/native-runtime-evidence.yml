@@ -188,7 +188,7 @@ jobs:
         if: ${{ (github.event_name == 'pull_request' || inputs.primary_artifact_id != '') && ((steps.route.outputs.run_derived_renderer == 'true' || steps.route.outputs.run_owned_file_editor_runtime == 'true' || steps.route.outputs.run_no_jcef_native_editing == 'true') || (inputs.allow_local_primary && inputs.primary_artifact_id == '' && (steps.route.outputs.run_native_derived_presentation == 'true' || steps.route.outputs.run_native_editing == 'true' || steps.route.outputs.run_native_host_resources == 'true' || steps.route.outputs.run_native_image_import == 'true' || steps.route.outputs.run_native_projection == 'true'))) }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ steps.resolve.outputs.source_sha }}
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || (github.event_name == 'workflow_dispatch' && inputs.target_sha || github.sha) }}
           persist-credentials: false
 
       - name: Setup Java for SDK-specific package

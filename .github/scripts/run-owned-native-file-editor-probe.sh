@@ -29,7 +29,7 @@ esac
 actual_source=$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD) || fail 'source checkout lookup failed'
 [[ "$actual_source" = "$SOURCE_SHA" ]] || fail 'source checkout mismatch'
 case "$GITHUB_EVENT_NAME" in
-  pull_request|workflow_dispatch) ;;
+  pull_request|push|workflow_dispatch) ;;
   *) echo "Unsupported owned FileEditor event: $GITHUB_EVENT_NAME" >&2; exit 1 ;;
 esac
 
@@ -68,7 +68,7 @@ printf 'MARKFLOW_OWNED_NATIVE_PREFLIGHT mode=%s phase=worktree status=PASS\n' "$
 # Reverify the original exact source, platform, run, attempt and ZIP digest
 # independently for each mode. Do not reuse its sibling's extracted plugin,
 # project, IDE configuration, system directory, or evidence.
-if [[ "$GITHUB_EVENT_NAME" = pull_request ]]; then
+if [[ "$GITHUB_EVENT_NAME" = pull_request || "$GITHUB_EVENT_NAME" = push || -n "${EXPECTED_PACKAGE_SHA256:-}" ]]; then
   phase=package-staging
   mkdir -p build/runtime-package
   cp "$GITHUB_WORKSPACE/build/runtime-package/"{plugin.zip,manifest.json} build/runtime-package/
