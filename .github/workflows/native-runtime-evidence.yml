@@ -354,7 +354,6 @@ jobs:
           PACKAGE_PLATFORM: ${{ matrix.platform_version }}
         run: |
           set -euo pipefail
-          [ "$GITHUB_EVENT_NAME" = pull_request ]
           python3 .github/scripts/runtime-package.py consume --consumer native --source "$SOURCE_SHA" --platform "$PACKAGE_PLATFORM"
 
       - name: Start virtual display
@@ -570,7 +569,6 @@ jobs:
           PACKAGE_PLATFORM: ${{ needs.target.outputs.primary_platform }}
         run: |
           set -euo pipefail
-          [ "$GITHUB_EVENT_NAME" = pull_request ]
           python3 .github/scripts/runtime-package.py consume --consumer native --source "$SOURCE_SHA" --platform "$PACKAGE_PLATFORM"
 
       - name: Start virtual display
@@ -742,7 +740,6 @@ jobs:
           PACKAGE_PLATFORM: ${{ needs.target.outputs.primary_platform }}
         run: |
           set -euo pipefail
-          [ "$GITHUB_EVENT_NAME" = pull_request ]
           python3 .github/scripts/runtime-package.py consume --consumer native --source "$SOURCE_SHA" --platform "$PACKAGE_PLATFORM"
 
       - name: Reject accidental product rebuild in packaged Native mode
@@ -1010,8 +1007,10 @@ jobs:
             [[ "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]
             gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/.github/scripts/run-owned-native-file-editor-probe.sh?ref=$WORKFLOW_SHA" > "$helper"
           else
-            [ "$GITHUB_EVENT_NAME" = pull_request ]
+            [ "$GITHUB_EVENT_NAME" = pull_request ] || [ "$GITHUB_EVENT_NAME" = push ]
             cp .github/scripts/run-owned-native-file-editor-probe.sh "$helper"
+          fi
+          if [ "$GITHUB_EVENT_NAME" != workflow_dispatch ] || { [ -f build/runtime-package/plugin.zip ] && [ -f build/runtime-package/manifest.json ]; }; then
             printf 'package_sha256=%s\n' "$(sha256sum build/runtime-package/plugin.zip | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
             printf 'manifest_sha256=%s\n' "$(sha256sum build/runtime-package/manifest.json | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
           fi
@@ -1168,7 +1167,6 @@ jobs:
           PACKAGE_PLATFORM: ${{ needs.target.outputs.primary_platform }}
         run: |
           set -euo pipefail
-          [ "$GITHUB_EVENT_NAME" = pull_request ]
           python3 .github/scripts/runtime-package.py consume --consumer native --source "$SOURCE_SHA" --platform "$PACKAGE_PLATFORM"
 
       - name: Start virtual display
@@ -1371,7 +1369,6 @@ jobs:
           PACKAGE_PLATFORM: ${{ needs.target.outputs.primary_platform }}
         run: |
           set -euo pipefail
-          [ "$GITHUB_EVENT_NAME" = pull_request ]
           python3 .github/scripts/runtime-package.py consume --consumer native --source "$SOURCE_SHA" --platform "$PACKAGE_PLATFORM"
 
       - name: Start virtual display
@@ -1627,7 +1624,6 @@ jobs:
           PACKAGE_PLATFORM: ${{ needs.target.outputs.primary_platform }}
         run: |
           set -euo pipefail
-          [ "$GITHUB_EVENT_NAME" = pull_request ]
           python3 .github/scripts/runtime-package.py consume --consumer native --source "$SOURCE_SHA" --platform "$PACKAGE_PLATFORM"
 
       - name: Start virtual display
@@ -1898,7 +1894,6 @@ jobs:
           PACKAGE_PLATFORM: ${{ matrix.platform_version }}
         run: |
           set -euo pipefail
-          [ "$GITHUB_EVENT_NAME" = pull_request ]
           python3 .github/scripts/runtime-package.py consume --consumer native --source "$SOURCE_SHA" --platform "$PACKAGE_PLATFORM"
 
       - name: Start virtual display

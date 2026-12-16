@@ -25,9 +25,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.action == 'labeled' && github.event.label.name != 'run-full-e2e' && github.run_id || inputs.target_sha || github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# java-lts stays immediately under jobs: and ungated because check-toolchain-lifecycle.py
+# and trusted-dependency-submission-validation.py require an isolated unconditional resolver.
 jobs:
-  # Intentionally ungated on unrelated PR label events: check-toolchain-lifecycle.py
-  # requires an isolated, unconditional same-repository java-lts resolver (~3s, zero permissions).
   java-lts:
     uses: $/.github/workflows/java-lts.yml
     permissions: {}
@@ -275,12 +275,14 @@ jobs:
           full_qualification=true
           run_native=true
           run_starter=true
-          if [ "$EVENT_NAME" = "pull_request" ] && [ "$DEPENDENCY_FAST_LANE" = "true" ]; then
+          if [ "$EVENT_NAME" = "pull_request" ] && [ "$REQUEST_FULL" = "true" ]; then
+            echo "run-full-e2e label requested full qualification (Native, Starter, Plugin Verifier, and Kover)."
+          elif [ "$EVENT_NAME" = "pull_request" ] && [ "$DEPENDENCY_FAST_LANE" = "true" ]; then
             full_qualification=false
             run_native=false
             run_starter=false
             echo "Trusted dependency fast lane makes Native/Starter full-product evidence non-applicable."
-          elif [ "$EVENT_NAME" = "pull_request" ] && [ "$REQUEST_FULL" != "true" ]; then
+          elif [ "$EVENT_NAME" = "pull_request" ]; then
             if [[ "$EXPECTED_COUNT" =~ ^[1-9][0-9]*$ ]]; then
               full_qualification=false
               run_native=false
@@ -288,27 +290,6 @@ jobs:
               echo "Ordinary PR fast route selected; full Plugin Verifier, Kover, Native and Starter qualification runs on main, workflow_dispatch, or PRs labeled run-full-e2e."
             else
               echo "::warning::Unknown changed-file count; failing closed to full qualification."
-            fi
-          elif [ "$EVENT_NAME" = "pull_request" ]; then
-            tmp="$(mktemp -d)"
-            trap 'rm -rf "$tmp"' EXIT
-            if ! [[ "$EXPECTED_COUNT" =~ ^[1-9][0-9]*$ ]]; then
-              echo "::warning::Unknown changed-file count; schedule both proofs."
-            elif ! git show "$BASE_SHA:.github/scripts/pr-ci-evidence-scope.py" > "$tmp/router.py"; then
-              echo "::warning::Trusted router unavailable; schedule both proofs."
-            elif python3 -I "$tmp/router.py" --expected-count "$EXPECTED_COUNT" \
-              < "$RUNNER_TEMP/markflow-pr-files.tsv" > "$tmp/routes" && \
-              [ "$(wc -l < "$tmp/routes")" -eq 2 ]; then
-              native_line="$(grep -E '^run_native=(true|false)$' "$tmp/routes" || true)"
-              starter_line="$(grep -E '^run_starter=(true|false)$' "$tmp/routes" || true)"
-              if [ -n "$native_line" ] && [ -n "$starter_line" ]; then
-                run_native="${native_line#*=}"
-                run_starter="${starter_line#*=}"
-              else
-                echo "::warning::Malformed router outputs; schedule both proofs."
-              fi
-            else
-              echo "::warning::Router failed; schedule both proofs."
             fi
           fi
           {

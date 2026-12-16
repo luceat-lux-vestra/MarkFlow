@@ -79,7 +79,7 @@ jobs:
       targeted_case_count: ${{ steps.selection.outputs.case_count }}
     steps:
       - name: Validate exact manual branch identity
-        if: ${{ github.event_name == 'workflow_dispatch' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.primary_artifact_id == '' }}
         shell: bash
         env:
           REQUESTED_SHA: ${{ inputs.target_sha || '' }}
@@ -581,11 +581,14 @@ jobs:
           fi
 
       - name: Pack shard diagnostics on failure
-        if: ${{ failure() }}
+        if: ${{ failure() || (github.event_name == 'workflow_dispatch' && (inputs.mode == 'targeted' || inputs.source_anchor_four_case_capture || inputs.source_ownership_diagnostic || inputs.source_range_capture_diagnostic)) }}
+        env:
+          SHARD: ${{ matrix.shard }}
+          RUN_ID: ${{ github.run_id }}
         shell: bash
         run: |
           set -euo pipefail
-          out="${{ runner.temp }}/starter-driver-e2e-${{ matrix.shard }}-${{ github.run_id }}.tar.zst"
+          out="$RUNNER_TEMP/starter-driver-e2e-${SHARD}-${RUN_ID}.tar.zst"
           paths=()
           for candidate in \
             build/e2e-evidence \
@@ -594,7 +597,7 @@ jobs:
             build/e2e-package/manifest.txt \
             out/ide-tests \
             build/idea-sandbox \
-            "${{ runner.temp }}/markflow-starter-driver-xvfb.log"; do
+            "$RUNNER_TEMP/markflow-starter-driver-xvfb.log"; do
             if [ -e "$candidate" ]; then
               paths+=("$candidate")
             fi
@@ -604,7 +607,7 @@ jobs:
           fi
 
       - name: Upload shard diagnostics
-        if: ${{ failure() }}
+        if: ${{ failure() || (github.event_name == 'workflow_dispatch' && (inputs.mode == 'targeted' || inputs.source_anchor_four_case_capture || inputs.source_ownership_diagnostic || inputs.source_range_capture_diagnostic)) }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: starter-driver-e2e-${{ matrix.shard }}-${{ github.run_id }}
@@ -797,11 +800,13 @@ jobs:
           }
 
       - name: Pack visual diagnostics on failure
-        if: ${{ failure() }}
+        if: ${{ failure() || (github.event_name == 'workflow_dispatch' && inputs.mode == 'targeted') }}
+        env:
+          RUN_ID: ${{ github.run_id }}
         shell: bash
         run: |
           set -euo pipefail
-          out="${{ runner.temp }}/starter-driver-visual-${{ github.run_id }}.tar.zst"
+          out="$RUNNER_TEMP/starter-driver-visual-${RUN_ID}.tar.zst"
           paths=()
           for candidate in \
             build/visual-acceptance \
@@ -811,7 +816,7 @@ jobs:
             build/e2e-package/visual-font-provenance.txt \
             out/ide-tests \
             build/idea-sandbox \
-            "${{ runner.temp }}/markflow-visual-xvfb.log"; do
+            "$RUNNER_TEMP/markflow-visual-xvfb.log"; do
             if [ -e "$candidate" ]; then
               paths+=("$candidate")
             fi
@@ -821,7 +826,7 @@ jobs:
           fi
 
       - name: Upload visual diagnostics
-        if: ${{ failure() }}
+        if: ${{ failure() || (github.event_name == 'workflow_dispatch' && inputs.mode == 'targeted') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: starter-driver-visual-${{ github.run_id }}
