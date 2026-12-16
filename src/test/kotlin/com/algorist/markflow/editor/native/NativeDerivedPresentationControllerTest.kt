@@ -478,6 +478,83 @@ class NativeDerivedPresentationControllerTest : BasePlatformTestCase() {
         )
     }
 
+    fun testKatexDisplayLayoutCentersWithinAvailableWidthAndControlsVerticalRhythm() {
+        val comfortable = calculateNativeDerivedInlayLayout(
+            kind = NativeDerivedProjectionKind.KATEX_DISPLAY,
+            imageWidth = 180,
+            imageHeight = 48,
+            availableWidth = 800,
+            lineHeight = 22,
+            compactInset = 5,
+            katexDisplayDensity = "COMFORTABLE",
+        )
+        assertEquals(800, comfortable.inlayWidth)
+        assertEquals(53, comfortable.inlayHeight)
+        assertEquals(310, comfortable.drawXOffset)
+        assertEquals(5, comfortable.drawYOffset)
+        assertEquals(180, comfortable.drawWidth)
+        assertEquals(48, comfortable.drawHeight)
+
+        val compact = calculateNativeDerivedInlayLayout(
+            kind = NativeDerivedProjectionKind.KATEX_DISPLAY,
+            imageWidth = 180,
+            imageHeight = 48,
+            availableWidth = 800,
+            lineHeight = 22,
+            compactInset = 5,
+            katexDisplayDensity = "COMPACT",
+        )
+        assertEquals(800, compact.inlayWidth)
+        assertEquals(48, compact.inlayHeight)
+        assertEquals(310, compact.drawXOffset)
+        assertEquals(0, compact.drawYOffset)
+        assertTrue(compact.inlayHeight < comfortable.inlayHeight)
+
+        // Wide display math clamps to available width without negative offsets.
+        val wide = calculateNativeDerivedInlayLayout(
+            kind = NativeDerivedProjectionKind.KATEX_DISPLAY,
+            imageWidth = 1000,
+            imageHeight = 100,
+            availableWidth = 500,
+            lineHeight = 22,
+            compactInset = 5,
+            katexDisplayDensity = "COMFORTABLE",
+        )
+        assertEquals(500, wide.inlayWidth)
+        assertEquals(500, wide.drawWidth)
+        assertEquals(50, wide.drawHeight)
+        assertEquals(55, wide.inlayHeight)
+        assertEquals(0, wide.drawXOffset)
+        assertEquals(5, wide.drawYOffset)
+
+        // Inline KaTeX and Mermaid keep their tight raster boxes untouched.
+        val inline = calculateNativeDerivedInlayLayout(
+            kind = NativeDerivedProjectionKind.KATEX_INLINE,
+            imageWidth = 80,
+            imageHeight = 40,
+            availableWidth = 800,
+            lineHeight = 20,
+            compactInset = 5,
+        )
+        assertEquals(40, inline.inlayWidth)
+        assertEquals(20, inline.inlayHeight)
+        assertEquals(0, inline.drawXOffset)
+        assertEquals(0, inline.drawYOffset)
+
+        val mermaid = calculateNativeDerivedInlayLayout(
+            kind = NativeDerivedProjectionKind.MERMAID,
+            imageWidth = 284,
+            imageHeight = 196,
+            availableWidth = 800,
+            lineHeight = 22,
+            compactInset = 5,
+        )
+        assertEquals(568, mermaid.inlayWidth)
+        assertEquals(392, mermaid.inlayHeight)
+        assertEquals(0, mermaid.drawXOffset)
+        assertEquals(0, mermaid.drawYOffset)
+    }
+
     private fun plan(configGeneration: Long): NativeProjectionPlan =
         NativeMarkdownProjectionPlanner.plan(
             ProjectionSnapshot.capture(myFixture.editor.document, configGeneration)
