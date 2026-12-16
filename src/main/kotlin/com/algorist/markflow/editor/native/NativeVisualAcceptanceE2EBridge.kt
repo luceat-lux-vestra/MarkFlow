@@ -367,6 +367,27 @@ internal object NativeVisualAcceptanceE2EBridge {
 
     fun contentHeight(editor: Editor): Int = editor.scrollingModel.visibleArea.height
 
+    fun displayMathRasterEvidence(editor: Editor): String {
+        ApplicationManager.getApplication().assertIsDispatchThread()
+        val displayMath = editor.inlayModel.getBlockElementsInRange(0, editor.document.textLength)
+            .single { (it.renderer as? NativeRasterInlayRenderer)?.projection?.kind ==
+                NativeDerivedProjectionKind.KATEX_DISPLAY }
+        val renderer = displayMath.renderer as NativeRasterInlayRenderer
+        val bounds = requireNotNull(displayMath.bounds)
+        val raster = renderer.rasterDrawBounds(bounds)
+        check(bounds.contains(raster) && raster.width < bounds.width) {
+            "Display math must paint a tight raster inside its full-width slot: raster=$raster slot=$bounds"
+        }
+        check(kotlin.math.abs((raster.x - bounds.x) * 2 + raster.width - bounds.width) <= 1) {
+            "Display math raster is not centered in its slot: raster=$raster slot=$bounds"
+        }
+        check(raster.width == renderer.decodedRasterWidth &&
+            raster.height == renderer.decodedRasterHeight) {
+            "The fixture's display math must fit at its decoded raster size"
+        }
+        return "display_math_raster=$raster\ndisplay_math_slot=$bounds\n"
+    }
+
     fun structureGeometryEvidence(editor: Editor): String {
         ApplicationManager.getApplication().assertIsDispatchThread()
         val controller = requireNotNull(NativeMarkFlowProductionLifecycle.ownedController(editor)) {

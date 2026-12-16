@@ -944,7 +944,7 @@ internal fun calculateNativeDerivedInlayLayout(
     )
 }
 
-private class NativeRasterInlayRenderer(
+internal class NativeRasterInlayRenderer(
     private val editor: Editor,
     var projection: NativeDerivedProjection,
     private val image: BufferedImage,
@@ -962,6 +962,20 @@ private class NativeRasterInlayRenderer(
         targetRegion: Rectangle,
         textAttributes: TextAttributes,
     ) {
+        val raster = rasterDrawBounds(targetRegion)
+        val graphics2D = g as? Graphics2D
+        val previousInterpolation = graphics2D?.getRenderingHint(RenderingHints.KEY_INTERPOLATION)
+        graphics2D?.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR)
+        g.drawImage(image, raster.x, raster.y, raster.width, raster.height, null)
+        if (previousInterpolation != null) {
+            graphics2D.setRenderingHint(RenderingHints.KEY_INTERPOLATION, previousInterpolation)
+        }
+    }
+
+    val decodedRasterWidth: Int get() = image.width
+    val decodedRasterHeight: Int get() = image.height
+
+    fun rasterDrawBounds(targetRegion: Rectangle): Rectangle {
         val currentLayout = layout()
         val x = if (projection.kind == NativeDerivedProjectionKind.KATEX_DISPLAY) {
             targetRegion.x + max(0, (targetRegion.width - currentLayout.drawWidth) / 2)
@@ -970,13 +984,7 @@ private class NativeRasterInlayRenderer(
         }
         val y = targetRegion.y + currentLayout.drawYOffset +
             max(0, (targetRegion.height - currentLayout.inlayHeight) / 2)
-        val graphics2D = g as? Graphics2D
-        val previousInterpolation = graphics2D?.getRenderingHint(RenderingHints.KEY_INTERPOLATION)
-        graphics2D?.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR)
-        g.drawImage(image, x, y, currentLayout.drawWidth, currentLayout.drawHeight, null)
-        if (previousInterpolation != null) {
-            graphics2D.setRenderingHint(RenderingHints.KEY_INTERPOLATION, previousInterpolation)
-        }
+        return Rectangle(x, y, currentLayout.drawWidth, currentLayout.drawHeight)
     }
 
     private fun layout(): NativeDerivedInlayLayout {
