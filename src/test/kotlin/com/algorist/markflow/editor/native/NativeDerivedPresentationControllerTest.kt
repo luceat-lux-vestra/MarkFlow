@@ -8,6 +8,7 @@ import com.algorist.markflow.settings.state.MarkFlowRuntimeSettings
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.util.Disposer
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
+import java.awt.Color
 import java.awt.image.BufferedImage
 import java.io.ByteArrayOutputStream
 import java.nio.file.Files
@@ -476,6 +477,49 @@ class NativeDerivedPresentationControllerTest : BasePlatformTestCase() {
                 mermaidSizeMode = "FIT_TO_VIEWPORT", mermaidZoomPercent = 50,
             )
         )
+    }
+
+    fun testMermaidSurfacePaletteHandlesLightDarkAndIdeSyncThemes() {
+        val lightOnDarkEditor = resolveMermaidSurfacePalette(
+            themeSource = "LIGHT",
+            editorBackground = Color(0x1E, 0x1F, 0x22),
+            editorForeground = Color(0xBC, 0xBE, 0xC4),
+        )
+        assertEquals(Color(0xFF, 0xFF, 0xFF), lightOnDarkEditor.background)
+        assertEquals(255, lightOnDarkEditor.background.alpha)
+        assertTrue(lightOnDarkEditor.border.alpha > 0)
+
+        val darkOnLightEditor = resolveMermaidSurfacePalette(
+            themeSource = "DARK",
+            editorBackground = Color(0xFF, 0xFF, 0xFF),
+            editorForeground = Color(0x1E, 0x1E, 0x1E),
+        )
+        assertEquals(Color(0x11, 0x18, 0x27), darkOnLightEditor.background)
+        assertEquals(255, darkOnLightEditor.background.alpha)
+        assertTrue(darkOnLightEditor.border.alpha > 0)
+
+        val ideSyncLight = resolveMermaidSurfacePalette(
+            themeSource = "IDE_SYNC",
+            editorBackground = Color(0xFF, 0xFF, 0xFF),
+            editorForeground = Color(0x1E, 0x1E, 0x1E),
+            ideBorderHex = "#d4d4d4",
+        )
+        assertEquals(255, ideSyncLight.background.alpha)
+        assertTrue(
+            "IDE_SYNC Light surface must subtly distinguish diagram card from pure-white editor",
+            ideSyncLight.background != Color(0xFF, 0xFF, 0xFF),
+        )
+        assertEquals(Color(0xD4, 0xD4, 0xD4), ideSyncLight.border)
+
+        val ideSyncDark = resolveMermaidSurfacePalette(
+            themeSource = "IDE_SYNC",
+            editorBackground = Color(0x1E, 0x1F, 0x22),
+            editorForeground = Color(0xBC, 0xBE, 0xC4),
+            ideBorderHex = "invalid",
+        )
+        assertEquals(255, ideSyncDark.background.alpha)
+        assertTrue(ideSyncDark.background != Color(0x1E, 0x1F, 0x22))
+        assertEquals(Color(0xBC, 0xBE, 0xC4, 36), ideSyncDark.border)
     }
 
     private fun plan(configGeneration: Long): NativeProjectionPlan =
