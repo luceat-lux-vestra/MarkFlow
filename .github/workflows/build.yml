@@ -128,6 +128,7 @@ jobs:
           MERGE_SHA: ${{ github.sha }}
           EXPECTED_COUNT: ${{ steps.range.outputs.count }}
           MERGE_BASE: ${{ steps.range.outputs.merge_base }}
+          REQUEST_FULL: ${{ contains(github.event.pull_request.labels.*.name, 'run-full-e2e') }}
         run: |
           set -uo pipefail
           docs_only=false
@@ -254,6 +255,13 @@ jobs:
 
           if [ "$docs_scope_ok" = "true" ] && [ "$dep_scope_ok" = "true" ]; then
             scope_valid=true
+          fi
+
+          if [ "$EVENT_NAME" = "pull_request" ] && [ "$REQUEST_FULL" = "true" ]; then
+            docs_only=false
+            dependency_fast_lane=false
+            dependency_ecosystem=none
+            dependency_reason=run-full-e2e-override
           fi
 
           if [ "$docs_only" = "true" ] && [ "$dependency_fast_lane" = "true" ]; then
