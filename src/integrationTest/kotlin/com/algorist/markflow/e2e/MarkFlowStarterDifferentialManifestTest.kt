@@ -2069,9 +2069,10 @@ class MarkFlowStarterDifferentialManifestTest {
                                 } else {
                                     check(driver.withContext(OnDispatcher.EDT) {
                                         preview.nativeShowing(remote) &&
-                                            !preview.referencePanelAttached(remote)
+                                            !preview.referenceShowing(remote) &&
+                                            !preview.referencePanelShowing(remote)
                                     }) {
-                                        "Native Pass 1 unexpectedly attached bundled Preview: " + entry.id
+                                        "Native Pass 1 unexpectedly showed bundled Preview: " + entry.id
                                     }
                                     Files.writeString(
                                         dest.resolve("native-lifecycle.txt"),
@@ -2158,10 +2159,13 @@ class MarkFlowStarterDifferentialManifestTest {
                         var baselinePanelIdentity: String? = null
                         var baselineCefIdentity: String? = null
                         var previousBytes: ByteArray = firstEntry.bytes
+                        var previousEntryLine: Int = firstEntry.line
                         var previewAttached = false
                         var reference: Rectangle? = null
                         var refIdentity = ""
                         try {
+                            currentCaseNumber = selected.indexOfFirst { it.id == firstEntry.id }
+                                .let { if (it >= 0) it + 1 else 1 }
                             heartbeat("shared-reference-open-start", firstEntry.id)
                             val openedRef = markFlow.openMarkdown(sharedRefFileName)
                             refOpened = openedRef
@@ -2227,6 +2231,8 @@ class MarkFlowStarterDifferentialManifestTest {
                             }
                             heartbeat("case-reference-visible", firstEntry.id)
                             for ((refIndex, entry) in comparableEntries.withIndex()) {
+                                currentCaseNumber = selected.indexOfFirst { it.id == entry.id }
+                                    .let { if (it >= 0) it + 1 else refIndex + 1 }
                                 val dest = output.resolve(entry.id)
                                 val nativeCapture = requireNotNull(nativeCaptures[entry.id]) {
                                     "Missing Pass 1 native capture for " + entry.id
@@ -2272,25 +2278,92 @@ class MarkFlowStarterDifferentialManifestTest {
                                             refIdentity = driver.withContext(OnDispatcher.EDT) {
                                                 preview.showReferenceAtSourceLine(remoteRef, entry.line)
                                             }
+                                            var lastStableFingerprint: String? = null
                                             waitFor(
-                                                message = "Bundled Preview DOM swapped for case: " + entry.id,
+                                                message = "Bundled Preview DOM swapped and stable for case: " + entry.id,
                                                 timeout = 30.seconds,
                                                 getter = { driver.ui.jcef().callJs(
                                                     referenceDomSwapFingerprintProbe()
                                                 ) },
                                                 checker = { currentDomFingerprint ->
-                                                    referenceDomSwapObserved(
+                                                    val ready = referenceDomSwapObserved(
                                                         previousDomFingerprint, currentDomFingerprint
-                                                    )
+                                                    ) && currentDomFingerprint == lastStableFingerprint
+                                                    lastStableFingerprint = currentDomFingerprint
+                                                    ready
                                                 }
                                             )
                                             heartbeat("case-reference-swap-dom-ready", entry.id)
                                         } else {
+                                            val previousScrollY = if (entry.line != previousEntryLine &&
+                                                entry.parent != "review-only-general-document"
+                                            ) {
+                                                driver.ui.jcef().callJs(
+                                                    "(() => String(Math.round((document.scrollingElement && document.scrollingElement.scrollTop) || window.scrollY || 0)))()"
+                                                ).toLongOrNull() ?: 0L
+                                            } else {
+                                                0L
+                                            }
                                             refIdentity = driver.withContext(OnDispatcher.EDT) {
                                                 preview.showReferenceAtSourceLine(remoteRef, entry.line)
                                             }
+                                            if (entry.line != previousEntryLine &&
+                                                entry.parent != "review-only-general-document"
+                                            ) {
+                                                driver.withContext(OnDispatcher.EDT) {
+                                                    preview.reResolveReferenceSourceAnchor(remoteRef, entry.line)
+                                                }
+                                                val targetOffset = normalizedSource.split('\n').take(entry.line)
+                                                    .sumOf { it.length + 1 }
+                                                var lastStableScrollState: String? = null
+                                                val sameSourceScrollProbe = """
+                                                    (() => {
+                                                      const offset = $targetOffset;
+                                                      const scrollY = Math.round((document.scrollingElement && document.scrollingElement.scrollTop) || window.scrollY || 0);
+                                                      const rows = Array.from(document.querySelectorAll('[md-src-pos]'))
+                                                        .map(el => {
+                                                          const m = /^(\d+)\.\.(\d+)$/.exec(el.getAttribute('md-src-pos') || '');
+                                                          if (!m) return null;
+                                                          const s = Number(m[1]), e = Number(m[2]);
+                                                          return (s <= offset && offset < e) ? { el, span: e - s } : null;
+                                                        })
+                                                        .filter(Boolean)
+                                                        .sort((a, b) => a.span - b.span);
+                                                      let targetVisible = 'NO_SRC_POS';
+                                                      if (rows.length > 0) {
+                                                        const rect = rows[0].el.getBoundingClientRect();
+                                                        if (!(rect.height > 0 && rect.bottom > 0 && rect.top < window.innerHeight)) {
+                                                          rows[0].el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+                                                        }
+                                                        const after = rows[0].el.getBoundingClientRect();
+                                                        targetVisible = (after.height > 0 && after.bottom > 0 && after.top < window.innerHeight) ? 'VISIBLE' : 'OFFSCREEN';
+                                                      }
+                                                      return targetVisible + ':' + scrollY;
+                                                    })()
+                                                """.trimIndent()
+                                                waitFor(
+                                                    message = "Bundled Preview same-source target ready: " + entry.id,
+                                                    timeout = 20.seconds,
+                                                    getter = { driver.ui.jcef().callJs(sameSourceScrollProbe) },
+                                                    checker = { state ->
+                                                        val stable = state == lastStableScrollState
+                                                        lastStableScrollState = state
+                                                        if (!stable) {
+                                                            false
+                                                        } else {
+                                                            val parts = state.split(':')
+                                                            val scrollY = parts.getOrNull(1)?.toLongOrNull()
+                                                            parts.size == 2 && scrollY != null && (
+                                                                parts[0] == "VISIBLE" ||
+                                                                    (parts[0] == "NO_SRC_POS" && scrollY != previousScrollY)
+                                                            )
+                                                        }
+                                                    }
+                                                )
+                                            }
                                         }
                                         previousBytes = entry.bytes
+                                        previousEntryLine = entry.line
                                         waitFor(
                                             message = "Bundled preview visible on reused instance: " +
                                                 entry.id,
@@ -2695,6 +2768,28 @@ class MarkFlowStarterDifferentialManifestTest {
                                         )
                                     ) {
                                         val target = entry.sourceTarget
+                                        check(target.startOffset < target.endOffsetExclusive &&
+                                            target.endOffsetExclusive <= normalizedSource.length &&
+                                            normalizedSource.substring(target.startOffset, target.endOffsetExclusive) ==
+                                                target.text) {
+                                            "#498 exact logical source range drifted: " + entry.id
+                                        }
+                                        Files.writeString(
+                                            dest.resolve("source-range-target.txt"),
+                                            listOf(
+                                                "schema=markflow-498-reviewed-source-target/v1",
+                                                "case_id=" + entry.id,
+                                                "fixture_path=" + entry.path,
+                                                "source_sha256=" + target.sourceSha256,
+                                                "source_line_zero_based=" + target.line,
+                                                "source_start_offset=" + target.startOffset,
+                                                "source_end_offset_exclusive=" + target.endOffsetExclusive,
+                                                "target_text_sha256=" +
+                                                    sha(target.text.toByteArray(StandardCharsets.UTF_8)),
+                                                "coordinate_space=LOGICAL_SOURCE_OFFSET",
+                                            ).joinToString("\n") + "\n",
+                                            StandardCharsets.UTF_8,
+                                        )
                                         val scrollProbe = controlledReferenceSourceRangeViewportProbe(
                                             target.startOffset, target.endOffsetExclusive,
                                             scrollTargetIntoView = true
@@ -2704,10 +2799,15 @@ class MarkFlowStarterDifferentialManifestTest {
                                                 remoteRef, target.startOffset
                                             )
                                         }
+                                        Files.writeString(
+                                            dest.resolve("preview-source-range-reresolve.txt"),
+                                            scrollRequested + "\n",
+                                            StandardCharsets.UTF_8
+                                        )
                                         val scrollDomResult = driver.ui.jcef().callJs(scrollProbe)
                                         Files.writeString(
                                             dest.resolve("preview-source-range-scroll.txt"),
-                                            scrollRequested + "\n" + scrollDomResult + "\n",
+                                            scrollDomResult + "\n",
                                             StandardCharsets.UTF_8
                                         )
                                         check(scrollDomResult.lineSequence().any {

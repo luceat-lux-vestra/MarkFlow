@@ -34,7 +34,8 @@ import java.nio.file.Path
 
 /**
  * #353 Starter-only seam to the genuine bundled IntelliJ Markdown Preview.
- * No product registration, source mutation, or synthetic renderer.
+ * No product registration, arbitrary source mutation, or synthetic renderer;
+ * document text replacement is restricted to the test-owned __markflow_bundled_reference__.md file.
  * An upstream platform internal change fails closed at the inspected boundary.
  */
 @Suppress("unused")
@@ -1849,6 +1850,11 @@ internal object NativeDifferentialPreviewE2EBridge {
     }
     fun replaceReferenceDocumentText(editor: Editor, text: String): Long {
         ApplicationManager.getApplication().assertIsDispatchThread()
+        val file = fileFor(editor)
+        require(file.name == "__markflow_bundled_reference__.md") {
+            "Differential document swap is restricted to __markflow_bundled_reference__.md: " +
+                file.name
+        }
         val project = requireNotNull(editor.project) { "Differential reference editor has no project" }
         val normalized = text.replace("\r\n", "\n").replace('\r', '\n')
         WriteCommandAction.runWriteCommandAction(project) {
