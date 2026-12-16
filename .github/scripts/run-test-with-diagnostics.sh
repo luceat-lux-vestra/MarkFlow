@@ -31,7 +31,7 @@ capture() {
 
 # Gradle, its test JVM and JCEF child processes share a dedicated process group.
 setsid ./gradlew check --console=plain \
-  --init-script .github/scripts/test-progress.init.gradle > "$log_file" 2>&1 &
+  --init-script .github/scripts/test-progress.init.gradle "$@" > "$log_file" 2>&1 &
 gradle_pid=$!
 tail -n +1 -F "$log_file" &
 tail_pid=$!

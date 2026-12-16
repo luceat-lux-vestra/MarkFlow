@@ -6,7 +6,9 @@
 name: Build
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       target_sha:
@@ -20,15 +22,18 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ inputs.target_sha || github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.action == 'labeled' && github.event.label.name != 'run-full-e2e' && github.run_id || inputs.target_sha || github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # Intentionally ungated on unrelated PR label events: check-toolchain-lifecycle.py
+  # requires an isolated, unconditional same-repository java-lts resolver (~3s, zero permissions).
   java-lts:
     uses: $/.github/workflows/java-lts.yml
     permissions: {}
 
   headEvidence:
+    if: github.event.action != 'labeled' || github.event.label.name == 'run-full-e2e'
     name: Head validation evidence
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 15
@@ -36,6 +41,7 @@ jobs:
       docs_only: ${{ steps.change-scope.outputs.docs_only }}
       dependency_fast_lane: ${{ steps.change-scope.outputs.dependency_fast_lane }}
       dependency_ecosystem: ${{ steps.change-scope.outputs.dependency_ecosystem }}
+      full_qualification: ${{ steps.evidence-scope.outputs.full_qualification }}
       run_native: ${{ steps.evidence-scope.outputs.run_native }}
       run_starter: ${{ steps.evidence-scope.outputs.run_starter }}
     steps:
@@ -263,14 +269,26 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           EXPECTED_COUNT: ${{ steps.range.outputs.count }}
           DEPENDENCY_FAST_LANE: ${{ steps.change-scope.outputs.dependency_fast_lane }}
+          REQUEST_FULL: ${{ contains(github.event.pull_request.labels.*.name, 'run-full-e2e') }}
         run: |
           set -uo pipefail
+          full_qualification=true
           run_native=true
           run_starter=true
           if [ "$EVENT_NAME" = "pull_request" ] && [ "$DEPENDENCY_FAST_LANE" = "true" ]; then
+            full_qualification=false
             run_native=false
             run_starter=false
             echo "Trusted dependency fast lane makes Native/Starter full-product evidence non-applicable."
+          elif [ "$EVENT_NAME" = "pull_request" ] && [ "$REQUEST_FULL" != "true" ]; then
+            if [[ "$EXPECTED_COUNT" =~ ^[1-9][0-9]*$ ]]; then
+              full_qualification=false
+              run_native=false
+              run_starter=false
+              echo "Ordinary PR fast route selected; full Plugin Verifier, Kover, Native and Starter qualification runs on main, workflow_dispatch, or PRs labeled run-full-e2e."
+            else
+              echo "::warning::Unknown changed-file count; failing closed to full qualification."
+            fi
           elif [ "$EVENT_NAME" = "pull_request" ]; then
             tmp="$(mktemp -d)"
             trap 'rm -rf "$tmp"' EXIT
@@ -293,9 +311,12 @@ jobs:
               echo "::warning::Router failed; schedule both proofs."
             fi
           fi
-          echo "run_native=$run_native" >> "$GITHUB_OUTPUT"
-          echo "run_starter=$run_starter" >> "$GITHUB_OUTPUT"
-          echo "Specialized evidence route: native=$run_native starter=$run_starter"
+          {
+            echo "full_qualification=$full_qualification"
+            echo "run_native=$run_native"
+            echo "run_starter=$run_starter"
+          } >> "$GITHUB_OUTPUT"
+          echo "Qualification route: full=$full_qualification native=$run_native starter=$run_starter"
 
   build:
     name: Build
@@ -304,7 +325,7 @@ jobs:
     if: ${{ !cancelled() && needs.headEvidence.result == 'success' && needs.java-lts.result == 'success' }}
     env:
       JAVA_LTS_MAJOR: ${{ needs.java-lts.outputs.major }}
-      SHARED_RUNTIME_PACKAGE: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == false && (needs.headEvidence.outputs.run_starter == 'true' || (needs.headEvidence.outputs.run_native == 'true' && needs.headEvidence.outputs.docs_only != 'true')) }}
+      SHARED_RUNTIME_PACKAGE: ${{ needs.headEvidence.outputs.full_qualification == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (needs.headEvidence.outputs.run_starter == 'true' || (needs.headEvidence.outputs.run_native == 'true' && needs.headEvidence.outputs.docs_only != 'true')) }}
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 30
     outputs:
@@ -431,7 +452,7 @@ jobs:
         if: env.SHARED_RUNTIME_PACKAGE == 'true'
         shell: bash
         env:
-          SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+          SOURCE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || (github.event_name == 'workflow_dispatch' && inputs.target_sha || github.sha) }}
           PACKAGE_PLATFORM: ${{ steps.runtime_platform.outputs.platform }}
         run: |
           set -euo pipefail
@@ -534,6 +555,8 @@ jobs:
 
       - name: Run Tests
         if: ${{ needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' }}
+        env:
+          FULL_QUALIFICATION: ${{ needs.headEvidence.outputs.full_qualification }}
         shell: bash
         run: |
           set -euo pipefail
@@ -555,15 +578,20 @@ jobs:
             cat "$RUNNER_TEMP/markflow-platform-unit-xvfb.log"
             exit 1
           }
-          bash .github/scripts/run-test-with-diagnostics.sh
+          args=()
+          if [ "$FULL_QUALIFICATION" != "true" ]; then
+            args+=(-PfastCi=true)
+          fi
+          bash .github/scripts/run-test-with-diagnostics.sh "${args[@]}"
 
       - name: Upload stalled-test diagnostic evidence
-        if: ${{ always() && needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' }}
+        if: ${{ failure() && needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: arm64-test-hang-diagnostics
           path: ${{ runner.temp }}/markflow-test-hang/evidence/
           if-no-files-found: ignore
+          retention-days: 1
 
       # Native ARM64 hosted images lack a browser. Use pinned Chrome for Testing directly
       # instead of Ubuntu's chromium-browser -> Snap bridge, which can spend tens of
@@ -622,9 +650,10 @@ jobs:
         with:
           name: tests-result
           path: ${{ github.workspace }}/build/reports/tests
+          retention-days: 1
 
       - name: Upload Kover Coverage Report
-        if: ${{ needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' }}
+        if: ${{ needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' && needs.headEvidence.outputs.full_qualification == 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: kover-coverage
@@ -634,6 +663,7 @@ jobs:
   verify:
     name: Verify plugin
     needs: [ headEvidence, java-lts ]
+    if: ${{ needs.headEvidence.outputs.full_qualification == 'true' && (github.event.action != 'labeled' || github.event.label.name == 'run-full-e2e') }}
     env:
       JAVA_LTS_MAJOR: ${{ needs.java-lts.outputs.major }}
     runs-on: ubuntu-26.04-arm
@@ -675,11 +705,12 @@ jobs:
         run: ./gradlew verifyPlugin
 
       - name: Collect Plugin Verifier Result
-        if: ${{ needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && always() }}
+        if: ${{ needs.headEvidence.outputs.docs_only != 'true' && needs.headEvidence.outputs.dependency_fast_lane != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && failure() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: pluginVerifier-result
           path: ${{ github.workspace }}/build/reports/pluginVerifier
+          retention-days: 1
 
   dependencySubmissionValidation:
     name: Dependency submission PR validation
@@ -861,7 +892,7 @@ jobs:
   nativeEvidence:
     name: Native Runtime Evidence
     needs: [ headEvidence, java-lts, build ]
-    if: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == false && needs.headEvidence.outputs.run_native == 'true' }}
+    if: ${{ needs.headEvidence.outputs.full_qualification == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && needs.headEvidence.outputs.run_native == 'true' }}
     # Compatibility: actionlint v1.7.12 rejects GitHub's new `$/` syntax.
     # See rhysd/actionlint#711; preserve local reusable workflow validation.
     # Only this exact same-commit call defers zizmor's self-repository migration.
@@ -871,6 +902,7 @@ jobs:
       primary_artifact_id: ${{ needs.build.outputs.runtime_package_id }}
       primary_platform: ${{ needs.build.outputs.runtime_platform }}
       allow_local_primary: ${{ needs.headEvidence.outputs.docs_only == 'true' && needs.headEvidence.outputs.run_starter != 'true' }}
+      target_sha: ${{ inputs.target_sha || '' }}
     permissions:
       contents: read
       pull-requests: read
@@ -879,7 +911,7 @@ jobs:
   starterEvidence:
     name: Starter Driver E2E
     needs: [ headEvidence, java-lts, build ]
-    if: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == false && needs.headEvidence.outputs.run_starter == 'true' }}
+    if: ${{ needs.headEvidence.outputs.full_qualification == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && needs.headEvidence.outputs.run_starter == 'true' }}
     # Compatibility: actionlint v1.7.12 rejects GitHub's new `$/` syntax.
     # See rhysd/actionlint#711; preserve local reusable workflow validation.
     # Only this exact same-commit call defers zizmor's self-repository migration.
@@ -887,21 +919,24 @@ jobs:
     with:
       java_lts: ${{ needs.java-lts.outputs.major }}
       primary_artifact_id: ${{ needs.build.outputs.runtime_package_id }}
+      target_sha: ${{ inputs.target_sha || '' }}
     permissions:
       contents: read
       actions: read
 
   mergeGate:
-    name: Merge Gate
+    # A skipped job on an unrelated label must never satisfy branch protection.
+    name: ${{ github.event.action == 'labeled' && github.event.label.name != 'run-full-e2e' && 'Unrelated label' || 'Merge Gate' }}
     needs: [ headEvidence, build, test, verify, dependencySubmissionValidation, dependencyReview, nativeEvidence, starterEvidence ]
-    if: ${{ always() }}
+    if: ${{ always() && (github.event.action != 'labeled' || github.event.label.name == 'run-full-e2e') }}
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 5
     steps:
       - name: Require every authoritative component
         env:
           HEAD_RESULT: ${{ needs.headEvidence.result }}
-          ACTIVE_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == false }}
+          ACTIVE_PROOF_EVENT: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
+          FULL_QUALIFICATION: ${{ needs.headEvidence.outputs.full_qualification }}
           NATIVE_ROUTE: ${{ needs.headEvidence.outputs.run_native }}
           STARTER_ROUTE: ${{ needs.headEvidence.outputs.run_starter }}
           NATIVE_RESULT: ${{ needs.nativeEvidence.result }}
@@ -918,7 +953,6 @@ jobs:
           for component in \
             "Build=$BUILD_RESULT" \
             "Test=$TEST_RESULT" \
-            "Verify plugin=$VERIFY_PLUGIN_RESULT" \
             "Dependency Review=$DEPENDENCY_REVIEW_RESULT"; do
             name="${component%%=*}"
             result="${component#*=}"
@@ -937,22 +971,37 @@ jobs:
             echo "::error::Trusted routing head failed: $HEAD_RESULT"
             failed=1
           fi
+
+          case "$FULL_QUALIFICATION" in
+            true) expected_verify=success ;;
+            false) expected_verify=skipped ;;
+            *) echo "::error::Unknown full_qualification route '$FULL_QUALIFICATION'"; failed=1; expected_verify=unknown ;;
+          esac
+          if [ "$expected_verify" != "unknown" ] && [ "$VERIFY_PLUGIN_RESULT" != "$expected_verify" ]; then
+            echo "::error::Verify plugin requires '$expected_verify' for full_qualification='$FULL_QUALIFICATION'; got '$VERIFY_PLUGIN_RESULT'."
+            failed=1
+          fi
+
           for proof in "Native:$NATIVE_ROUTE:$NATIVE_RESULT" "Starter:$STARTER_ROUTE:$STARTER_RESULT"; do
             name="${proof%%:*}"
             rest="${proof#*:}"
             route="${rest%%:*}"
             result="${rest#*:}"
-            if [ "$ACTIVE_PR" = "true" ]; then
+            if [ "$FULL_QUALIFICATION" = "true" ] && [ "$ACTIVE_PROOF_EVENT" = "true" ]; then
               case "$route" in
                 true) expected=success ;;
                 false) expected=skipped ;;
                 *) echo "::error::$name has unknown route '$route'"; failed=1; continue ;;
               esac
-            else
+            elif [ "$FULL_QUALIFICATION" = "false" ] || [ "$ACTIVE_PROOF_EVENT" = "false" ]; then
               expected=skipped
+            else
+              echo "::error::$name cannot be verified with unknown full_qualification='$FULL_QUALIFICATION'"
+              failed=1
+              continue
             fi
             if [ "$result" != "$expected" ]; then
-              echo "::error::$name requires '$expected' from route '$route'; got '$result'"
+              echo "::error::$name requires '$expected' from route '$route' (full=$FULL_QUALIFICATION); got '$result'"
               failed=1
             fi
           done
