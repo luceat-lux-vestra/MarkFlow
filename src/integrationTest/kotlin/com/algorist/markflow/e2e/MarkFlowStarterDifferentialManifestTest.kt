@@ -1937,7 +1937,7 @@ class MarkFlowStarterDifferentialManifestTest {
                                         "schema=markflow-heading-real-ide-reflow/v1\n" +
                                             "source_head=$sourceHead\n" +
                                             "observed_h2_fold_heights=" +
-                                            observed.joinToString(",") { "$it.first:$it.second" } + "\n"
+                                            observed.joinToString(",") { "${it.first}:${it.second}" } + "\n"
                                     )
                                 } catch (cause: Throwable) {
                                     fontProbeFailure = cause

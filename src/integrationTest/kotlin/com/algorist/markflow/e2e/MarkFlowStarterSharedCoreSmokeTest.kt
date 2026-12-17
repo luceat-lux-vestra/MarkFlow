@@ -154,7 +154,7 @@ class MarkFlowStarterSharedCoreSmokeTest {
                 "ide_launch_requests=$launches",
                 "project_switches=$switches",
                 "session_returned=true",
-            ) + completed.map { "claim=$it.first elapsed_ms=$it.second" }
+            ) + completed.map { "claim=${it.first} elapsed_ms=${it.second}" }
             Files.writeString(evidence.resolve("shared-core-result.txt"), fields.joinToString("\n", postfix = "\n"))
         } catch (failure: Throwable) {
             primary = failure
