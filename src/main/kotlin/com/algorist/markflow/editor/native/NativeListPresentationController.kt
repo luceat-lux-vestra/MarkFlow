@@ -142,7 +142,7 @@ internal object NativeListProjectionPlanner {
             if (rows.any { it == null }) return@mapNotNull null
             val concrete = rows.filterNotNull()
             if (concrete.firstOrNull()?.depth != 0) return@mapNotNull null
-            if (concrete.zipWithNext().any { (left, right) -> right.depth > left.depth + 1 }) {
+            if (concrete.zipWithNext().any { it.second.depth > it.first.depth + 1 }) {
                 return@mapNotNull null
             }
             if (
@@ -817,7 +817,7 @@ internal class NativeListPresentationController(
         return boundaries
             .sorted()
             .zipWithNext()
-            .mapNotNull { (start, end) -> if (end > start) ProjectionRange(start, end) else null }
+            .mapNotNull { if (it.second > it.first) ProjectionRange(it.first, it.second) else null }
     }
 
     private fun isFullyConcealed(presentation: OwnedListPresentation): Boolean =

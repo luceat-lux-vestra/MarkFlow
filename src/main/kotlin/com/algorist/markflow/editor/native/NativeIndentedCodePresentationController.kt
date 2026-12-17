@@ -319,7 +319,7 @@ internal class NativeIndentedCodePresentationController(
         return boundaries
             .sorted()
             .zipWithNext()
-            .mapNotNull { (start, end) -> if (end > start) ProjectionRange(start, end) else null }
+            .mapNotNull { if (it.second > it.first) ProjectionRange(it.first, it.second) else null }
     }
 
     private fun isFullyConcealed(presentation: OwnedCodePresentation): Boolean =

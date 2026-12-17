@@ -369,7 +369,9 @@ private class NativeRawHtmlRasterInlayRenderer(
         targetRegion: Rectangle,
         textAttributes: TextAttributes,
     ) {
-        val (width, height) = dimensions()
+        val widthAndHeight = dimensions()
+        val width = widthAndHeight.first
+        val height = widthAndHeight.second
         val x = targetRegion.x
         val y = targetRegion.y + max(0, (targetRegion.height - height) / 2)
         val graphics2D = g as? Graphics2D

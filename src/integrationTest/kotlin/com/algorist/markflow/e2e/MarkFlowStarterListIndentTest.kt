@@ -48,7 +48,7 @@ class MarkFlowStarterListIndentTest {
             message = "flat list source is active before native indent shortcut",
             timeout = 10.seconds,
             getter = { markFlow.listMaxDepth(editor) to markFlow.listOwnedInlays(editor) },
-            checker = { (depth, inlays) -> depth == 0 && inlays == 0 },
+            checker = { it.first == 0 && it.second == 0 },
         )
 
         val stampBeforeIndent = markFlow.modificationStamp(editor)
@@ -57,7 +57,7 @@ class MarkFlowStarterListIndentTest {
             message = "native Markdown Tab path indents exactly one list level",
             timeout = 10.seconds,
             getter = { markFlow.source(editor) to markFlow.listMaxDepth(editor) },
-            checker = { (source, depth) -> source == expectedIndentedSource && depth == 1 },
+            checker = { it.first == expectedIndentedSource && it.second == 1 },
         )
         check(markFlow.isDirty(editor)) {
             "native list indent must dirty the authoritative Document"
@@ -79,14 +79,14 @@ class MarkFlowStarterListIndentTest {
             message = "Undo restores the exact flat list and hierarchy",
             timeout = 10.seconds,
             getter = { markFlow.source(editor) to markFlow.listMaxDepth(editor) },
-            checker = { (source, depth) -> source == expectedSource && depth == 0 },
+            checker = { it.first == expectedSource && it.second == 0 },
         )
         markFlow.redo(editor)
         waitFor(
             message = "Redo restores the exact nested list and hierarchy",
             timeout = 10.seconds,
             getter = { markFlow.source(editor) to markFlow.listMaxDepth(editor) },
-            checker = { (source, depth) -> source == expectedIndentedSource && depth == 1 },
+            checker = { it.first == expectedIndentedSource && it.second == 1 },
         )
 
         // The actual product mutation above came from the real Tab action. Move the
@@ -105,7 +105,7 @@ class MarkFlowStarterListIndentTest {
                     markFlow.listFullyConcealed(editor),
                 )
             },
-            checker = { (depth, inlays, concealed) -> depth == 1 && inlays == 1 && concealed == 1 },
+            checker = { it.first == 1 && it.second == 1 && it.third == 1 },
         )
 
         val indentedChildTextOffset = markFlow.source(editor).indexOf("move-me", childMarkerStart) + 2
@@ -122,7 +122,7 @@ class MarkFlowStarterListIndentTest {
             message = "native Markdown Shift-Tab path outdents exactly one list level",
             timeout = 10.seconds,
             getter = { markFlow.source(editor) to markFlow.listMaxDepth(editor) },
-            checker = { (source, depth) -> source == expectedSource && depth == 0 },
+            checker = { it.first == expectedSource && it.second == 0 },
         )
 
         markFlow.undo(editor)
@@ -130,14 +130,14 @@ class MarkFlowStarterListIndentTest {
             message = "Undo restores the exact nested source after outdent",
             timeout = 10.seconds,
             getter = { markFlow.source(editor) to markFlow.listMaxDepth(editor) },
-            checker = { (source, depth) -> source == expectedIndentedSource && depth == 1 },
+            checker = { it.first == expectedIndentedSource && it.second == 1 },
         )
         markFlow.redo(editor)
         waitFor(
             message = "Redo restores the exact flat source after outdent",
             timeout = 10.seconds,
             getter = { markFlow.source(editor) to markFlow.listMaxDepth(editor) },
-            checker = { (source, depth) -> source == expectedSource && depth == 0 },
+            checker = { it.first == expectedSource && it.second == 0 },
         )
 
         markFlow.save(editor, fixturePath, expectedSource)

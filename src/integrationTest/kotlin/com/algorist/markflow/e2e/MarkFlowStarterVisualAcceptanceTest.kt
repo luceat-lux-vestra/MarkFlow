@@ -413,10 +413,12 @@ class MarkFlowStarterVisualAcceptanceTest {
                     it["used_as_list_coverage"] == "true"
             }
             .map { it.getValue("start").toInt() to it.getValue("end").toInt() }
-            .filter { (start, end) -> start < nestedEnd && end > nestedStart }
+            .filter { it.first < nestedEnd && it.second > nestedStart }
             .sortedWith(compareBy<Pair<Int, Int>> { it.first }.thenBy { it.second })
         var coveredEnd = nestedStart
-        ownedCollapsedCoverage.forEach { (start, end) ->
+        ownedCollapsedCoverage.forEach { startAndEnd ->
+            val start = startAndEnd.first
+            val end = startAndEnd.second
             if (coveredEnd in start until end) coveredEnd = end
         }
         check(coveredEnd >= nestedEnd) {

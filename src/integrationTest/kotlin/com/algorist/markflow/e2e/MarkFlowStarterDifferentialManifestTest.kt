@@ -789,7 +789,8 @@ class MarkFlowStarterDifferentialManifestTest {
                 }) { "Stage E31 source-anchor viewport negative controls failed" }
                 driver.withContext(OnDispatcher.EDT) { visual.prepareEditorChromeBeforeOpen() }
                 val nativeCaptures = mutableMapOf<String, NativeCaseCapture>()
-                for ((index, entry) in selected.withIndex()) {
+                for (index in selected.indices) {
+                    val entry = selected[index]
                     currentCaseNumber = index + 1
                     val dest = output.resolve(entry.id)
                     states[entry.id] = "CAPTURE_FAILED"
@@ -1923,7 +1924,9 @@ class MarkFlowStarterDifferentialManifestTest {
                                         check(markFlow.source(candidate) == source &&
                                             markFlow.modificationStamp(candidate) == cStamp)
                                     }
-                                    check(observed.zipWithNext().all { (smaller, larger) ->
+                                    check(observed.zipWithNext().all { smallerAndLarger ->
+                                        val smaller = smallerAndLarger.first
+                                        val larger = smallerAndLarger.second
                                         smaller.first < larger.first &&
                                             smaller.second < larger.second
                                     }) {
@@ -1934,7 +1937,7 @@ class MarkFlowStarterDifferentialManifestTest {
                                         "schema=markflow-heading-real-ide-reflow/v1\n" +
                                             "source_head=$sourceHead\n" +
                                             "observed_h2_fold_heights=" +
-                                            observed.joinToString(",") { (f, h) -> "$f:$h" } + "\n"
+                                            observed.joinToString(",") { "${it.first}:${it.second}" } + "\n"
                                     )
                                 } catch (cause: Throwable) {
                                     fontProbeFailure = cause
@@ -2045,11 +2048,13 @@ class MarkFlowStarterDifferentialManifestTest {
                                     val before = checkNotNull(controlledPlatformPreviewBaseline) {
                                         "Missing pre-controlled platform Preview ownership snapshot"
                                     }
-                                    val (nativeVisible, after) =
+                                    val nativeVisibleAndAfter =
                                         driver.withContext(OnDispatcher.EDT) {
                                             preview.nativeShowing(remote) to
                                                 preview.previewLifecycleEvidence(remote)
                                         }
+                                    val nativeVisible = nativeVisibleAndAfter.first
+                                    val after = nativeVisibleAndAfter.second
                                     Files.writeString(
                                         dest.resolve("reference-lifecycle.txt"),
                                         "schema=markflow-controlled-reference-cleanup/v2\n" +
@@ -2170,13 +2175,13 @@ class MarkFlowStarterDifferentialManifestTest {
                             String(firstEntry.bytes, StandardCharsets.UTF_8)
                                 .replace("\r\n", "\n").replace('\r', '\n')
                         var lastRefStamp: Long? = null
-                        var baselinePanelIdentity: String? = null
-                        var baselineCefIdentity: String? = null
+                        var baselinePanelIdentity: String?
+                        var baselineCefIdentity: String?
                         var previousBytes: ByteArray = firstEntry.bytes
                         var previousEntryLine: Int = firstEntry.line
                         var previewAttached = false
-                        var reference: Rectangle? = null
-                        var refIdentity = ""
+                        var reference: Rectangle?
+                        var refIdentity: String
                         try {
                             currentCaseNumber = selected.indexOfFirst { it.id == firstEntry.id }
                                 .let { if (it >= 0) it + 1 else 1 }
@@ -2244,7 +2249,8 @@ class MarkFlowStarterDifferentialManifestTest {
                                 Rectangle(xywh[0], xywh[1], xywh[2], xywh[3])
                             }
                             heartbeat("case-reference-visible", firstEntry.id)
-                            for ((refIndex, entry) in comparableEntries.withIndex()) {
+                            for (refIndex in comparableEntries.indices) {
+                                val entry = comparableEntries[refIndex]
                                 currentCaseNumber = selected.indexOfFirst { it.id == entry.id }
                                     .let { if (it >= 0) it + 1 else refIndex + 1 }
                                 val dest = output.resolve(entry.id)
@@ -4904,12 +4910,14 @@ class MarkFlowStarterDifferentialManifestTest {
     }
 
     private fun generalDocumentPreviewScrollProbe(sourceLine: Int): String {
-        val (tag, marker) = when (sourceLine) {
+        val tagAndMarker = when (sourceLine) {
             0 -> "h1" to "Reliable Release Checklist"
             30 -> "pre" to "./gradlew buildPlugin"
             60 -> "h2" to "4. Publish and monitor"
             else -> error("Unsupported full-document review anchor: $sourceLine")
         }
+        val tag = tagAndMarker.first
+        val marker = tagAndMarker.second
         return """
             (() => {
               const matched = Array.from(document.querySelectorAll('$tag'))
@@ -5073,7 +5081,9 @@ class MarkFlowStarterDifferentialManifestTest {
             "comparison_scope=DIAGNOSTIC_NATIVE_LOGICAL_LINE_VS_JCEF_TEXT_RANGE",
             "level\tsource_line_zero_based\tnative_text_line_relative_px\tpreview_text_range_relative_css_px\trelative_delta_px"
         )
-        nativeRows.zip(previewRows).forEachIndexed { i, (n, p) ->
+        nativeRows.zip(previewRows).forEachIndexed { i, nAndP ->
+            val n = nAndP.first
+            val p = nAndP.second
             val level = i + 1
             val sourceLine = 4 * i + 2
             check(n.getValue("level") == level.toString() &&
@@ -5160,7 +5170,9 @@ class MarkFlowStarterDifferentialManifestTest {
         )
         var previousNative = -1
         var previousReference = -1.0
-        nativeRows.zip(referenceRows).forEachIndexed { index, (nativeRow, referenceRow) ->
+        nativeRows.zip(referenceRows).forEachIndexed { index, nativeRowAndReferenceRow ->
+            val nativeRow = nativeRowAndReferenceRow.first
+            val referenceRow = nativeRowAndReferenceRow.second
             val level = index + 1
             val line = (index * 4).toString()
             check(nativeRow.getValue("level") == level.toString() &&
@@ -5222,7 +5234,9 @@ class MarkFlowStarterDifferentialManifestTest {
         )
         var previousNativeTop = -1
         var previousReferenceTop = -1.0
-        nativeRows.zip(referenceRows).forEachIndexed { index, (n, ref) ->
+        nativeRows.zip(referenceRows).forEachIndexed { index, nAndRef ->
+            val n = nAndRef.first
+            val ref = nAndRef.second
             val level = index + 1
             val line = index * 4
             check(n.getValue("level") == "$level" &&
@@ -5401,7 +5415,6 @@ private interface DifferentialManifestPreviewRemote {
     fun reResolveReferenceAtPlatformLineEnd(editor: Editor, line: Int): String
     fun referenceShowing(editor: Editor): Boolean
     fun referenceBounds(editor: Editor): String
-    fun referencePanelAttached(editor: Editor): Boolean
     fun referencePanelShowing(editor: Editor): Boolean
     fun previewLifecycleEvidence(editor: Editor): String
     fun jcefRuntimeEvidence(): String

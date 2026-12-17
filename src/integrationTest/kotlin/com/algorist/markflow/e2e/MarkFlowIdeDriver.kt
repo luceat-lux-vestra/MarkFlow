@@ -270,7 +270,7 @@ class MarkFlowIdeDriver(private val driver: Driver) {
                 message = "keyboard selection acknowledges shortcut ${index + 1}/$length",
                 timeout = 10.seconds,
                 getter = { primarySelectionRange(editor) },
-                checker = { (start, end) -> start == startOffset && end == expectedEnd },
+                checker = { it.first == startOffset && it.second == expectedEnd },
             )
         }
 
@@ -278,7 +278,7 @@ class MarkFlowIdeDriver(private val driver: Driver) {
             message = "keyboard selection covers the exact requested source range",
             timeout = 10.seconds,
             getter = { primarySelectionRange(editor) },
-            checker = { (start, end) -> start == startOffset && end == endOffset },
+            checker = { it.first == startOffset && it.second == endOffset },
         )
     }
 

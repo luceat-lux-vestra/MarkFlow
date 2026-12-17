@@ -165,7 +165,7 @@ class MarkFlowStarterSplitEditorTest {
                             markFlow.isFoldCollapsed(left, revealStart, openingDelimiterEnd) to
                                 markFlow.isFoldCollapsed(right, revealStart, openingDelimiterEnd)
                         },
-                        checker = { (leftCollapsed, rightCollapsed) -> leftCollapsed && rightCollapsed },
+                        checker = { it.first && it.second },
                     )
 
                     val sourceBeforeReveal = markFlow.source(left)
@@ -178,7 +178,7 @@ class MarkFlowStarterSplitEditorTest {
                             markFlow.isFoldCollapsed(left, revealStart, openingDelimiterEnd) to
                                 markFlow.isFoldCollapsed(right, revealStart, openingDelimiterEnd)
                         },
-                        checker = { (leftCollapsed, rightCollapsed) -> leftCollapsed && !rightCollapsed },
+                        checker = { it.first && !it.second },
                     )
                     check(markFlow.primaryCaretOffset(left) == leftCaretOutside) {
                         "right split reveal changed the independent left split caret"
@@ -218,7 +218,9 @@ class MarkFlowStarterSplitEditorTest {
                     message = "keyboard edit in right split is immediately visible through the shared Document",
                     timeout = 10.seconds,
                     getter = { markFlow.source(left) to markFlow.source(right) },
-                    checker = { (leftSource, rightSource) ->
+                    checker = { leftSourceAndRightSource ->
+                        val leftSource = leftSourceAndRightSource.first
+                        val rightSource = leftSourceAndRightSource.second
                         leftSource == expectedEditedSource && rightSource == expectedEditedSource
                     },
                 )
@@ -237,7 +239,9 @@ class MarkFlowStarterSplitEditorTest {
                     message = "Undo from right split restores exact source in both editors",
                     timeout = 10.seconds,
                     getter = { markFlow.source(left) to markFlow.source(right) },
-                    checker = { (leftSource, rightSource) ->
+                    checker = { leftSourceAndRightSource ->
+                        val leftSource = leftSourceAndRightSource.first
+                        val rightSource = leftSourceAndRightSource.second
                         leftSource == expectedSource && rightSource == expectedSource
                     },
                 )
@@ -246,7 +250,9 @@ class MarkFlowStarterSplitEditorTest {
                     message = "Redo from right split restores exact edited source in both editors",
                     timeout = 10.seconds,
                     getter = { markFlow.source(left) to markFlow.source(right) },
-                    checker = { (leftSource, rightSource) ->
+                    checker = { leftSourceAndRightSource ->
+                        val leftSource = leftSourceAndRightSource.first
+                        val rightSource = leftSourceAndRightSource.second
                         leftSource == expectedEditedSource && rightSource == expectedEditedSource
                     },
                 )
@@ -255,7 +261,9 @@ class MarkFlowStarterSplitEditorTest {
                     message = "split-editor cleanup Undo restores exact original source",
                     timeout = 10.seconds,
                     getter = { markFlow.source(left) to markFlow.source(right) },
-                    checker = { (leftSource, rightSource) ->
+                    checker = { leftSourceAndRightSource ->
+                        val leftSource = leftSourceAndRightSource.first
+                        val rightSource = leftSourceAndRightSource.second
                         leftSource == expectedSource && rightSource == expectedSource
                     },
                 )

@@ -118,7 +118,7 @@ class MarkFlowStarterTaskListTest {
                 message = "Undo restores exact unchecked task source",
                 timeout = 10.seconds,
                 getter = { markFlow.source(editor) to markFlow.checkedTasks(editor) },
-                checker = { (source, checked) -> source == expectedSource && checked == 1 },
+                checker = { it.first == expectedSource && it.second == 1 },
             )
 
             markFlow.redo(editor)
@@ -126,7 +126,7 @@ class MarkFlowStarterTaskListTest {
                 message = "Redo restores exact checked task source",
                 timeout = 10.seconds,
                 getter = { markFlow.source(editor) to markFlow.checkedTasks(editor) },
-                checker = { (source, checked) -> source == expectedToggledSource && checked == 2 },
+                checker = { it.first == expectedToggledSource && it.second == 2 },
             )
 
             markFlow.save(editor, fixturePath, expectedToggledSource)
