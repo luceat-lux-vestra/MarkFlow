@@ -1,11 +1,14 @@
 package com.algorist.markflow.editor.native
 
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.WriteIntentReadAction
+import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.fileEditor.FileEditor
 import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.fileEditor.ex.FileEditorProviderManager
+import com.intellij.psi.PsiDocumentManager
 import java.awt.AWTEvent
 import java.awt.Component
 import java.awt.Container
@@ -32,7 +35,8 @@ import java.nio.file.Path
 
 /**
  * #353 Starter-only seam to the genuine bundled IntelliJ Markdown Preview.
- * No product registration, source mutation, or synthetic renderer.
+ * No product registration, arbitrary source mutation, or synthetic renderer;
+ * document text replacement is restricted to the test-owned __markflow_bundled_reference__.md file.
  * An upstream platform internal change fails closed at the inspected boundary.
  */
 @Suppress("unused")
@@ -1844,6 +1848,40 @@ internal object NativeDifferentialPreviewE2EBridge {
     fun sourceText(editor: Editor): String {
         ApplicationManager.getApplication().assertIsDispatchThread()
         return editor.document.text
+    }
+    fun replaceReferenceDocumentText(editor: Editor, text: String): Long {
+        ApplicationManager.getApplication().assertIsDispatchThread()
+        return WriteIntentReadAction.compute<Long> {
+            val file = fileFor(editor)
+            require(file.name == "__markflow_bundled_reference__.md") {
+                "Differential document swap is restricted to __markflow_bundled_reference__.md: " +
+                    file.name
+            }
+            val project = requireNotNull(editor.project) {
+                "Differential reference editor has no project"
+            }
+            val normalized = text.replace("\r\n", "\n").replace('\r', '\n')
+            WriteCommandAction.runWriteCommandAction(project) {
+                editor.document.setText(normalized)
+            }
+            PsiDocumentManager.getInstance(project).commitDocument(editor.document)
+            FileDocumentManager.getInstance().saveDocument(editor.document)
+            editor.document.modificationStamp
+        }
+    }
+    fun reloadReferencePreview(editor: Editor, offset: Int) {
+        ApplicationManager.getApplication().assertIsDispatchThread()
+        val file = fileFor(editor)
+        require(file.name == "__markflow_bundled_reference__.md") {
+            "Differential preview reload is restricted to __markflow_bundled_reference__.md: " +
+                file.name
+        }
+        val (_, preview) = editors(editor)
+        val panel = checkNotNull(previewPanel(preview)) {
+            "Bundled Markdown Preview panel is not attached"
+        }
+        val method = panel.javaClass.getMethod("reloadWithOffset", Int::class.javaPrimitiveType)
+        method.invoke(panel, offset.coerceAtLeast(0))
     }
     fun sourceStamp(editor: Editor): Long {
         ApplicationManager.getApplication().assertIsDispatchThread()
