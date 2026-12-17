@@ -388,7 +388,9 @@ private class NativeLocalImageInlayRenderer(
         targetRegion: Rectangle,
         textAttributes: TextAttributes,
     ) {
-        val (width, height) = dimensions()
+        val widthAndHeight = dimensions()
+        val width = widthAndHeight.first
+        val height = widthAndHeight.second
         val graphics2D = g as? Graphics2D
         val previousInterpolation = graphics2D?.getRenderingHint(RenderingHints.KEY_INTERPOLATION)
         graphics2D?.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR)

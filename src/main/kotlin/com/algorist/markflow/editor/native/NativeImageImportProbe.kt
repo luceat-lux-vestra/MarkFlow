@@ -283,7 +283,9 @@ internal object NativeImageImportProbe {
                     dimensionBomb to NativeImageImportFailureCode.DIMENSIONS_TOO_LARGE,
                     pixelBomb to NativeImageImportFailureCode.DIMENSIONS_TOO_LARGE,
                 )
-                cases.forEach { (path, expected) ->
+                cases.forEach { pathAndExpected ->
+                    val path = pathAndExpected.first
+                    val expected = pathAndExpected.second
                     val result = NativeImageImportService.import(
                         fixture.editor,
                         listOf(NativeImageImportInput.LocalFile(path)),

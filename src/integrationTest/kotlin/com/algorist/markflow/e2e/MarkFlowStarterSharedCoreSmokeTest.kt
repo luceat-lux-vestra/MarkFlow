@@ -68,7 +68,8 @@ class MarkFlowStarterSharedCoreSmokeTest {
                 timer.ideReady()
                 val baselineTheme = MarkFlowIdeDriver(this).ideThemeId()
                 var previous = singleProject()
-                for ((index, claim) in claims.withIndex()) {
+                for (index in claims.indices) {
+                    val claim = claims[index]
                     val project = projects.getValue(claim)
                     if (index > 0) {
                         val switchStart = System.nanoTime()
@@ -112,7 +113,7 @@ class MarkFlowStarterSharedCoreSmokeTest {
                                 }
                                 disposed to paths
                             },
-                            checker = { (disposed, paths) -> disposed && paths == listOf(project) },
+                            checker = { it.first && it.second == listOf(project) },
                         )
                         previous = singleProject()
                         switches++
@@ -153,7 +154,7 @@ class MarkFlowStarterSharedCoreSmokeTest {
                 "ide_launch_requests=$launches",
                 "project_switches=$switches",
                 "session_returned=true",
-            ) + completed.map { (id, elapsed) -> "claim=$id elapsed_ms=$elapsed" }
+            ) + completed.map { "claim=$it.first elapsed_ms=$it.second" }
             Files.writeString(evidence.resolve("shared-core-result.txt"), fields.joinToString("\n", postfix = "\n"))
         } catch (failure: Throwable) {
             primary = failure

@@ -535,7 +535,9 @@ internal object OwnedNativeFileEditorRuntimeProbe {
         }
 
         private fun cleanupDirectEditors() {
-            directEditors.toList().asReversed().forEach { (provider, editor) ->
+            directEditors.toList().asReversed().forEach { providerAndEditor ->
+                val provider = providerAndEditor.first
+                val editor = providerAndEditor.second
                 runCatching {
                     onEdt { provider.disposeEditor(editor) }
                 }
@@ -655,7 +657,9 @@ internal object OwnedNativeFileEditorRuntimeProbe {
         private fun <T> caseValue(id: String, block: () -> Pair<T, String>): T {
             var value: T? = null
             case(id) {
-                val (resolved, detail) = block()
+                val resolvedAndDetail = block()
+                val resolved = resolvedAndDetail.first
+                val detail = resolvedAndDetail.second
                 value = resolved
                 detail
             }

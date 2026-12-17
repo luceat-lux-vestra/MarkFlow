@@ -69,7 +69,8 @@ class MarkFlowStarterSharedOrdinaryMarkdownTest {
                 timer.ideReady()
                 val baselineTheme = MarkFlowIdeDriver(this).isIdeThemeDark()
                 var previous = singleProject()
-                for ((index, claim) in claims.withIndex()) {
+                for (index in claims.indices) {
+                    val claim = claims[index]
                     val project = projects.getValue(claim)
                     if (index > 0) {
                         val switchStart = System.nanoTime()
@@ -127,7 +128,7 @@ class MarkFlowStarterSharedOrdinaryMarkdownTest {
                 "ide_launch_requests=$launches",
                 "project_switches=$switches",
                 "session_returned=true",
-            ) + completed.map { (id, elapsed) -> "claim=$id elapsed_ms=$elapsed" }
+            ) + completed.map { "claim=$it.first elapsed_ms=$it.second" }
             Files.writeString(evidence.resolve("shared-result.txt"), fields.joinToString("\n", postfix = "\n"))
         } catch (failure: Throwable) {
             primary = failure

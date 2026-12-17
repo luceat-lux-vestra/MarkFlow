@@ -102,7 +102,7 @@ internal object NativeMarkdownRichEdit {
     fun hasAmbiguousOverlap(ranges: List<NativeEditRange>): Boolean =
         ranges.sortedBy(NativeEditRange::startOffset)
             .zipWithNext()
-            .any { (left, right) -> left.endOffset > right.startOffset }
+            .any { it.first.endOffset > it.second.startOffset }
 
     private fun NativeMarkdownRichEditKind.supports(selected: String): Boolean = when (this) {
         NativeMarkdownRichEditKind.STRONG,

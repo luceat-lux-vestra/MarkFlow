@@ -79,7 +79,7 @@ class MarkFlowStarterTableTest {
                         markFlow.tableOwnedFolds(editor),
                     )
                 },
-                checker = { (models, inlays, folds) -> models == 1 && inlays == 1 && folds == 2 },
+                checker = { it.first == 1 && it.second == 1 && it.third == 2 },
             )
             check(markFlow.source(editor) == sourceBeforeReveal) {
                 "inactive table presentation changed authoritative Markdown source"
@@ -103,7 +103,10 @@ class MarkFlowStarterTableTest {
                         markFlow.tableMouseReveals(editor),
                     )
                 },
-                checker = { (inlays, folds, reveals) ->
+                checker = { inlaysFoldsReveals ->
+                    val inlays = inlaysFoldsReveals.first
+                    val folds = inlaysFoldsReveals.second
+                    val reveals = inlaysFoldsReveals.third
                     inlays == 0 && folds == 0 && reveals == mouseRevealsBefore + 1
                 },
             )
@@ -176,7 +179,7 @@ class MarkFlowStarterTableTest {
                 message = "moving the caret away restores inactive table presentation",
                 timeout = 10.seconds,
                 getter = { markFlow.tableOwnedInlays(editor) to markFlow.tableOwnedFolds(editor) },
-                checker = { (inlays, folds) -> inlays == 1 && folds == 2 },
+                checker = { it.first == 1 && it.second == 2 },
             )
         } finally {
             markFlow.assertProductionProjectionStillAttached(editor)
@@ -213,7 +216,7 @@ class MarkFlowStarterTableTest {
             message = "reopened persisted table regains inactive native presentation",
             timeout = 10.seconds,
             getter = { markFlow.tableOwnedInlays(reopened) to markFlow.tableOwnedFolds(reopened) },
-            checker = { (inlays, folds) -> inlays == 1 && folds == 2 },
+            checker = { it.first == 1 && it.second == 2 },
         )
         check(markFlow.source(reopened) == expectedEditedSource) {
             "reopened inactive table presentation changed persisted source"

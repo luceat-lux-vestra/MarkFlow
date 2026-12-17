@@ -563,7 +563,9 @@ internal class NativeBlockQuotePresentationController(
         return boundaries
             .sorted()
             .zipWithNext()
-            .mapNotNull { (startOffset, endOffset) ->
+            .mapNotNull { startOffsetAndEndOffset ->
+                val startOffset = startOffsetAndEndOffset.first
+                val endOffset = startOffsetAndEndOffset.second
                 if (endOffset > startOffset) ProjectionRange(startOffset, endOffset) else null
             }
     }

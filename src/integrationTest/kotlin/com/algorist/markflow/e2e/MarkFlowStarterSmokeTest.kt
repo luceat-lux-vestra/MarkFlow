@@ -757,7 +757,9 @@ class MarkFlowStarterSmokeTest {
             "Heading-adjacent hard break\\" to 1,
             "- List hard break\\" to 1,
             "Paragraph hard break with spaces  " to 2,
-        ).map { (line, markerLength) ->
+        ).map { lineAndMarkerLength ->
+            val line = lineAndMarkerLength.first
+            val markerLength = lineAndMarkerLength.second
             val lineStart = originalSource.indexOf(line)
             check(lineStart >= 0) { "line-break adjacency fixture is missing: $line" }
             val end = lineStart + line.length
@@ -784,19 +786,27 @@ class MarkFlowStarterSmokeTest {
         markFlow.assertProductionProjectionAttached(editor)
         check(markFlow.isNativeProjectionPlanReady(editor))
 
-        hardBreakRanges.forEach { (start, end) ->
+        hardBreakRanges.forEach { startAndEnd ->
+            val start = startAndEnd.first
+            val end = startAndEnd.second
             check(markFlow.hasProjection(editor, "HARD_LINE_BREAK", start, end)) {
                 "adjacent hard-break projection is missing at $start..$end"
             }
         }
-        thematicRanges.forEach { (marker, start, end) ->
+        thematicRanges.forEach { markerStartEnd ->
+            val marker = markerStartEnd.first
+            val start = markerStartEnd.second
+            val end = markerStartEnd.third
             check(markFlow.hasProjection(editor, "THEMATIC_BREAK", start, end)) {
                 "thematic-break projection is missing for exact marker $marker"
             }
         }
 
         markFlow.resetToSingleCaret(editor, tailOffset)
-        thematicRanges.forEach { (marker, start, end) ->
+        thematicRanges.forEach { markerStartEnd ->
+            val marker = markerStartEnd.first
+            val start = markerStartEnd.second
+            val end = markerStartEnd.third
             waitFor(
                 message = "inactive thematic marker $marker is concealed",
                 timeout = 10.seconds,
@@ -896,8 +906,11 @@ class MarkFlowStarterSmokeTest {
         check(!markFlow.isDirty(reopened))
         markFlow.assertProductionProjectionAttached(reopened)
         check(markFlow.isNativeProjectionPlanReady(reopened))
-        listOf("---", "___", "___").zip(thematicRanges).forEach { (marker, range) ->
-            val (_, start, end) = range
+        listOf("---", "___", "___").zip(thematicRanges).forEach { markerAndRange ->
+            val marker = markerAndRange.first
+            val range = markerAndRange.second
+            val start = range.second
+            val end = range.third
             check(editedSource.substring(start, end) == marker)
             check(markFlow.hasProjection(reopened, "THEMATIC_BREAK", start, end)) {
                 "reopened thematic projection is missing for $marker at $start..$end"

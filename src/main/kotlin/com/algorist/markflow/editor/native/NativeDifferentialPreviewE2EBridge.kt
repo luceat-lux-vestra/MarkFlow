@@ -1,7 +1,6 @@
 package com.algorist.markflow.editor.native
 
 import com.intellij.openapi.application.ApplicationManager
-import com.intellij.openapi.application.WriteIntentReadAction
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.fileEditor.FileEditor
@@ -1402,7 +1401,9 @@ internal object NativeDifferentialPreviewE2EBridge {
     fun showReferenceAtSourceLine(editor: Editor, line: Int): String {
         ApplicationManager.getApplication().assertIsDispatchThread()
         require(line in 0 until editor.document.lineCount) { "Invalid source anchor line" }
-        val (selected, preview) = editors(editor)
+        val selectedAndPreview = editors(editor)
+        val selected = selectedAndPreview.first
+        val preview = selectedAndPreview.second
         selectReferenceEditor(editor, selected)
         selected.setLayout(TextEditorWithPreview.Layout.SHOW_PREVIEW)
         // This is intentionally panel-independent. The bundled Preview attaches its
@@ -1425,7 +1426,7 @@ internal object NativeDifferentialPreviewE2EBridge {
     fun reResolveReferenceSourceAnchor(editor: Editor, line: Int): String {
         ApplicationManager.getApplication().assertIsDispatchThread()
         require(line in 0 until editor.document.lineCount) { "Invalid source anchor line" }
-        val (_, preview) = editors(editor)
+        val preview = editors(editor).second
         val panel = checkNotNull(previewPanel(preview)) {
             "Bundled Markdown Preview panel is not attached"
         } as? JBCefBrowser ?: error(
@@ -1458,7 +1459,7 @@ internal object NativeDifferentialPreviewE2EBridge {
         require(sourceOffset in 0 until editor.document.textLength) {
             "Invalid exact source offset"
         }
-        val (_, preview) = editors(editor)
+        val preview = editors(editor).second
         val panel = checkNotNull(previewPanel(preview)) {
             "Bundled Markdown Preview panel is not attached"
         } as? JBCefBrowser ?: error(
@@ -1514,7 +1515,7 @@ internal object NativeDifferentialPreviewE2EBridge {
     fun reResolveReferenceAtPlatformLineEnd(editor: Editor, line: Int): String {
         ApplicationManager.getApplication().assertIsDispatchThread()
         require(line in 0 until editor.document.lineCount) { "Invalid source coordinate line" }
-        val (_, preview) = editors(editor)
+        val preview = editors(editor).second
         val panel = checkNotNull(previewPanel(preview)) {
             "Bundled Markdown Preview panel is not attached"
         } as? JBCefBrowser ?: error(
@@ -1541,20 +1542,20 @@ internal object NativeDifferentialPreviewE2EBridge {
 
     fun referenceShowing(editor: Editor): Boolean {
         ApplicationManager.getApplication().assertIsDispatchThread()
-        val (_, preview) = editors(editor)
+        val preview = editors(editor).second
         val component = preview.component
         return component.isShowing && component.width > 100 && component.height > 100
     }
 
     fun referencePanelAttached(editor: Editor): Boolean {
         ApplicationManager.getApplication().assertIsDispatchThread()
-        val (_, preview) = editors(editor)
+        val preview = editors(editor).second
         return previewPanel(preview) != null
     }
 
     fun referencePanelShowing(editor: Editor): Boolean {
         ApplicationManager.getApplication().assertIsDispatchThread()
-        val (_, preview) = editors(editor)
+        val preview = editors(editor).second
         val panel = previewPanel(preview) ?: return false
         val panelComponent = panel.javaClass.methods
             .firstOrNull { it.name == "getComponent" && it.parameterCount == 0 }
@@ -1597,7 +1598,7 @@ internal object NativeDifferentialPreviewE2EBridge {
      */
     fun referenceBrowserIdentity(editor: Editor): String {
         ApplicationManager.getApplication().assertIsDispatchThread()
-        val (_, preview) = editors(editor)
+        val preview = editors(editor).second
         val panel = checkNotNull(previewPanel(preview)) {
             "Bundled Markdown Preview has no active browser panel"
         }
@@ -1630,7 +1631,7 @@ internal object NativeDifferentialPreviewE2EBridge {
     fun installReferenceLoadTrace(editor: Editor, traceFile: String) {
         ApplicationManager.getApplication().assertIsDispatchThread()
         check(referenceLoadTrace == null) { "Previous bundled Preview load trace was not removed" }
-        val (_, preview) = editors(editor)
+        val preview = editors(editor).second
         val panel = checkNotNull(previewPanel(preview)) {
             "Bundled Preview was not attached for load trace"
         }
@@ -1715,7 +1716,7 @@ internal object NativeDifferentialPreviewE2EBridge {
      */
     fun requestReferenceRenderedTextProbe(editor: Editor, probePath: String) {
         ApplicationManager.getApplication().assertIsDispatchThread()
-        val (_, preview) = editors(editor)
+        val preview = editors(editor).second
         val panel = checkNotNull(previewPanel(preview)) { "No bundled Preview for DOM text probe" }
         val browser = panel as? JBCefBrowser
             ?: error("Bundled Markdown panel is not JBCefBrowser: " + panel.javaClass.name)
@@ -1775,7 +1776,9 @@ internal object NativeDifferentialPreviewE2EBridge {
 
     fun previewLifecycleEvidence(editor: Editor): String {
         ApplicationManager.getApplication().assertIsDispatchThread()
-        val (selected, preview) = editors(editor)
+        val selectedAndPreview = editors(editor)
+        val selected = selectedAndPreview.first
+        val preview = selectedAndPreview.second
         val panel = previewPanel(preview)
         val panelComponent = panel?.javaClass?.methods
             ?.firstOrNull { it.name == "getComponent" && it.parameterCount == 0 }
@@ -1823,7 +1826,9 @@ internal object NativeDifferentialPreviewE2EBridge {
      */
     fun prepareReferenceSplitAtOpen(editor: Editor): String {
         ApplicationManager.getApplication().assertIsDispatchThread()
-        val (selected, preview) = editors(editor)
+        val selectedAndPreview = editors(editor)
+        val selected = selectedAndPreview.first
+        val preview = selectedAndPreview.second
         selectReferenceEditor(editor, selected)
         check(!previewDisposed(preview)) { "New bundled Markdown Preview is already disposed" }
         val before = checkNotNull(selected.getLayout()) { "Bundled Preview layout is null at open" }
@@ -1851,19 +1856,17 @@ internal object NativeDifferentialPreviewE2EBridge {
     }
     fun replaceReferenceDocumentText(editor: Editor, text: String): Long {
         ApplicationManager.getApplication().assertIsDispatchThread()
-        return WriteIntentReadAction.compute<Long> {
-            val file = fileFor(editor)
-            require(file.name == "__markflow_bundled_reference__.md") {
-                "Differential document swap is restricted to __markflow_bundled_reference__.md: " +
-                    file.name
-            }
-            val project = requireNotNull(editor.project) {
-                "Differential reference editor has no project"
-            }
-            val normalized = text.replace("\r\n", "\n").replace('\r', '\n')
-            WriteCommandAction.runWriteCommandAction(project) {
-                editor.document.setText(normalized)
-            }
+        val file = fileFor(editor)
+        require(file.name == "__markflow_bundled_reference__.md") {
+            "Differential document swap is restricted to __markflow_bundled_reference__.md: " +
+                file.name
+        }
+        val project = requireNotNull(editor.project) {
+            "Differential reference editor has no project"
+        }
+        val normalized = text.replace("\r\n", "\n").replace('\r', '\n')
+        return WriteCommandAction.writeCommandAction(project).compute<Long, RuntimeException> {
+            editor.document.setText(normalized)
             PsiDocumentManager.getInstance(project).commitDocument(editor.document)
             FileDocumentManager.getInstance().saveDocument(editor.document)
             editor.document.modificationStamp
@@ -1876,7 +1879,7 @@ internal object NativeDifferentialPreviewE2EBridge {
             "Differential preview reload is restricted to __markflow_bundled_reference__.md: " +
                 file.name
         }
-        val (_, preview) = editors(editor)
+        val preview = editors(editor).second
         val panel = checkNotNull(previewPanel(preview)) {
             "Bundled Markdown Preview panel is not attached"
         }
@@ -1958,7 +1961,9 @@ internal object NativeDifferentialPreviewE2EBridge {
 
     fun restoreNative(editor: Editor) {
         ApplicationManager.getApplication().assertIsDispatchThread()
-        val (selected, preview) = editors(editor)
+        val selectedAndPreview = editors(editor)
+        val selected = selectedAndPreview.first
+        val preview = selectedAndPreview.second
         // Stop diagnostic load listeners before the genuine JCEF disposal path.
         // Do not retain one per iteration on a shared client.
         referenceLoadTrace?.let { loadTrace ->
@@ -2009,7 +2014,7 @@ internal object NativeDifferentialPreviewE2EBridge {
 
     fun completeNativeRestore(editor: Editor): Boolean {
         ApplicationManager.getApplication().assertIsDispatchThread()
-        val (_, preview) = editors(editor)
+        val preview = editors(editor).second
         if (previewPanel(preview) != null) return false
         selectOwnedEditor(editor)
         return nativeShowing(editor)

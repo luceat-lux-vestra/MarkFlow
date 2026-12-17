@@ -21,7 +21,9 @@ fun main(args: Array<String>) {
     val projectRoot = Path.of("").toAbsolutePath().normalize()
     val target = starterTestCase(platformVersion, projectRoot)
 
-    val (resolvedBuild, installedIde) = TestContainer.resolveIDE(target.ideInfo)
+    val resolvedBuildAndInstalledIde = TestContainer.resolveIDE(target.ideInfo)
+    val resolvedBuild = resolvedBuildAndInstalledIde.first
+    val installedIde = resolvedBuildAndInstalledIde.second
     require(resolvedBuild == installedIde.build) {
         "Starter installer build identity mismatch: resolved=" + resolvedBuild +
             " installed=" + installedIde.build
