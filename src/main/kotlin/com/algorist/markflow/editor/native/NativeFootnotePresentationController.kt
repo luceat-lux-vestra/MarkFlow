@@ -2,6 +2,7 @@ package com.algorist.markflow.editor.native
 
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.editor.CustomFoldRegion
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.EditorCustomElementRenderer
 import com.intellij.openapi.editor.FoldRegion
@@ -157,7 +158,7 @@ internal class NativeFootnotePresentationController(
             accessibilityFallbacks += currentModels.size
             return
         }
-        var foreignFolds: List<FoldRegion>? = null
+        var foreignFolds: ForeignFoldIndex? = null
         val getForeignFolds = { foreignFolds ?: snapshotForeignFolds().also { foreignFolds = it } }
         currentModels.filterNot(::isActive).forEach { model ->
             installIfCurrent(plan.identity, model, getForeignFolds)
@@ -173,7 +174,7 @@ internal class NativeFootnotePresentationController(
             return
         }
 
-        var foreignFolds: List<FoldRegion>? = null
+        var foreignFolds: ForeignFoldIndex? = null
         val getForeignFolds = { foreignFolds ?: snapshotForeignFolds().also { foreignFolds = it } }
         currentModels.forEach { model ->
             val key = FootnoteKey.of(model)
@@ -226,7 +227,7 @@ internal class NativeFootnotePresentationController(
     private fun installIfCurrent(
         identity: ProjectionSourceIdentity,
         model: NativeFootnotePresentationModel,
-        foreignFolds: () -> List<FoldRegion>,
+        foreignFolds: () -> ForeignFoldIndex,
     ) {
         if (!isCurrent(identity) || isActive(model)) return
         val key = FootnoteKey.of(model)
@@ -243,9 +244,9 @@ internal class NativeFootnotePresentationController(
         identity: ProjectionSourceIdentity,
         key: FootnoteKey,
         model: NativeFootnotePresentationModel.Reference,
-        foreignFolds: List<FoldRegion>,
+        foreignFolds: ForeignFoldIndex,
     ) {
-        if (!isCurrent(identity) || hasForeignFoldOverlap(model.sourceRange, foreignFolds)) return
+        if (!isCurrent(identity) || foreignFolds.hasBlockingOverlap(model.sourceRange)) return
         val sourceBefore = editor.document.immutableCharSequence.toString()
         val stampBefore = editor.document.modificationStamp
 
@@ -276,11 +277,11 @@ internal class NativeFootnotePresentationController(
         identity: ProjectionSourceIdentity,
         key: FootnoteKey,
         model: NativeFootnotePresentationModel.Definition,
-        foreignFolds: List<FoldRegion>,
+        foreignFolds: ForeignFoldIndex,
     ) {
         if (!isCurrent(identity)) return
         val prefixRange = ProjectionRange(model.sourceRange.startOffset, model.bodyRange.startOffset)
-        if (hasForeignFoldOverlap(prefixRange, foreignFolds)) return
+        if (foreignFolds.hasBlockingOverlap(prefixRange)) return
 
         val sourceBefore = editor.document.immutableCharSequence.toString()
         val stampBefore = editor.document.modificationStamp
@@ -333,23 +334,91 @@ internal class NativeFootnotePresentationController(
         return fold
     }
 
-    private fun snapshotForeignFolds(): List<FoldRegion> {
+    private fun snapshotForeignFolds(): ForeignFoldIndex {
         val ownedFolds = owned.values.mapTo(HashSet()) { it.fold }
-        return editor.foldingModel.allFoldRegions
-            .filter { fold -> fold.isValid && fold !in ownedFolds }
-            .sortedBy(FoldRegion::getStartOffset)
+        val blockingRaw = mutableListOf<ProjectionRange>()
+        val expandedExact = HashSet<ProjectionRange>()
+        val expandedStartsList = mutableListOf<Int>()
+        val expandedEndsList = mutableListOf<Int>()
+
+        editor.foldingModel.allFoldRegions.forEach { fold ->
+            if (!fold.isValid || fold in ownedFolds) return@forEach
+            val start = fold.startOffset
+            val end = fold.endOffset
+            if (end <= start) return@forEach
+            val range = ProjectionRange(start, end)
+            if (fold.isExpanded && fold !is CustomFoldRegion) {
+                expandedExact += range
+                expandedStartsList += start
+                expandedEndsList += end
+            } else {
+                blockingRaw += range
+            }
+        }
+
+        blockingRaw.sortBy(ProjectionRange::startOffset)
+        val mergedBlocking = mutableListOf<ProjectionRange>()
+        blockingRaw.forEach { range ->
+            val previous = mergedBlocking.lastOrNull()
+            if (previous != null && range.startOffset <= previous.endOffset) {
+                if (range.endOffset > previous.endOffset) {
+                    mergedBlocking[mergedBlocking.lastIndex] = ProjectionRange(previous.startOffset, range.endOffset)
+                }
+            } else {
+                mergedBlocking += range
+            }
+        }
+
+        expandedStartsList.sort()
+        expandedEndsList.sort()
+        return ForeignFoldIndex(
+            blockingIntervals = mergedBlocking,
+            expandedExactRanges = expandedExact,
+            expandedStarts = expandedStartsList.toIntArray(),
+            expandedEnds = expandedEndsList.toIntArray(),
+        )
     }
 
-    private fun hasForeignFoldOverlap(
-        range: ProjectionRange,
-        foreignFolds: List<FoldRegion>,
-    ): Boolean {
-        for (fold in foreignFolds) {
-            if (!fold.isValid) continue
-            if (fold.startOffset >= range.endOffset) break
-            if (fold.endOffset > range.startOffset) return true
+    private class ForeignFoldIndex(
+        private val blockingIntervals: List<ProjectionRange>,
+        private val expandedExactRanges: Set<ProjectionRange>,
+        private val expandedStarts: IntArray,
+        private val expandedEnds: IntArray,
+    ) {
+        fun hasBlockingOverlap(range: ProjectionRange): Boolean {
+            if (overlapsBlockingInterval(range)) return true
+            if (range in expandedExactRanges) return true
+            return hasStrictlyInteriorPoint(expandedStarts, range.startOffset, range.endOffset) ||
+                hasStrictlyInteriorPoint(expandedEnds, range.startOffset, range.endOffset)
         }
-        return false
+
+        private fun overlapsBlockingInterval(range: ProjectionRange): Boolean {
+            if (blockingIntervals.isEmpty()) return false
+            var lo = 0
+            var hi = blockingIntervals.lastIndex
+            var candidate = -1
+            while (lo <= hi) {
+                val mid = (lo + hi) ushr 1
+                if (blockingIntervals[mid].startOffset < range.endOffset) {
+                    candidate = mid
+                    lo = mid + 1
+                } else {
+                    hi = mid - 1
+                }
+            }
+            return candidate >= 0 && blockingIntervals[candidate].endOffset > range.startOffset
+        }
+
+        private fun hasStrictlyInteriorPoint(sorted: IntArray, startExclusive: Int, endExclusive: Int): Boolean {
+            if (sorted.isEmpty() || endExclusive - startExclusive <= 1) return false
+            var lo = 0
+            var hi = sorted.size
+            while (lo < hi) {
+                val mid = (lo + hi) ushr 1
+                if (sorted[mid] <= startExclusive) lo = mid + 1 else hi = mid
+            }
+            return lo < sorted.size && sorted[lo] < endExclusive
+        }
     }
 
     private fun isFullyPresented(presentation: OwnedFootnotePresentation): Boolean =

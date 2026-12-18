@@ -19,7 +19,9 @@ class ManualExamplesDerivedProjectionTest : BasePlatformTestCase() {
             NativeProjectionKind.STRONG,
             NativeProjectionKind.STRIKETHROUGH,
             NativeProjectionKind.LINK,
+            NativeProjectionKind.FOOTNOTE_REFERENCE,
             NativeProjectionKind.REFERENCE_DEFINITION,
+            NativeProjectionKind.FOOTNOTE_DEFINITION,
             NativeProjectionKind.UNORDERED_LIST,
             NativeProjectionKind.ORDERED_LIST,
             NativeProjectionKind.LIST_ITEM,
@@ -46,7 +48,7 @@ class ManualExamplesDerivedProjectionTest : BasePlatformTestCase() {
             "~~~~text",
             "escaped \\| pipe",
             "- [x] Completed task",
-            "Footnote-like syntax",
+            "[^manual-note]: Footnote definition text.",
         ).forEach { marker ->
             assertTrue("markdown manual example lost representative marker: $marker", source.contains(marker))
         }
