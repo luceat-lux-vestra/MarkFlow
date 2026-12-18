@@ -131,6 +131,10 @@ val fenced = true
 | Name | Value |
 | --- | --- |
 | alpha | beta |
+
+Footnote reference.[^probe-note]
+
+[^probe-note]: Probe footnote.
 """
                     val representativePlan = NativeMarkdownProjectionPlanner.plan(
                         ProjectionSnapshot(
