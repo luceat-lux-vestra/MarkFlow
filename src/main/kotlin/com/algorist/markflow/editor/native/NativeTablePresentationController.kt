@@ -20,6 +20,7 @@ import java.awt.Graphics
 import java.awt.Graphics2D
 import java.awt.Rectangle
 import java.awt.event.MouseEvent
+import java.awt.font.FontRenderContext
 import java.beans.PropertyChangeListener
 import java.util.LinkedHashMap
 import kotlin.math.max
@@ -612,6 +613,8 @@ internal class NativeTableInlayRenderer(
         get() = model.firstContentOffset
 
     private val layoutPolicy = NativePresentationLayoutPolicy(editor)
+    private var cachedPreferredKey: PreferredWidthCacheKey? = null
+    private var cachedPreferredWidths: List<Int>? = null
 
     override fun calcWidthInPixels(inlay: Inlay<*>): Int {
         val chrome = layoutPolicy.tableChrome()
@@ -679,7 +682,27 @@ internal class NativeTableInlayRenderer(
         chrome: NativeTableChrome = layoutPolicy.tableChrome(),
         measuredGridWidth: Int? = null,
     ): List<Int> {
-        val normalFont = editor.contentComponent.font
+        val preferred = preferredColumnWidths(chrome)
+        val available = measuredGridWidth ?: layoutPolicy.availableContentWidth(chrome.viewportInset) {
+            chrome.gridWidth(preferred)
+        }
+        return chrome.fitColumns(preferred, available)
+    }
+
+    private fun preferredColumnWidths(chrome: NativeTableChrome): List<Int> {
+        val component = editor.contentComponent
+        val normalFont = component.font
+        val key = PreferredWidthCacheKey(
+            font = normalFont,
+            fontRenderContext = component.getFontMetrics(normalFont).fontRenderContext,
+            minimumColumnWidth = chrome.minimumColumnWidth,
+            maximumColumnWidth = chrome.maximumColumnWidth,
+            cellPadding = chrome.cellPadding,
+        )
+        val cached = cachedPreferredWidths
+        if (cached != null && cachedPreferredKey == key) {
+            return cached
+        }
         val boldFont = normalFont.deriveFont(Font.BOLD)
         val columns = (model.rows.maxOfOrNull { it.cells.size } ?: 1).coerceAtLeast(1)
         val preferred = MutableList(columns) { chrome.minimumColumnWidth }
@@ -690,11 +713,19 @@ internal class NativeTableInlayRenderer(
                 preferred[index] = max(preferred[index], min(chrome.maximumColumnWidth, desired))
             }
         }
-        val available = measuredGridWidth ?: layoutPolicy.availableContentWidth(chrome.viewportInset) {
-            chrome.gridWidth(preferred)
-        }
-        return chrome.fitColumns(preferred, available)
+        val result = preferred.toList()
+        cachedPreferredKey = key
+        cachedPreferredWidths = result
+        return result
     }
+
+    private data class PreferredWidthCacheKey(
+        val font: Font,
+        val fontRenderContext: FontRenderContext,
+        val minimumColumnWidth: Int,
+        val maximumColumnWidth: Int,
+        val cellPadding: Int,
+    )
 
     private fun runsWidth(runs: List<NativeTableTextRun>, baseFont: Font): Int =
         runs.sumOf { run ->

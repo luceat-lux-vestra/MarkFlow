@@ -124,7 +124,8 @@ internal data class NativeTableChrome(
 /**
  * Shrink only the flexible space above the readability floor. If the viewport cannot hold
  * all floors, the grid deliberately overflows horizontally; its inlay reports that full width.
- * Cumulative integer allocation distributes rounding without exceeding the available budget.
+ * Monotonic highest-averages (D'Hondt) integer allocation distributes rounding without exceeding
+ * the available budget or shrinking any column as the viewport widens.
  */
 internal fun fitNativeTableColumns(
     preferredWidths: List<Int>,
@@ -137,17 +138,31 @@ internal fun fitNativeTableColumns(
     if (total <= availableWidth) return preferredWidths
     val floorTotal = minimumColumnWidth.toLong() * preferredWidths.size
     if (floorTotal >= availableWidth) return List(preferredWidths.size) { minimumColumnWidth }
+    val demands = LongArray(preferredWidths.size) { index ->
+        preferredWidths[index].toLong() - minimumColumnWidth
+    }
     val flexible = total - floorTotal
     val budget = availableWidth - floorTotal
-    var cumulative = 0L
-    var allocated = 0L
-    return preferredWidths.map { preferred ->
-        cumulative += preferred - minimumColumnWidth
-        val nextAllocated = cumulative * budget / flexible
-        val width = minimumColumnWidth + (nextAllocated - allocated).toInt()
-        allocated = nextAllocated
-        width
+    val allocated = LongArray(demands.size) { index -> demands[index] * budget / flexible }
+    var remaining = budget - allocated.sum()
+    while (remaining > 0L) {
+        var bestIndex = -1
+        for (index in demands.indices) {
+            val demand = demands[index]
+            val current = allocated[index]
+            if (current >= demand) continue
+            if (
+                bestIndex == -1 ||
+                demand * (allocated[bestIndex] + 1L) > demands[bestIndex] * (current + 1L)
+            ) {
+                bestIndex = index
+            }
+        }
+        if (bestIndex == -1) break
+        allocated[bestIndex]++
+        remaining--
     }
+    return List(preferredWidths.size) { index -> minimumColumnWidth + allocated[index].toInt() }
 }
 
 internal fun resolveNativePresentationWidth(
