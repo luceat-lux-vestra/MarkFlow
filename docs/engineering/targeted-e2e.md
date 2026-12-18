@@ -41,7 +41,7 @@ corpus cases intentionally remain `NOT_EXECUTED`.
 ## One Starter E2E suite, shard, or visual job
 
 ```bash
-gh workflow run starter-driver-e2e.yml -R "$REPO" \
+gh workflow run starter-driver-e2e-dispatch.yml -R "$REPO" \
   --ref "$BRANCH" -f mode=targeted -f target_sha="$SHA" \
   -f target_shard=derived-content \
   -f target_suite=com.algorist.markflow.e2e.MarkFlowStarterDifferentialManifestTest \
@@ -55,6 +55,47 @@ The only valid case-specific combination is
 `MarkFlowStarterDifferentialManifestTest` suite. Other allowed shards are
 `canonical`, `core-editing`, `ordinary-markdown`, `lifecycle` and
 `visual`. The visual option runs visual acceptance alone.
+The independent no-JCEF `MarkFlowStarterHeadingRobotTest` now belongs to
+`core-editing` (its retained evidence is under `core-editing/heading-robot`);
+select that shard for the OS-click proof. The `derived-content` shard retains
+both JCEF-enabled suites and the bounded Manifest phase ledger
+(`manifest-progress.tsv`). Full mode runs each canonical proof once.
+The `ordinary-markdown` shard runs `MarkFlowStarterSharedOrdinaryMarkdownTest`:
+one no-JCEF IDE session with four distinct fixture projects (hard line break,
+list indent, table and task list). The existing individual test classes remain
+explicitly allowlisted for isolated `target_suite` diagnostics; they are not
+added to the full CI matrix. The shared result must record all four claims,
+exact source/package identity, one launch request, three project switches and
+successful session return; no partial cohort can satisfy the required shard.
+The shared process has an explicit 12-minute limit (the existing bounded
+Manifest budget), within the unchanged 24-minute Gradle and 40-minute shard
+limits. Individual isolated diagnostics retain the 10-minute Starter default.
+The diagnostics gate independently requires one actual Starter IDE process
+start and matching normal exit from JUnit stdout, plus the same PID between
+IDEA's startup and shutdown markers in the fresh cohort log directory
+(including numbered rotations). A launch-request counter alone is not proof.
+For a local run, select the shared class or one individual diagnostic class
+with `--tests` rather than running both.
+
+The `core-editing` shard runs `MarkFlowStarterSharedCoreSmokeTest` (three original
+Smoke proofs: thematic break, production persistence and reference definition,
+one IDE across distinct fixture projects) and the independent
+`MarkFlowStarterHeadingRobotTest`. Shared Core restores the exact UI theme ID using the original descriptor,
+closes the retained Editor and checks the sole project path at each boundary;
+clipboard/caret/column-mode cleanup and external reload remain in their proofs.
+Each next fixture opens in a new frame in the same IDE process. The SDK invokes
+the platform CloseProject action on the exact previous frame (not the currently
+focused window); the action owns its required write-intent lock. The existing
+bounded project transition waits for disposal and the sole successor project
+before its proof. No application-wide project-opening preference is written.
+The result requires exact source/package identity, ordered three claims, two
+project switches, successful session return, a matching real Starter launcher
+PID and native IDEA startup/shutdown. The Heading Robot has its own verified
+process and log directory. The original `MarkFlowStarterSmokeTest` is available
+only through explicit isolated `target_suite` diagnostics (three independent
+launches, or select one original JUnit method locally with `--tests`). Shared
+Core uses the same bounded 12-minute process limit as shared Ordinary; the
+independent diagnostic and Heading limits are unchanged.
 
 The separately named `Targeted E2E Diagnostic Gate` verifies the chosen
 shard/visual result. It must never be treated as the required
@@ -94,7 +135,7 @@ requirements (#348/#309) remain independent.
 - The scheduled full differential workflow remains full-corpus only.
 - A failure or missing source-bound result cannot be reclassified as accepted.
 - Workflow topology edits require hardening/actionlint checks and the normal
-  fail-closed exact-HEAD PR CI before merge.
+  applicable native PR CI before merge.
 
 ## Reuse a plugin ZIP between targeted runs of one exact HEAD
 

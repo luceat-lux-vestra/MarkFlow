@@ -4,7 +4,7 @@
   "version": "0.0.0",
   "type": "module",
   "engines": {
-    "node": ">=26 <27"
+    "node": ">=26"
   },
   "scripts": {
     "build": "tsc && vite build --config vite.derived-renderer.config.ts",
@@ -12,13 +12,13 @@
     "test:dependency-contract": "node --test tests/renderer-dependency-contract.test.mjs"
   },
   "devDependencies": {
-    "@types/node": "^26.6.6",
+    "@types/node": "^26.6.11",
     "typescript": "~7.0.2",
-    "vite": "^8.3.6"
+    "vite": "^8.4.1"
   },
   "dependencies": {
     "katex": "^0.19.1",
-    "mermaid": "12.3.0"
+    "mermaid": "12.4.1"
   },
   "overrides": {
     "mermaid": {

@@ -2,12 +2,20 @@ import org.jetbrains.changelog.Changelog
 import org.jetbrains.changelog.markdownToHTML
 import org.jetbrains.intellij.platform.gradle.IntelliJPlatformType
 import org.jetbrains.intellij.platform.gradle.TestFrameworkType
+import org.jetbrains.intellij.platform.gradle.tasks.PrepareSandboxTask
+import java.util.zip.ZipFile
+import java.io.InputStream
 import org.gradle.api.tasks.Sync
+import org.gradle.api.tasks.compile.JavaCompile
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import java.io.DataInputStream
 import org.gradle.api.tasks.testing.Test
 import org.gradle.api.tasks.bundling.Zip
 import org.gradle.language.jvm.tasks.ProcessResources
 import org.gradle.process.JavaForkOptions
 import java.security.MessageDigest
+import groovy.json.JsonSlurper
+import java.net.URI
 
 import org.apache.tools.ant.taskdefs.condition.Os
 import java.io.File
@@ -17,7 +25,6 @@ plugins {
     alias(libs.plugins.kotlin) // Kotlin support.
     alias(libs.plugins.intelliJPlatform) // IntelliJ Platform plugin support.
     alias(libs.plugins.changelog) // Changelog automation.
-    alias(libs.plugins.qodana) // Qodana static analysis.
     alias(libs.plugins.kover) // Code coverage reporting.
 }
 
@@ -26,10 +33,43 @@ group = providers.gradleProperty("pluginGroup").get()
 val resolvedPluginVersion = providers.gradleProperty("buildVersion").orElse("0.0.0-dev")
 version = resolvedPluginVersion.get()
 
-val rendererNodeVersion = providers.fileContents(layout.projectDirectory.file(".nvmrc")).asText.get().trim()
-if (!Regex("""26\.\d+\.\d+""").matches(rendererNodeVersion)) {
-    throw GradleException(".nvmrc must pin an exact Node 26.x.y version; found '$rendererNodeVersion'")
+// Shared PR packaging must use the same effective Gradle platform as
+// canonical Build. Check Gradle's resolved property, including its normal
+// precedence rules, before any packaging work; never override it for PRs.
+val resolvedPlatformVersion = providers.gradleProperty("platformVersion")
+providers.environmentVariable("MARKFLOW_EXPECTED_CANONICAL_PLATFORM").orNull?.let { expected ->
+    val actual = resolvedPlatformVersion.orNull
+    check(expected.isNotBlank() && actual == expected) {
+        "Shared package platform differs from canonical Build default: expected=$expected actual=$actual"
+    }
+    logger.lifecycle("Verified canonical package platform: $actual")
 }
+
+// .nvmrc is the standard nvm newest-LTS selector. Resolve the official release
+// index once per Gradle invocation, then provision only that immutable version.
+// Explicit offline reproduction may select an exact previously resolved LTS.
+val rendererNodeSelector = providers.fileContents(layout.projectDirectory.file(".nvmrc")).asText.get().trim()
+check(rendererNodeSelector == "lts/*") { "Renderer Node must follow newest LTS" }
+val rendererNodeVersion = providers.gradleProperty("rendererNodeVersion").orNull?.also {
+    check(gradle.startParameter.isOffline && Regex("""\d+\.\d+\.\d+""").matches(it)) {
+        "Explicit rendererNodeVersion is reserved for exact offline reproduction"
+    }
+} ?: run {
+    check(!gradle.startParameter.isOffline) { "Offline renderer build requires -PrendererNodeVersion=<previously resolved version>" }
+    val connection = URI("https://nodejs.org/dist/index.json").toURL().openConnection().apply {
+        connectTimeout = 15000
+        readTimeout = 15000
+    }
+    val releases = connection.getInputStream().use { JsonSlurper().parse(it) as List<*> }
+    releases.asSequence().filterIsInstance<Map<*, *>>()
+        .filter { it["lts"] is String && (it["lts"] as String).isNotBlank() }
+        .mapNotNull { (it["version"] as? String)?.removePrefix("v") }
+        .filter { Regex("""\d+\.\d+\.\d+""").matches(it) }
+        .maxWithOrNull(compareBy<String>({ it.substringBefore('.').toInt() },
+            { it.substringAfter('.').substringBefore('.').toInt() }, { it.substringAfterLast('.').toInt() }))
+        ?: throw GradleException("Official Node release index contains no LTS release")
+}
+logger.lifecycle("Renderer Node resolved: $rendererNodeVersion ($rendererNodeSelector)")
 val rendererNodeOs = when {
     Os.isFamily(Os.FAMILY_MAC) -> "darwin"
     Os.isFamily(Os.FAMILY_WINDOWS) -> "win"
@@ -49,15 +89,62 @@ val rendererNodeDistribution = configurations.create("rendererNodeDistribution")
     isCanBeResolved = true
 }
 
-// Set the JVM language level used to build the project.
-kotlin {
-    jvmToolchain(25)
+// The build JDK follows the selected CI LTS (the Gradle daemon runs on it).
+// The plugin bytecode/API target is independently constrained by the oldest
+// supported IntelliJ Platform, not by the newest JDK installed on a runner.
+val pluginJavaRelease = providers.gradleProperty("pluginJavaRelease").map(String::toInt).get()
+val actualBuildJava = JavaVersion.current().majorVersion.toInt()
+val resolvedBuildJava = providers.environmentVariable("JAVA_LTS_MAJOR").orNull?.toInt() ?: actualBuildJava
+check(actualBuildJava == resolvedBuildJava && resolvedBuildJava >= pluginJavaRelease) {
+    "Gradle JVM $actualBuildJava does not satisfy selected build JDK $resolvedBuildJava and plugin target $pluginJavaRelease"
 }
+logger.lifecycle("Java build JDK: $resolvedBuildJava; IntelliJ plugin target: $pluginJavaRelease")
+kotlin {
+    jvmToolchain(resolvedBuildJava)
+    compilerOptions {
+        jvmTarget.set(JvmTarget.fromTarget(pluginJavaRelease.toString()))
+        freeCompilerArgs.add("-Xjdk-release=$pluginJavaRelease")
+    }
+}
+tasks.withType<JavaCompile>().configureEach {
+    sourceCompatibility = pluginJavaRelease.toString()
+    targetCompatibility = pluginJavaRelease.toString()
+    options.release.set(pluginJavaRelease)
+}
+
+// Check real compiler output independently of compiler configuration.
+val verifyPluginBytecodeTarget = tasks.register("verifyPluginBytecodeTarget") {
+    group = "verification"
+    description = "Reject main plugin class files newer than the supported IDE JVM"
+    dependsOn(tasks.named("classes"))
+    val classes = sourceSets.named("main").map { it.output.classesDirs }
+    inputs.files(classes)
+    inputs.property("pluginJavaRelease", pluginJavaRelease)
+    doLast {
+        val classFiles = classes.get().asFileTree.matching { include("**/*.class") }.files
+        check(classFiles.isNotEmpty()) { "No main plugin class files to verify" }
+        val maximumMajor = pluginJavaRelease + 44
+        classFiles.forEach { file ->
+            DataInputStream(file.inputStream().buffered()).use { input ->
+                check(input.readInt() == 0xCAFEBABE.toInt()) { "Invalid JVM class file: $file" }
+                val minor = input.readUnsignedShort()
+                val major = input.readUnsignedShort()
+                check(major <= maximumMajor && minor != 65535) {
+                    "Class $file requires unsupported JVM class version $major.$minor (max $maximumMajor)"
+                }
+            }
+        }
+        logger.lifecycle("Verified ${classFiles.size} main plugin classes for JVM target $pluginJavaRelease")
+    }
+}
+tasks.named("buildPlugin").configure { dependsOn(verifyPluginBytecodeTarget) }
 
 // Research #375: in the exact-archive Starter CI consumer only, compile E2E tests
 // against the installed plugin binary, not a second build of the product source.
 // Default local/ordinary Gradle builds retain their original source-set graph.
 val starterPackagedPlugin = providers.gradleProperty("starterPackagedPlugin").orNull == "true"
+val nativePackagedPlugin = providers.gradleProperty("nativePackagedPlugin").orNull == "true"
+check(!(starterPackagedPlugin && nativePackagedPlugin)) { "Packaged Starter and Native modes are exclusive" }
 val starterPackageZip = layout.buildDirectory.file("e2e-package/plugin.zip")
 val starterExtractDir = layout.buildDirectory.dir("e2e-package/compiled-plugin")
 val starterCompiledJar = starterExtractDir.map { it.file("MarkFlow/lib/MarkFlow-0.0.0-dev.jar") }
@@ -160,7 +247,7 @@ dependencies {
 
     // Configure IntelliJ platform and plugin dependencies.
     intellijPlatform {
-        intellijIdea(providers.gradleProperty("platformVersion"))
+        intellijIdea(resolvedPlatformVersion)
 
         // Bundled IntelliJ plugins from `gradle.properties`.
         bundledPlugins(providers.gradleProperty("platformBundledPlugins").map { it.split(',') })
@@ -174,6 +261,54 @@ dependencies {
         testFramework(TestFrameworkType.Platform)
         testFramework(TestFrameworkType.Starter, configurationName = "integrationTestImplementation")
     }
+}
+
+// Warm the external Starter classpaths without compiling tests or launching an IDE.
+// Resolve the actual artifacts (not just a dependency graph report) in the execution phase.
+val resolveStarterDependencies = tasks.register("resolveStarterDependencies") {
+    group = "verification"
+    description = "Resolve external Starter compile and runtime dependency artifacts"
+    val integrationTest = sourceSets.getByName("integrationTest")
+    val classpaths = listOf(
+        configurations.named(integrationTest.compileClasspathConfigurationName),
+        configurations.named(integrationTest.runtimeClasspathConfigurationName),
+    )
+    doLast {
+        classpaths.forEach { provider ->
+            val configuration = provider.get()
+            val start = System.nanoTime()
+            val artifacts = configuration.files
+            check(artifacts.isNotEmpty() && artifacts.all { it.exists() }) {
+                "Incomplete Starter dependency artifacts: ${configuration.name}"
+            }
+            logger.lifecycle(
+                "MARKFLOW_STARTER_DEPENDENCIES configuration=${configuration.name} " +
+                    "artifacts=${artifacts.size} elapsed_ms=${(System.nanoTime() - start) / 1_000_000}",
+            )
+        }
+    }
+}
+
+val starterWorkerJvmArgs = listOf("--add-exports=java.base/sun.nio.fs=ALL-UNNAMED")
+val starterIdeMetadata = layout.buildDirectory.file("starter-ide/installed-ide.properties")
+tasks.register<JavaExec>("provisionStarterIde") {
+    group = "verification"
+    description = "Resolve the exact Starter IDE and record its canonical executable before launch"
+
+    val integrationTestSourceSet = sourceSets.getByName("integrationTest")
+    // Exercise the same artifact-resolution task in the existing read-only PR provisioning path.
+    dependsOn(resolveStarterDependencies, integrationTestSourceSet.classesTaskName)
+    classpath = integrationTestSourceSet.runtimeClasspath
+    jvmArgs(starterWorkerJvmArgs)
+    mainClass.set("com.algorist.markflow.e2e.StarterIdeProvisionerKt")
+    args(
+        providers.gradleProperty("platformVersion").get(),
+        starterIdeMetadata.get().asFile.absolutePath,
+    )
+
+    // The metadata is a security handoff, not a build cache artifact. Resolve Starter on every
+    // invocation so a stale file can never outlive the actual installed IDE cache.
+    outputs.upToDateWhen { false }
 }
 
 // Configure IntelliJ Platform plugin metadata and publishing settings.
@@ -251,8 +386,13 @@ tasks.named<Test>("test") {
     systemProperty("ide.browser.jcef.testMode.enabled", "true")
 }
 
+val isFastCi = providers.gradleProperty("fastCi").orNull == "true"
+
 // Configure Kover coverage reporting.
 kover {
+    if (isFastCi) {
+        disable()
+    }
     currentProject {
         instrumentation {
             // Starter/Driver is an explicit real-IDE acceptance gate. Keep Kover's onCheck report
@@ -263,7 +403,7 @@ kover {
     reports {
         total {
             xml {
-                onCheck = true
+                onCheck = !isFastCi
             }
         }
     }
@@ -315,7 +455,7 @@ val nativeHostResourcesProbeProjectDir = layout.buildDirectory.dir("native-host-
 
 val provisionRendererNode = tasks.register<Sync>("provisionRendererNode") {
     group = "build setup"
-    description = "Provisions the exact renderer Node distribution declared by .nvmrc"
+    description = "Provisions the exact official distribution resolved from the .nvmrc LTS channel"
     from(
         rendererNodeArchive.map { archive ->
             if (Os.isFamily(Os.FAMILY_WINDOWS)) {
@@ -362,8 +502,9 @@ val npmInstallWebview = tasks.register<Exec>("npmInstallWebview") {
     group = "build"
     description = "Installs webview dependencies with the Gradle-provisioned Node/npm toolchain"
     dependsOn(verifyRendererNode)
+    inputs.property("rendererNodeVersion", rendererNodeVersion)
     workingDir = webviewDir
-    inputs.files(file("webview/package.json"), file("webview/package-lock.json"))
+    inputs.files(file(".nvmrc"), file("webview/package.json"), file("webview/package-lock.json"))
     outputs.dir(file("webview/node_modules"))
     doFirst {
         environment("PATH", rendererNodePath.get())
@@ -382,7 +523,9 @@ val buildWebview = tasks.register<Exec>("buildWebview") {
     description = "Builds the renderer-only Vite frontend"
     workingDir = webviewDir
     dependsOn(npmInstallWebview)
+    inputs.property("rendererNodeVersion", rendererNodeVersion)
     inputs.files(
+        file(".nvmrc"),
         fileTree("webview/src"),
         file("webview/derived-renderer.html"),
         file("webview/vite.derived-renderer.config.ts"),
@@ -407,7 +550,9 @@ val testWebviewSource = tasks.register<Exec>("testWebviewSource") {
     description = "Runs renderer source tests with the Gradle-provisioned Node/npm toolchain"
     workingDir = webviewDir
     dependsOn(npmInstallWebview)
+    inputs.property("rendererNodeVersion", rendererNodeVersion)
     inputs.files(
+        file(".nvmrc"),
         fileTree("webview/tests"),
         fileTree("webview/src"),
         file("webview/package.json"),
@@ -429,7 +574,9 @@ val testWebviewDependencyContract = tasks.register<Exec>("testWebviewDependencyC
     description = "Runs cheap deterministic dependency contracts without Chromium/full-product acceptance"
     workingDir = webviewDir
     dependsOn(npmInstallWebview)
+    inputs.property("rendererNodeVersion", rendererNodeVersion)
     inputs.files(
+        file(".nvmrc"),
         file("webview/tests/renderer-dependency-contract.test.mjs"),
         file("webview/tests/mermaid-acceptance-fixtures.mjs"),
         file("webview/src/app/browser-derived-renderer-backends.ts"),
@@ -459,7 +606,7 @@ tasks.named<ProcessResources>("processResources") {
 }
 
 tasks.named("runIde") {
-    dependsOn(buildWebview)
+    if (!nativePackagedPlugin) dependsOn(buildWebview)
     if (this is JavaForkOptions) {
         jvmArgs("-D$diagnosticsJvmProperty=true")
     }
@@ -482,6 +629,72 @@ if (starterPackagedPlugin) {
             throw GradleException(
                 "Starter packaged-plugin consumer must not rebuild/overwrite the verified plugin ZIP"
             )
+        }
+    }
+}
+
+// Native PR probes retain the vendor RunIde/PrepareSandbox tasks and independent
+// sandboxes, while installing every JAR of the exact SDK-specific distribution.
+if (nativePackagedPlugin) {
+    val archive = layout.buildDirectory.file("runtime-package/plugin.zip")
+    val extracted = layout.buildDirectory.dir("runtime-package/extracted/MarkFlow/lib")
+    val expectedDigest = providers.environmentVariable("NATIVE_PACKAGE_SHA256").get()
+    val mainJarName = providers.environmentVariable("NATIVE_PACKAGE_MAIN_JAR").get()
+    check(Regex("[0-9a-f]{64}").matches(expectedDigest))
+    check(Regex("[A-Za-z0-9_.+-]+\\.jar").matches(mainJarName))
+    check(resolvedPluginVersion.get() == "0.0.0-dev")
+    check(providers.environmentVariable("MARKFLOW_EXPECTED_CANONICAL_PLATFORM").isPresent)
+    fun digest(stream: InputStream): String = stream.use { input ->
+        val hash = MessageDigest.getInstance("SHA-256")
+        val buffer = ByteArray(64 * 1024)
+        while (true) {
+            val count = input.read(buffer)
+            if (count < 0) break
+            hash.update(buffer, 0, count)
+        }
+        hash.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
+    }
+
+    tasks.withType<PrepareSandboxTask>().configureEach {
+        pluginJar.set(extracted.map { it.file(mainJarName) })
+        runtimeClasspath.setFrom(fileTree(extracted.get().asFile) { exclude(mainJarName) })
+        outputs.upToDateWhen { false }
+        doLast {
+            val zip = archive.get().asFile
+            check(digest(zip.inputStream()) == expectedDigest) { "Native package ZIP digest changed" }
+            val expected = ZipFile(zip).use { source ->
+                source.entries().asSequence().filterNot { it.isDirectory }.associate { entry ->
+                    check(entry.name.startsWith("MarkFlow/lib/"))
+                    entry.name.removePrefix("MarkFlow/") to digest(source.getInputStream(entry))
+                }
+            }
+            val root = pluginDirectory.get().asFile
+            val installed = root.walkTopDown().filter { it.isFile }.associate {
+                it.relativeTo(root).invariantSeparatorsPath to digest(it.inputStream())
+            }
+            check(expected.isNotEmpty() && installed == expected) {
+                "Native sandbox does not contain the exact complete package: expected=" +
+                    expected.keys + " installed=" + installed.keys
+            }
+            layout.buildDirectory.file("runtime-package/installed-manifest.txt").get().asFile.writeText(
+                "plugin_sha256=" + expectedDigest + "\n" + installed.toSortedMap().entries.joinToString("\n", postfix = "\n") {
+                    it.key + "=" + it.value
+                }
+            )
+            logger.lifecycle("MARKFLOW_NATIVE_PACKAGE verified_sha256=" + expectedDigest + " files=" + installed.size)
+        }
+    }
+    // Fail even if an accidental producer task would be cached or skipped.
+    gradle.taskGraph.whenReady {
+        val forbidden = allTasks.filter {
+            it.name in setOf("classes", "jar", "instrumentCode", "instrumentedJar", "composedJar",
+                "buildPlugin", "buildWebview", "npmInstallWebview", "processResources",
+                "verifyPluginBytecodeTarget", "buildSearchableOptions", "jarSearchableOptions") ||
+                it.name.startsWith("compile") || it.name.startsWith("preparePluginVariant")
+        }
+        check(forbidden.isEmpty()) { "PACKAGED_NATIVE_REBUILD_FORBIDDEN: " + forbidden.map { it.path } }
+        check(allTasks.count { it is PrepareSandboxTask } == 1) {
+            "Packaged Native requires exactly one independent sandbox producer"
         }
     }
 }
@@ -515,8 +728,10 @@ intellijPlatformTesting {
             // Starter 263 resolves IntelliJ's MultiRoutingFsPath inside the Gradle test worker.
             // That class implements a JDK-internal sun.nio.fs interface, so the worker needs the
             // same explicit export expected by the IntelliJ platform runtime/tooling.
-            jvmArgs("--add-exports=java.base/sun.nio.fs=ALL-UNNAMED")
+            jvmArgs(starterWorkerJvmArgs)
             systemProperty("markflow.test.platformVersion", providers.gradleProperty("platformVersion").get())
+            systemProperty("markflow.starter.fixtureSdkMode",
+                providers.gradleProperty("starterFixtureSdkMode").orNull ?: "sdk-free")
             providers.gradleProperty("differentialCaseIds").orNull?.let { ids ->
                 systemProperty("markflow.differential.caseIds", ids)
             }

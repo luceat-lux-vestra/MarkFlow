@@ -208,7 +208,17 @@ unsaved state are unchanged, reopen the bundled Preview at the same source
 line, recompute its real bounds, and require a genuine nonblank paint. The
 first wait is 20 seconds and the single recovery wait is 60 seconds. A second
 blank result remains a hard failure. Ordinary bounded PR capture keeps its
-existing single 60-second wait and is unchanged.
+existing single 60-second wait, without recovery.
+
+The source-anchored bundled Preview capture also requires the same read-only
+source ownership proof as full acceptance before treating a nonblank raster as
+ready. A notification over an empty Preview is not source evidence. The
+selected anchor or exact-range probe must identify the intended connected
+source target; explicit scrolling and the existing pre/post-screenshot
+visibility checks remain mandatory. #497 ownership diagnostics remain
+evidence-only, and the controlled provider's separate browser/source barrier
+is unchanged. This does not establish the cause of a missing JCEF document or
+promote bounded capture to full acceptance.
 
 ## Stage E24 — bounded cohort Starter lifetime margin
 
@@ -313,7 +323,7 @@ does not alter the default bounded CI selection.
 
 The same pinned IDEA 2026.2.3 Starter session now **scrolls the real MarkFlow editor** to the start and final pixel of each selected Mermaid raster inlay, not just taking an initial viewport screenshot. For each source-identical case it retains `native-scroll-top.txt/png` and `native-scroll-bottom.txt/png` after testing whether the reported raster bounds intersect the live editor `visibleArea` at the requested edge. The inlay object is unchanged; its image dimensions are already recorded in `native-raster-geometry.txt`.
 
-A Mermaid raster whose **last rendered row cannot enter the viewport** is a genuine scroll/host-placement failure and fails this bounded capture CI. A raster extending past the first screenshot but reached by scrolling is not automatically classified as clipped. The probe uses actual `scrollVertically` actions with polling, checks both edges, restores the prior scroll offset, and asserts byte-identical source, modification stamp and caret identity. Pure negative controls reject a last pixel outside the viewport, a zero-height raster and a collapsed viewport. Guardrails in `repository-hardening-contract.sh` require continued real-IDE probe invocation and retained artifacts.
+A Mermaid raster whose **last rendered row cannot enter the viewport** is a genuine scroll/host-placement failure and fails this bounded capture CI. A raster extending past the first screenshot but reached by scrolling is not automatically classified as clipped. The probe uses actual `scrollVertically` actions with polling, checks both edges, restores the prior scroll offset, and asserts byte-identical source, modification stamp and caret identity. Pure negative controls reject a last pixel outside the viewport, a zero-height raster and a collapsed viewport.
 
 This is a **reachability proof only**: the screen images still require agent visual review for *painted* content and semantics. A nonblank bitmap or overlap-free Gantt is **not** inferred from geometric reachability. The full #353 cohort is still 89 cases and remains acceptance-fail-closed; #350 and #352 are closed, so Preview-coordinate differences remain diagnostic unless a new independent MarkFlow defect is reproduced.
 
@@ -530,12 +540,14 @@ three source-identical cases were captured. Artifact
   task labels relieved. This is **a bounded visual improvement**, not a
   semantic collision-free claim for the entire diagram corpus.
 
-The real selected Gantt case now additionally records a *candidate*
-`CANDIDATE_GANTT_MIN_INTRINSIC_WIDTH_800` failure if the four-day fixture
-at the pinned 1200px editor viewport regresses below **800px intrinsic**
-width. Adversarial examples 799 (FAIL), 800 (PASS), 960 (PASS) protect
-the boundary. This is NOT a universal Gantt width for other sources,
-viewports, or layouts. We retain the independent ≤2× display-scale gate.
+The historical 960px Gantt canvas was a bounded diagnostic workaround for the
+hidden JCEF parent's narrow width, not a product layout authority. Current
+production passes the **actual native editor presentation width** into the
+isolated Mermaid request. The real selected Gantt case records
+`GANTT_RENDER_WIDTH_VIEWPORT_MISMATCH` when the resulting intrinsic Gantt
+width differs from that observed native viewport width. This removes the
+fixture-specific 800/960px acceptance boundary while retaining the independent
+≤2× display-scale gate.
 
 For #350, six identical-style following paragraphs show **206.031px**
 H1-to-H6-relative native-minus-reference accumulated drift. Exactly

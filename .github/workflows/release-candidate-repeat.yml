@@ -21,6 +21,10 @@ env:
   PARENT_RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
 
 jobs:
+  java-lts:
+    uses: $/.github/workflows/java-lts.yml
+    permissions: {}
+
   qualify:
     if: >-
       github.event.workflow_run.conclusion == 'success' &&
@@ -29,7 +33,7 @@ jobs:
       github.event.workflow_run.head_repository.full_name == github.repository &&
       github.event.workflow_run.run_attempt == 1
     name: Validate trusted parent Starter run
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 5
     outputs:
       eligible: ${{ steps.parent.outputs.eligible }}
@@ -107,10 +111,12 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   repeat:
-    needs: [qualify]
+    needs: [qualify, java-lts]
     if: needs.qualify.outputs.eligible == 'true'
     name: Independent canonical repeat
-    runs-on: ubuntu-24.04-arm
+    env:
+      JAVA_LTS_MAJOR: ${{ needs.java-lts.outputs.major }}
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 40
     steps:
       - name: Fetch exact candidate sources
@@ -172,10 +178,11 @@ jobs:
           cp build/e2e-package/plugin.zip build/distributions/release-candidate-plugin.zip
 
       - name: Setup Java
-        uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
-          java-version: 25
+          java-version: ${{ needs.java-lts.outputs.major }}
+          check-latest: true
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1

@@ -20,6 +20,9 @@ import time
 from pathlib import Path
 from unittest.mock import patch
 
+from qodana_workflow_identity import workflow_identity
+from release_scan_lts import RESOLVER_JOB, expects_resolver, without_resolver
+
 _spec = importlib.util.spec_from_file_location(
     "markflow_qodana_sarif", Path(__file__).with_name("check-qodana-sarif.py"))
 _verifier = importlib.util.module_from_spec(_spec)
@@ -36,8 +39,6 @@ WAIT_SECONDS = 80 * 60
 POLL_SECONDS = 15
 DISCOVERY_SECONDS = 150
 MAX_PAGES = 10
-ACTION = "JetBrains/qodana-action@3e8d76ff0e0241618abd808682f426afe84bab3f"
-IMAGE = "jetbrains/qodana-jvm-community:2026.2"
 REQUIRED_STEPS = (
     "Checkout trusted main policy",
     "Verify exact protected-main candidate",
@@ -105,10 +106,11 @@ def verify_run(run: dict, sha: str, workflow_id: int, repo: str) -> None:
         require(run["head_sha"] == sha, "scheduled scan source SHA mismatch")
 
 
-def verify_jobs(payload: dict) -> None:
+def verify_jobs(payload: dict, *, resolver=False) -> None:
     jobs = payload.get("jobs")
     require(isinstance(jobs, list) and payload.get("total_count") == len(jobs),
             "incomplete Qodana job listing")
+    jobs = without_resolver(jobs, resolver)
     require(len(jobs) == 2 and {j.get("name") for j in jobs if isinstance(j, dict)}
             == {GUARD, SCAN}, "unexpected, duplicate or absent Qodana job")
     for job in jobs:
@@ -160,7 +162,8 @@ def only_file(directory: Path, name: str) -> Path:
 
 
 def verify_bundle(manifest: dict, sarif: Path, config: Path, run: dict,
-                  sha: str, repo: str) -> dict:
+                  sha: str, repo: str, workflow_source: str) -> dict:
+    action, image = workflow_identity(workflow_source)
     verdict = check_sarif(sarif)
     require(verdict["high_critical"] == 0, "High/Critical Qodana findings")
     require(config.is_file(), "exact release source qodana.yml missing")
@@ -174,8 +177,8 @@ def verify_bundle(manifest: dict, sarif: Path, config: Path, run: dict,
         "repository": repo,
         "run_id": run["id"],
         "run_attempt": 1,
-        "qodana_action": ACTION,
-        "qodana_image": IMAGE,
+        "qodana_action": action,
+        "qodana_image": image,
         "profile": "qodana.recommended",
         "severity_gate": ["High", "Critical"],
         "high_critical": 0,
@@ -194,13 +197,14 @@ def verify_evidence(run: dict, sha: str, workflow_id: int, repo: str,
     verify_run(run, sha, workflow_id, repo)
     rid = run["id"]
     jobs = gh_json(f"repos/{repo}/actions/runs/{rid}/jobs?filter=latest&per_page=100")
-    verify_jobs(jobs)
     # The event SHA is trusted main history; the historical candidate's actual
     # checkout identity is independently attested by the verified manifest.
     subprocess.run(["git", "fetch", "--no-tags", "origin", "main"], check=True)
     require(subprocess.run(["git", "merge-base", "--is-ancestor",
                             run["head_sha"], "FETCH_HEAD"], check=False).returncode == 0,
             "Qodana event source is not protected-main history")
+    workflow_source = git("show", f"{run['head_sha']}:.github/workflows/{WORKFLOW}")
+    verify_jobs(jobs, resolver=expects_resolver(workflow_source))
     artifacts = gh_json(f"repos/{repo}/actions/runs/{rid}/artifacts?per_page=100")
     names = verify_artifacts(artifacts, sha, rid, allow_missing=allow_missing)
     if names is None:
@@ -215,7 +219,7 @@ def verify_evidence(run: dict, sha: str, workflow_id: int, repo: str,
         sarif = only_file(root / "sarif", "qodana.sarif.json")
         manifest_file = only_file(root / "source", "qodana-source-manifest.json")
         manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
-        return verify_bundle(manifest, sarif, config, run, sha, repo)
+        return verify_bundle(manifest, sarif, config, run, sha, repo, workflow_source)
 
 
 def eligible_run(run: dict, sha: str, workflow_id: int) -> bool:
@@ -265,6 +269,9 @@ def intentional_schedule_skip(repo: str, run: dict) -> bool:
     entries = jobs.get("jobs")
     require(isinstance(entries, list) and jobs.get("total_count") == len(entries),
             "incomplete schedule guard jobs")
+    require(bool(SHA.fullmatch(run.get("head_sha", ""))), "invalid schedule event SHA")
+    workflow_source = git("show", f"{run['head_sha']}:.github/workflows/{WORKFLOW}")
+    entries = without_resolver(entries, expects_resolver(workflow_source))
     guard = [j for j in entries if isinstance(j, dict) and j.get("name") == GUARD]
     scanner = [j for j in entries if isinstance(j, dict) and j.get("name") == SCAN]
     require(len(guard) == 1 and len(scanner) == 1 and len(entries) == 2,
@@ -406,6 +413,14 @@ def self_test() -> None:
 
     verify_run(run, sha, workflow_id, repo)
     verify_jobs(jobs)
+    resolved_jobs = dict(jobs, total_count=3, jobs=jobs["jobs"] + [
+        {"name": RESOLVER_JOB, "status": "completed", "conclusion": "success"}])
+    verify_jobs(resolved_jobs, resolver=True)
+    rejects(lambda: verify_jobs(jobs, resolver=True), "missing LTS resolver")
+    rejects(lambda: verify_jobs(resolved_jobs), "unexpected LTS resolver")
+    bad_resolver = json.loads(json.dumps(resolved_jobs))
+    bad_resolver["jobs"][-1]["conclusion"] = "failure"
+    rejects(lambda: verify_jobs(bad_resolver, resolver=True), "failed LTS resolver")
     verify_artifacts(artifacts, sha, 17)
     for changes in (
         {"head_branch": "feature"}, {"event": "pull_request"},
@@ -431,6 +446,15 @@ def self_test() -> None:
     broken["artifacts"].append(dict(broken["artifacts"][0]))
     broken["total_count"] = 3
     rejects(lambda: verify_artifacts(broken, sha, 17), "duplicate artifact")
+    scan_action = "JetBrains/qodana-action@" + "1" * 40
+    scan_image = "jetbrains/qodana-jvm-community:2026.2"
+    workflow_source = ("      - name: Qodana - Full Code Inspection\n"
+                       f"        uses: {scan_action}\n        with:\n"
+                       f"          args: --project-dir .qodana-source --repository-root .qodana-source --image {scan_image} --clear-cache\n")
+    assert workflow_identity(workflow_source) == (scan_action, scan_image)
+    for bad_source in (workflow_source.replace("1"*40, "v1"), workflow_source + workflow_source,
+                       workflow_source.replace("--clear-cache", ""), workflow_source.replace(scan_image, "other/image:latest")):
+        rejects(lambda bad=bad_source: workflow_identity(bad), "invalid workflow identity")
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         config = root / "qodana.yml"
@@ -443,13 +467,17 @@ def self_test() -> None:
         manifest = {
             "schema": 1, "candidate_sha": sha, "checkout_sha": sha,
             "event_name": run["event"], "event_sha": other, "repository": repo,
-            "run_id": 17, "run_attempt": 1, "qodana_action": ACTION,
-            "qodana_image": IMAGE, "profile": "qodana.recommended",
+            "run_id": 17, "run_attempt": 1, "qodana_action": scan_action,
+            "qodana_image": scan_image, "profile": "qodana.recommended",
             "severity_gate": ["High", "Critical"], "high_critical": 0,
             "total_results": 1, "sarif_sha256": verdict["sarif_sha256"],
             "qodana_config_sha256": hashlib.sha256(config.read_bytes()).hexdigest(),
         }
-        verify_bundle(manifest, sarif, config, run, sha, repo)
+        verify_bundle(manifest, sarif, config, run, sha, repo, workflow_source)
+        rejects(lambda: verify_bundle(manifest, sarif, config, run, sha, repo,
+                                      workflow_source.replace("1"*40, "2"*40)), "stale copied action pin")
+        rejects(lambda: verify_bundle(manifest, sarif, config, run, sha, repo,
+                                      workflow_source.replace(scan_image, "jetbrains/qodana-jvm-community:2026.3")), "stale copied image")
         for field, value in (("candidate_sha", other), ("checkout_sha", other),
                              ("event_sha", sha), ("run_id", 99),
                              ("run_attempt", 2), ("total_results", 0),
@@ -457,14 +485,14 @@ def self_test() -> None:
                              ("qodana_config_sha256", "0" * 64),
                              ("qodana_action", "unpinned")):
             rejects(lambda f=field, v=value: verify_bundle(
-                dict(manifest, **{f: v}), sarif, config, run, sha, repo),
+                dict(manifest, **{f: v}), sarif, config, run, sha, repo, workflow_source),
                 f"manifest {field}")
         data["runs"][0]["results"][0]["properties"]["qodanaSeverity"] = "High"
         sarif.write_text(json.dumps(data), encoding="utf-8")
-        rejects(lambda: verify_bundle(manifest, sarif, config, run, sha, repo),
+        rejects(lambda: verify_bundle(manifest, sarif, config, run, sha, repo, workflow_source),
                 "High/Critical finding")
         sarif.write_text("{", encoding="utf-8")
-        rejects(lambda: verify_bundle(manifest, sarif, config, run, sha, repo),
+        rejects(lambda: verify_bundle(manifest, sarif, config, run, sha, repo, workflow_source),
                 "malformed SARIF")
     # Discovery/dispatch state-machine negative controls. No network, no
     # scheduler delays, no GitHub Release publication and no actual dispatch.
@@ -491,7 +519,13 @@ def self_test() -> None:
     skip_jobs = {"jobs": [
         {"name": GUARD, "status": "completed", "conclusion": "success"},
         {"name": SCAN, "status": "completed", "conclusion": "skipped"}], "total_count": 2}
-    with patch(__name__ + ".gh_json", return_value=skip_jobs):
+    with patch(__name__ + ".gh_json", return_value=skip_jobs), \
+         patch(__name__ + ".git", return_value="jobs:\n  scan:\n"):
+        assert intentional_schedule_skip(repo, skipped)
+    new_skip = dict(skip_jobs, total_count=3, jobs=skip_jobs["jobs"] + [
+        {"name": RESOLVER_JOB, "status": "completed", "conclusion": "success"}])
+    with patch(__name__ + ".gh_json", return_value=new_skip), \
+         patch(__name__ + ".git", return_value="name: scan\njobs:\n  java-lts:\n    uses: $/.github/workflows/java-lts.yml\n    permissions: {}\n\n  scan:\n"):
         assert intentional_schedule_skip(repo, skipped)
     with patch(__name__ + ".find_runs", return_value=[skipped]), \
          patch(__name__ + ".intentional_schedule_skip", return_value=True):

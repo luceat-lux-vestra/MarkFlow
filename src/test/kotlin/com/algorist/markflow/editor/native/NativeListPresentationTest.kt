@@ -20,8 +20,49 @@ class NativeListPresentationTest : BasePlatformTestCase() {
         assertEquals(listOf("-", "-", "7.", "-"), model.rows.map(NativeListRow::marker))
         assertEquals(listOf("parent", "child", "grandchild", "sibling"), model.rows.map(NativeListRow::text))
         assertEquals(listOf(0, 1, 2, 0), model.rows.map(NativeListRow::depth))
-        assertTrue(nativeListIndentPixels(2) > nativeListIndentPixels(1))
-        assertTrue(nativeListIndentPixels(1) > nativeListIndentPixels(0))
+        val editor = myFixture.editor
+        val layoutPolicy = NativePresentationLayoutPolicy(editor)
+        assertTrue(layoutPolicy.indentPixels(2) > layoutPolicy.indentPixels(1))
+        assertTrue(layoutPolicy.indentPixels(1) > layoutPolicy.indentPixels(0))
+        assertTrue(layoutPolicy.typographicGutter() > 0)
+    }
+
+    fun testSharedLayoutWidthUsesViewportThenComponentThenIntrinsicFallback() {
+        val unexpectedMeasurement: () -> Int = { error("Measured width must not evaluate intrinsic content") }
+        assertEquals(
+            980,
+            resolveNativePresentationWidth(
+                viewportWidth = 1000,
+                componentWidth = 800,
+                horizontalInset = 10,
+                intrinsicWidth = unexpectedMeasurement,
+            ),
+        )
+        assertEquals(
+            780,
+            resolveNativePresentationWidth(
+                viewportWidth = 0,
+                componentWidth = 800,
+                horizontalInset = 10,
+                intrinsicWidth = unexpectedMeasurement,
+            ),
+        )
+        assertEquals(1, resolveNativePresentationWidth(8, 800, 10, unexpectedMeasurement))
+        var measurements = 0
+        assertEquals(
+            240,
+            resolveNativePresentationWidth(
+                viewportWidth = 0,
+                componentWidth = 0,
+                horizontalInset = 10,
+                intrinsicWidth = {
+                    measurements += 1
+                    240
+                },
+            ),
+        )
+        assertEquals(1, measurements)
+        assertEquals(1, resolveNativePresentationWidth(0, 0, 10) { 0 })
     }
 
     fun testListIndentResultRefreshesNativeHierarchyWithUndoRedo() {
@@ -299,9 +340,9 @@ class NativeListPresentationTest : BasePlatformTestCase() {
         assertEquals(listOf(null, false, true, null), model.rows.map { it.task?.checked })
 
         val renderer = NativeListInlayRenderer(editor, model)
-        val bounds = Rectangle(10, 20, 500, 140)
-        val firstTaskCenter = requireNotNull(renderer.firstTaskCheckboxCenter(bounds))
-        assertEquals(1, renderer.taskRowAt(firstTaskCenter, bounds))
+        val firstTaskCenter = requireNotNull(renderer.firstTaskCheckboxCenter(Rectangle()))
+        val hitBounds = Rectangle(0, 0, firstTaskCenter.x + 1, firstTaskCenter.y + 1)
+        assertEquals(1, renderer.taskRowAt(firstTaskCenter, hitBounds))
         assertEquals(source, editor.document.text)
         assertEquals(stampBefore, editor.document.modificationStamp)
 
@@ -345,7 +386,7 @@ class NativeListPresentationTest : BasePlatformTestCase() {
         )
 
         val renderer = NativeListInlayRenderer(editor, model)
-        val geometry = renderer.visualRowGeometryEvidence(Rectangle(10, 20, 600, 160))
+        val geometry = renderer.visualRowGeometryEvidence(Rectangle())
         assertTrue(geometry.contains("row=0\tdepth=0\tmarker=-"))
         assertTrue(geometry.contains("\tcontinuations=1\tvisual_lines=2\ttask=true\t"))
         assertEquals(source, editor.document.text)
@@ -404,9 +445,9 @@ class NativeListPresentationTest : BasePlatformTestCase() {
         assertEquals(listOf("first task", "second task"), model.rows.map(NativeListRow::text))
 
         val renderer = NativeListInlayRenderer(editor, model)
-        val bounds = Rectangle(10, 20, 400, 100)
-        val center = requireNotNull(renderer.firstTaskCheckboxCenter(bounds))
-        assertEquals(0, renderer.taskRowAt(center, bounds))
+        val center = requireNotNull(renderer.firstTaskCheckboxCenter(Rectangle()))
+        val hitBounds = Rectangle(0, 0, center.x + 1, center.y + 1)
+        assertEquals(0, renderer.taskRowAt(center, hitBounds))
     }
 
     fun testTaskListSupportsParserOwnedStrongInlineRunsAndToggleLocality() {
@@ -787,7 +828,7 @@ class NativeListPresentationTest : BasePlatformTestCase() {
         )
 
         val geometry = NativeListInlayRenderer(editor, model)
-            .visualRowGeometryEvidence(Rectangle(10, 20, 600, 300))
+            .visualRowGeometryEvidence(Rectangle())
         assertTrue(geometry.contains("row=1\tdepth=0\tmarker=-"))
         assertTrue(geometry.contains("\tcontinuations=1\tvisual_lines=2\t"))
         assertEquals(source, plan.identity.source)

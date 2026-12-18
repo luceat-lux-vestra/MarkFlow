@@ -2,17 +2,31 @@ name: Starter Driver E2E
 
 on:
   workflow_call:
-  workflow_dispatch:
+    outputs:
+      canonical_package_sha:
+        description: Exact PR source SHA whose canonical package was verified and staged
+        value: ${{ jobs.package.outputs.canonical_package_sha }}
     inputs:
+      primary_artifact_id:
+        description: Same-run canonical primary SDK package for PRs
+        type: string
+        required: false
+      java_lts:
+        required: true
+        type: string
       target_sha:
         description: 'Exact current work-branch HEAD SHA for manual targeted validation'
         required: false
         type: string
+      allow_main_ancestor:
+        description: 'Allow validated default-branch ancestor SHAs when called from Build recovery dispatch'
+        required: false
+        type: boolean
+        default: false
       mode:
         description: 'Full canonical suite or bounded manual diagnostic'
         required: false
-        type: choice
-        options: [full, targeted]
+        type: string
         default: full
       target_shard:
         description: 'Manual targeted shard: canonical/core-editing/ordinary-markdown/derived-content/lifecycle/visual; validated by allowlist'
@@ -47,30 +61,37 @@ permissions:
   actions: read
 
 concurrency:
-  group: starter-driver-e2e-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: starter-driver-e2e-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   STARTER_PLATFORM_VERSION: '2026.3'
+  STARTER_SCENARIO_SETS: 'canonical,core-editing,ordinary-markdown,derived-content,lifecycle,visual-acceptance,full-differential-acceptance'
   STARTER_SOURCE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || (github.event_name == 'workflow_dispatch' && inputs.target_sha || github.sha) }}
 
 jobs:
   package:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     name: Package exact Starter plugin
-    runs-on: ubuntu-24.04-arm
+    env:
+      JAVA_LTS_MAJOR: ${{ inputs.java_lts }}
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 30
     outputs:
+      canonical_package_sha: ${{ steps.canonical_proof.outputs.source_sha }}
       test_matrix: ${{ steps.selection.outputs.test_matrix }}
       targeted_case_ids: ${{ steps.selection.outputs.case_ids }}
       targeted_case_count: ${{ steps.selection.outputs.case_count }}
     steps:
       - name: Validate exact manual branch identity
-        if: ${{ github.event_name == 'workflow_dispatch' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.primary_artifact_id == '' }}
         shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
           REQUESTED_SHA: ${{ inputs.target_sha || '' }}
           DISPATCH_SHA: ${{ github.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          ALLOW_MAIN_ANCESTOR: ${{ inputs.allow_main_ancestor || false }}
           SELECTED_MODE: ${{ inputs.mode || 'full' }}
           ANCHOR_DIAGNOSTIC: ${{ inputs.source_anchor_four_case_capture || false }}
           OWNERSHIP_DIAGNOSTIC: ${{ inputs.source_ownership_diagnostic || false }}
@@ -79,7 +100,21 @@ jobs:
           set -euo pipefail
           if [ -n "$REQUESTED_SHA" ]; then
             [[ "$REQUESTED_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Invalid exact target SHA"; exit 1; }
-            [ "$REQUESTED_SHA" = "$DISPATCH_SHA" ] || { echo "::error::Manual target_sha must equal the --ref branch HEAD"; exit 1; }
+            if [ "$REQUESTED_SHA" != "$DISPATCH_SHA" ]; then
+              if [ "$ALLOW_MAIN_ANCESTOR" = "true" ]; then
+                comparison="$(gh api "repos/$GITHUB_REPOSITORY/compare/$REQUESTED_SHA...$DEFAULT_BRANCH")"
+                status="$(jq -r '.status // empty' <<<"$comparison")"
+                base_sha="$(jq -r '.base_commit.sha // empty' <<<"$comparison")"
+                merge_base_sha="$(jq -r '.merge_base_commit.sha // empty' <<<"$comparison")"
+                if [[ "$base_sha" != "$REQUESTED_SHA" || "$merge_base_sha" != "$REQUESTED_SHA" || ( "$status" != "ahead" && "$status" != "identical" ) ]]; then
+                  echo "::error::Recovery target is not the current default branch or one of its ancestors."
+                  exit 1
+                fi
+              else
+                echo "::error::Manual target_sha must equal the --ref branch HEAD"
+                exit 1
+              fi
+            fi
           fi
           if [ "$SELECTED_MODE" = "targeted" ]; then
             [ -n "$REQUESTED_SHA" ] || { echo "::error::Targeted mode requires explicit target_sha"; exit 1; }
@@ -118,6 +153,29 @@ jobs:
           set -euo pipefail
           python3 .github/scripts/targeted-e2e-selection.py --self-test
           python3 .github/scripts/targeted-e2e-selection.py --workflow starter             --mode "$SELECTED_MODE" --shard "$TARGET_SHARD"             --suite "$TARGET_SUITE" --case-ids "$TARGET_CASE_IDS" >> "$GITHUB_OUTPUT"
+
+      - name: Require primary package identity
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
+        shell: bash
+        env:
+          PACKAGE_ID: ${{ inputs.primary_artifact_id }}
+        run: |
+          set -euo pipefail
+          [[ "$PACKAGE_ID" =~ ^[1-9][0-9]*$ ]] || exit 1
+
+      - name: Download same-run canonical primary SDK package
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ inputs.primary_artifact_id }}
+          path: build/runtime-package
+
+      - name: Verify and stage canonical primary SDK package
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/runtime-package.py consume --consumer starter --source "$STARTER_SOURCE_SHA" --platform "$STARTER_PLATFORM_VERSION" --scenarios "$STARTER_SCENARIO_SETS"
 
       # Only completed trusted same-SHA dispatch artifacts can be reused.
       - name: Discover reusable exact-HEAD plugin
@@ -160,20 +218,21 @@ jobs:
             --input-dir build/e2e-reuse --output-dir build/e2e-package >> "$GITHUB_OUTPUT"
 
       - name: Setup Java
-        if: ${{ steps.reuse_verify.outputs.reused != 'true' }}
-        uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
+        if: ${{ github.event_name != 'pull_request' && inputs.primary_artifact_id == '' && steps.reuse_verify.outputs.reused != 'true' }}
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
-          java-version: 25
+          java-version: ${{ inputs.java_lts }}
+          check-latest: true
 
       - name: Setup Gradle
-        if: ${{ steps.reuse_verify.outputs.reused != 'true' }}
+        if: ${{ github.event_name != 'pull_request' && inputs.primary_artifact_id == '' && steps.reuse_verify.outputs.reused != 'true' }}
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
         with:
           cache-read-only: true
 
       - name: Build exact plugin artifact once
-        if: ${{ steps.reuse_verify.outputs.reused != 'true' }}
+        if: ${{ github.event_name != 'pull_request' && inputs.primary_artifact_id == '' && steps.reuse_verify.outputs.reused != 'true' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -199,7 +258,7 @@ jobs:
             echo "plugin_archive=$archive_name"
             echo "plugin_sha256=$digest"
             echo "platform_version=$STARTER_PLATFORM_VERSION"
-            echo "scenario_sets=canonical,core-editing,ordinary-markdown,derived-content,lifecycle,visual-acceptance,full-differential-acceptance"
+            echo "scenario_sets=$STARTER_SCENARIO_SETS"
           } | tee build/e2e-package/manifest.txt
 
       - name: Upload exact Starter plugin artifact
@@ -212,11 +271,27 @@ jobs:
             build/e2e-package/plugin.zip
             build/e2e-package/manifest.txt
 
+      - name: Record canonical package validation proof
+        if: github.event_name == 'pull_request'
+        id: canonical_proof
+        shell: bash
+        run: |
+          set -euo pipefail
+          [ "$(git rev-parse HEAD)" = "$STARTER_SOURCE_SHA" ]
+          archive_name="$(sed -n 's/^plugin_archive=//p' build/e2e-package/manifest.txt)"
+          [ "$archive_name" = "$(basename "$archive_name")" ]
+          cmp "build/distributions/$archive_name" build/e2e-package/plugin.zip
+          digest="$(sed -n 's/^plugin_sha256=//p' build/e2e-package/manifest.txt)"
+          [ "$digest" = "$(sha256sum build/e2e-package/plugin.zip | awk '{print $1}')" ]
+          printf 'source_sha=%s\n' "$STARTER_SOURCE_SHA" >> "$GITHUB_OUTPUT"
+
   shards:
     needs: [ package ]
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.mode != 'targeted' || inputs.target_shard != 'visual' }}
     name: Real IDE Starter Driver (${{ matrix.shard }})
-    runs-on: ${{ matrix.runner }}
+    env:
+      JAVA_LTS_MAJOR: ${{ inputs.java_lts }}
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 40
     strategy:
       fail-fast: false
@@ -239,10 +314,11 @@ jobs:
           }
 
       - name: Setup Java
-        uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
-          java-version: 25
+          java-version: ${{ inputs.java_lts }}
+          check-latest: true
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
@@ -312,7 +388,15 @@ jobs:
           echo "E2E_PLUGIN_PATH=build/distributions/$archive_name" >> "$GITHUB_ENV"
           echo "E2E_PLUGIN_SHA256=$expected_digest" >> "$GITHUB_ENV"
 
-      - name: Install pinned sandboxed JCEF AppArmor profile (derived-content only)
+      - name: Provision exact Starter IDE for JCEF policy (derived-content only)
+        if: matrix.shard == 'derived-content'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew provisionStarterIde -x buildPlugin \
+            -PplatformVersion="$STARTER_PLATFORM_VERSION" -PstarterPackagedPlugin=true --stacktrace
+
+      - name: Install Starter-resolved sandboxed JCEF AppArmor profile (derived-content only)
         if: matrix.shard == 'derived-content'
         shell: bash
         env:
@@ -320,7 +404,7 @@ jobs:
         run: |
           set -euo pipefail
           bash .github/scripts/install-starter-jcef-apparmor.sh --self-test
-          bash .github/scripts/install-starter-jcef-apparmor.sh
+          bash .github/scripts/install-starter-jcef-apparmor.sh build/starter-ide/installed-ide.properties
 
       - name: Start virtual display
         shell: bash
@@ -348,6 +432,11 @@ jobs:
           marker="$RUNNER_TEMP/markflow-starter-$STARTER_SHARD-start"
           rm -rf "$pass_dir" build/test-results/integrationTest build/reports/tests/integrationTest
           mkdir -p "$pass_dir"
+          # Retain existing per-case phase heartbeats in normal PR artifacts as
+          # well as diagnostic runs; no polling or additional IDE work.
+          if [ "$STARTER_SHARD" = derived-content ]; then
+            export MARKFLOW_DIFFERENTIAL_PROGRESS_FILE="$pass_dir/manifest-progress.tsv"
+          fi
           touch "$marker"
 
           IFS='|' read -r -a suites <<< "$STARTER_SUITES"
@@ -513,21 +602,54 @@ jobs:
             printf 'status=TARGETED_E2E_PASS\nsource_sha=%s\nrun_id=%s\nrun_attempt=%s\nshard=%s\nsuites=%s\ncase_ids=%s\ncase_count=%s\nplugin_sha256=%s\n'               "$STARTER_SOURCE_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"               "$STARTER_SHARD" "$STARTER_SUITES" "$TARGETED_CASE_IDS"               "$TARGETED_CASE_COUNT" "$E2E_PLUGIN_SHA256" > "$pass_dir/targeted-result.txt"
           fi
 
+      - name: Pack shard diagnostics on failure
+        if: ${{ failure() || cancelled() || (github.event_name == 'workflow_dispatch' && (inputs.mode == 'targeted' || inputs.source_anchor_four_case_capture || inputs.source_ownership_diagnostic || inputs.source_range_capture_diagnostic)) }}
+        env:
+          SHARD: ${{ matrix.shard }}
+          RUN_ID: ${{ github.run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/starter-driver-e2e-${SHARD}-${RUN_ID}.tar.zst"
+          paths=()
+          for candidate in \
+            build/e2e-evidence \
+            build/test-results/integrationTest \
+            build/reports/tests/integrationTest \
+            build/e2e-package/manifest.txt; do
+            if [ -e "$candidate" ]; then
+              paths+=("$candidate")
+            fi
+          done
+          if [ -d out/ide-tests ]; then
+            while IFS= read -r -d '' log_dir; do
+              paths+=("$log_dir")
+            done < <(find out/ide-tests -type d -name log -print0)
+          fi
+          if [ -d build/idea-sandbox ]; then
+            while IFS= read -r -d '' idea_log; do
+              paths+=("$idea_log")
+            done < <(find build/idea-sandbox -type f -path '*/log/idea.log' -print0)
+          fi
+          tar_args=()
+          if [ "${#paths[@]}" -gt 0 ]; then
+            tar_args+=("${paths[@]}")
+          fi
+          if [ -e "$RUNNER_TEMP/markflow-starter-driver-xvfb.log" ]; then
+            tar_args+=(-C "$RUNNER_TEMP" markflow-starter-driver-xvfb.log)
+          fi
+          if [ "${#tar_args[@]}" -gt 0 ]; then
+            tar --zstd -cf "$out" --ignore-failed-read "${tar_args[@]}"
+          fi
+
       - name: Upload shard diagnostics
-        if: ${{ always() }}
+        if: ${{ failure() || cancelled() || (github.event_name == 'workflow_dispatch' && (inputs.mode == 'targeted' || inputs.source_anchor_four_case_capture || inputs.source_ownership_diagnostic || inputs.source_range_capture_diagnostic)) }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: starter-driver-e2e-${{ matrix.shard }}-${{ github.run_id }}
           if-no-files-found: ignore
-          retention-days: 14
-          path: |
-            build/e2e-evidence/**
-            build/test-results/integrationTest/**
-            build/reports/tests/integrationTest/**
-            build/e2e-package/manifest.txt
-            out/ide-tests/**/log/**
-            build/idea-sandbox/**/log/idea.log
-            ${{ runner.temp }}/markflow-starter-driver-xvfb.log
+          retention-days: 1
+          path: ${{ runner.temp }}/starter-driver-e2e-${{ matrix.shard }}-${{ github.run_id }}.tar.zst
 
 
 
@@ -536,7 +658,9 @@ jobs:
     needs: [ package ]
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.mode != 'targeted' || inputs.target_shard == 'visual' }}
     name: Deterministic Visual Acceptance
-    runs-on: ubuntu-24.04-arm
+    env:
+      JAVA_LTS_MAJOR: ${{ inputs.java_lts }}
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 40
     steps:
       - name: Fetch Sources
@@ -554,11 +678,30 @@ jobs:
             exit 1
           }
 
+      - name: Fetch exact maintenance visual policy
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .maintenance-source
+          sparse-checkout: |
+            .github/dependency-update-policy.json
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Verify maintenance visual policy source
+        env:
+          MAINTENANCE_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          test "$(git -C .maintenance-source rev-parse HEAD)" = "$MAINTENANCE_SHA"
+          test -s .maintenance-source/.github/dependency-update-policy.json
+
       - name: Setup Java
-        uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
-          java-version: 25
+          java-version: ${{ inputs.java_lts }}
+          check-latest: true
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
@@ -595,8 +738,9 @@ jobs:
           echo "E2E_PLUGIN_PATH=build/distributions/$archive_name" >> "$GITHUB_ENV"
           echo "E2E_PLUGIN_SHA256=$expected_digest" >> "$GITHUB_ENV"
 
-      # #362: Preserve the x64-reviewed strict raster oracle on ARM64.
-      - name: Install pinned ARM64 visual EGL and Liberation Sans
+      # Capture current-GA evidence even when the reviewed font identity has drifted.
+      # The separate mandatory font gate below still fails the job on any mismatch.
+      - name: Install ARM64 visual EGL and probe Liberation Sans
         shell: bash
         run: |
           set -euo pipefail
@@ -616,11 +760,9 @@ jobs:
           fi
           [ -f "$resolved_path" ] || { echo "::error::Resolved Arial font missing"; exit 1; }
           actual_sha="$(sha256sum "$resolved_path" | awk '{print $1}')"
-          expected_sha=4659bc0c58c5028dd488ec928d41d9265db43d9b669fc14ca8b0832daca7b144
-          [ "$actual_sha" = "$expected_sha" ] || {
-            echo "::error::Arial font file differs from x64/ARM paired evidence"
-            exit 1
-          }
+          expected_sha="$(jq -er '.entries[] | select(.id == "visual-font-evidence" and .strategy == "REVIEWED_FREEZE") | .provenance.font_file_sha256' .maintenance-source/.github/dependency-update-policy.json)"
+          [[ "$expected_sha" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$actual_sha" =~ ^[0-9a-f]{64}$ ]]
           mkdir -p build/e2e-package
           {
             echo "source_sha=$STARTER_SOURCE_SHA"
@@ -633,8 +775,14 @@ jobs:
             echo "arial_style=$resolved_style"
             echo "arial_file=$resolved_path"
             echo "arial_sha256=$actual_sha"
+            echo "reviewed_arial_sha256=$expected_sha"
+            echo "font_package_version=$(dpkg-query -W -f='${Version}' fonts-liberation)"
+            echo "freetype_package_version=$(dpkg-query -W -f='${Version}' libfreetype6)"
             echo "native_egl_confirmed=true"
           } | tee build/e2e-package/visual-font-provenance.txt
+          if [ "$actual_sha" != "$expected_sha" ]; then
+            echo "::warning::Unreviewed Arial font identity; raster capture is diagnostic only and the mandatory font gate will fail"
+          fi
 
       - name: Start pinned visual display
         shell: bash
@@ -669,28 +817,78 @@ jobs:
 
           [ "$test_status" -eq 0 ] || exit "$test_status"
 
-      - name: Upload visual diagnostics
+      - name: Require reviewed visual font identity
         if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          provenance=build/e2e-package/visual-font-provenance.txt
+          test -s "$provenance"
+          expected_sha="$(jq -er '.entries[] | select(.id == "visual-font-evidence" and .strategy == "REVIEWED_FREEZE") | .provenance.font_file_sha256' .maintenance-source/.github/dependency-update-policy.json)"
+          [[ "$expected_sha" =~ ^[0-9a-f]{64}$ ]]
+          actual_sha="$(sed -n 's/^arial_sha256=//p' "$provenance")"
+          [[ "$actual_sha" =~ ^[0-9a-f]{64}$ ]]
+          [ "$(sed -n 's/^source_sha=//p' "$provenance")" = "$STARTER_SOURCE_SHA" ]
+          [ "$(sed -n 's/^reviewed_arial_sha256=//p' "$provenance")" = "$expected_sha" ]
+          [ "$actual_sha" = "$expected_sha" ] || {
+            echo "::error::Arial font file differs from reviewed paired evidence; captures are diagnostic only"
+            exit 1
+          }
+
+      - name: Pack visual diagnostics on failure
+        if: ${{ failure() || cancelled() || (github.event_name == 'workflow_dispatch' && inputs.mode == 'targeted') }}
+        env:
+          RUN_ID: ${{ github.run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/starter-driver-visual-${RUN_ID}.tar.zst"
+          paths=()
+          for candidate in \
+            build/visual-acceptance \
+            build/test-results/integrationTest \
+            build/reports/tests/integrationTest \
+            build/e2e-package/manifest.txt \
+            build/e2e-package/visual-font-provenance.txt; do
+            if [ -e "$candidate" ]; then
+              paths+=("$candidate")
+            fi
+          done
+          if [ -d out/ide-tests ]; then
+            while IFS= read -r -d '' log_dir; do
+              paths+=("$log_dir")
+            done < <(find out/ide-tests -type d -name log -print0)
+          fi
+          if [ -d build/idea-sandbox ]; then
+            while IFS= read -r -d '' idea_log; do
+              paths+=("$idea_log")
+            done < <(find build/idea-sandbox -type f -path '*/log/idea.log' -print0)
+          fi
+          tar_args=()
+          if [ "${#paths[@]}" -gt 0 ]; then
+            tar_args+=("${paths[@]}")
+          fi
+          if [ -e "$RUNNER_TEMP/markflow-visual-xvfb.log" ]; then
+            tar_args+=(-C "$RUNNER_TEMP" markflow-visual-xvfb.log)
+          fi
+          if [ "${#tar_args[@]}" -gt 0 ]; then
+            tar --zstd -cf "$out" --ignore-failed-read "${tar_args[@]}"
+          fi
+
+      - name: Upload visual diagnostics
+        if: ${{ failure() || cancelled() || (github.event_name == 'workflow_dispatch' && inputs.mode == 'targeted') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: starter-driver-visual-${{ github.run_id }}
-          if-no-files-found: warn
-          retention-days: 14
-          path: |
-            build/visual-acceptance/**
-            build/test-results/integrationTest/**
-            build/reports/tests/integrationTest/**
-            build/e2e-package/manifest.txt
-            build/e2e-package/visual-font-provenance.txt
-            out/ide-tests/**/log/**
-            build/idea-sandbox/**/log/idea.log
-            ${{ runner.temp }}/markflow-visual-xvfb.log
+          if-no-files-found: ignore
+          retention-days: 1
+          path: ${{ runner.temp }}/starter-driver-visual-${{ github.run_id }}.tar.zst
 
   visual-gate:
     if: ${{ always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (github.event_name != 'workflow_dispatch' || inputs.mode != 'targeted') }}
     needs: [ package, visual ]
     name: Deterministic Visual Acceptance Gate
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 5
     steps:
       - name: Require exact package and visual oracle
@@ -713,7 +911,7 @@ jobs:
     if: ${{ always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (github.event_name != 'workflow_dispatch' || inputs.mode != 'targeted') }}
     needs: [ package, shards ]
     name: Starter Driver E2E Gate
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 5
     steps:
       - name: Require package and every stable shard
@@ -736,7 +934,7 @@ jobs:
     if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.mode == 'targeted' }}
     needs: [ package, shards, visual ]
     name: Targeted E2E Diagnostic Gate
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 5
     steps:
       - name: Require exactly selected diagnostic evidence

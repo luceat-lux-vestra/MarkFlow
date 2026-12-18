@@ -1,9 +1,8 @@
 # Trusted full Qodana analysis for protected-main source identities.
 # Owner: MarkFlow #457 / R2A #104.
 #
-# Stage A only: this workflow adds recurring/manual exact-SHA full-scan evidence.
-# Existing PR-time Build / Inspect code authority remains unchanged until later
-# release-preflight and fail-closed classifier stages are independently proven.
+# Full Qodana runs here on the existing weekly/manual cadence and release
+# preflight, not on every PR. Retain full SARIF and publication integrity.
 
 name: Qodana Full Scan
 run-name: Qodana source ${{ inputs.candidate_sha || github.sha }}
@@ -25,9 +24,13 @@ concurrency:
 permissions: {}
 
 jobs:
+  java-lts:
+    uses: $/.github/workflows/java-lts.yml
+    permissions: {}
+
   scan-guard:
     name: Qodana schedule guard
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 5
     permissions:
       actions: read
@@ -86,20 +89,22 @@ jobs:
           echo "No reusable full Qodana evidence exists for protected main SHA $GITHUB_SHA; running full scan."
 
   full-scan:
-    needs: scan-guard
+    needs: [scan-guard, java-lts]
     if: needs.scan-guard.outputs.should_scan == 'true'
     name: Qodana full scan
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 45
     permissions:
       contents: read
     env:
+      JAVA_LTS_MAJOR: ${{ needs.java-lts.outputs.major }}
       EXPECTED_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.candidate_sha || github.sha }}
+      MAINTENANCE_SHA: ${{ github.workflow_sha }}
     steps:
       - name: Checkout trusted main policy
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: main
+          ref: ${{ github.workflow_sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -115,6 +120,7 @@ jobs:
             echo "::error::candidate_sha must be a full lowercase commit SHA."
             exit 1
           fi
+          test "$(git rev-parse HEAD)" = "$MAINTENANCE_SHA"
           git fetch --no-tags origin main
           if ! git cat-file -e "$EXPECTED_SHA^{commit}"; then
             echo "::error::candidate_sha is not available as a commit."
@@ -141,13 +147,14 @@ jobs:
           test -s .qodana-source/qodana.yml
 
       - name: Setup Java
-        uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
-          java-version: 25
+          java-version: ${{ needs.java-lts.outputs.major }}
+          check-latest: true
 
       - name: Qodana - Full Code Inspection
-        uses: JetBrains/qodana-action@3e8d76ff0e0241618abd808682f426afe84bab3f # v2026.2.2
+        uses: JetBrains/qodana-action@ebc36052f1e11cb3d0c02c2de950d70d538d9e30 # v2026.3.2
         with:
           args: --project-dir .qodana-source --repository-root .qodana-source --image jetbrains/qodana-jvm-community:2026.2 --clear-cache
           use-caches: false
@@ -186,8 +193,20 @@ jobs:
           import json
           import os
           import subprocess
+          import sys
           from pathlib import Path
 
+          sys.path.insert(0, str(Path('.github/scripts').resolve()))
+          from qodana_workflow_identity import workflow_identity
+
+          maintenance_sha = os.environ["MAINTENANCE_SHA"]
+          policy_checkout = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          if policy_checkout != maintenance_sha:
+              raise SystemExit("Qodana policy checkout diverges from active workflow SHA")
+          workflow_source = subprocess.check_output(
+              ["git", "show", maintenance_sha + ":.github/workflows/qodana-full.yml"], text=True
+          )
+          action, image = workflow_identity(workflow_source)
           source = os.environ["EXPECTED_SHA"]
           checkout = subprocess.check_output(
               ["git", "-C", ".qodana-source", "rev-parse", "HEAD"], text=True
@@ -214,8 +233,8 @@ jobs:
               "repository": os.environ["GITHUB_REPOSITORY"],
               "run_id": int(os.environ["GITHUB_RUN_ID"]),
               "run_attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
-              "qodana_action": "JetBrains/qodana-action@3e8d76ff0e0241618abd808682f426afe84bab3f",
-              "qodana_image": "jetbrains/qodana-jvm-community:2026.2",
+              "qodana_action": action,
+              "qodana_image": image,
               "profile": "qodana.recommended",
               "severity_gate": ["High", "Critical"],
               "high_critical": verdict["high_critical"],

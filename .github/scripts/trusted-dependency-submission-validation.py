@@ -8,10 +8,18 @@ import re
 import sys
 from pathlib import Path
 
+from toolchain_source_validation import PUBLISHER, RESOLVER, RESOLVER_CALL, LTS_OUTPUT, classify as classify_source, self_test as source_self_test
+
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 JOB = re.compile(r"^  ([A-Za-z0-9_-]+):\s*$", re.MULTILINE)
 PIN_ACTIONS = ("actions/checkout", "actions/setup-java", "gradle/actions/dependency-submission")
 RELEVANT_PATHS = frozenset({
+    ".java-version",
+    RESOLVER,
+    ".github/scripts/toolchain_source_validation.py",
+    "build.gradle.kts",
+    "settings.gradle.kts",
+    "gradle.properties",
     ".github/workflows/dependency-submission.yml",
     ".github/workflows/build.yml",
     ".github/scripts/trusted-dependency-submission-validation.py",
@@ -31,82 +39,9 @@ def require(condition: bool, message: str) -> None:
         raise ValueError(message)
 
 
-def safe_path(value: object) -> str:
-    require(isinstance(value, str) and value, "missing changed-file path")
-    require(not value.startswith("/") and ".." not in value.split("/"),
-            "unsafe changed-file path")
-    return value
-
-
-def require_supported_publisher_patch(entry: dict) -> None:
-    require(entry.get("status") == "modified",
-            "unsupported dependency-submission workflow change type")
-    patch = entry.get("patch")
-    require(isinstance(patch, str) and patch,
-            "dependency-submission change has no reviewable patch")
-    changed = [
-        (line[0], line[1:].strip())
-        for line in patch.splitlines()
-        if line.startswith(("+", "-")) and not line.startswith(("+++", "---"))
-    ]
-    require(changed, "dependency-submission change has no changed lines")
-    allowed_action = re.compile(
-        r"uses:\s*(?:actions/checkout|actions/setup-java|gradle/actions/dependency-submission)"
-        r"@[0-9a-f]{40}(?:\s+#.*)?\Z"
-    )
-    if all(allowed_action.fullmatch(line) for _, line in changed):
-        return
-
-    removed = [line for sign, line in changed if sign == "-"]
-    added = [line for sign, line in changed if sign == "+"]
-    runtime_scope_migration_added = {
-        "env:",
-        RUNTIME_SCOPE_ENV_LINE,
-        FILTER_LINE,
-        '--head "$GITHUB_SHA"',
-    }
-    runtime_scope_migration_removed = {
-        '--head "$GITHUB_SHA" \\',
-        "--version-catalog gradle/libs.versions.toml",
-    }
-    if (
-        len(added) == len(runtime_scope_migration_added)
-        and set(added) == runtime_scope_migration_added
-        and len(removed) == len(runtime_scope_migration_removed)
-        and set(removed) == runtime_scope_migration_removed
-    ):
-        return
-
-    raise ValueError("dependency-submission workflow mutation exceeds supported adapters")
-
-
-def classify(pull: dict, pages: list, expected_head: str) -> bool:
-    require(SHA.fullmatch(expected_head or "") is not None, "invalid expected PR HEAD")
-    require(isinstance(pull, dict) and isinstance(pull.get("head"), dict), "missing PR metadata")
-    require(pull["head"].get("sha") == expected_head, "PR HEAD changed during classification")
-    expected_count = pull.get("changed_files")
-    require(type(expected_count) is int and 0 < expected_count <= 3000,
-            "invalid or unsupported PR changed-file count")
-    require(isinstance(pages, list) and pages and all(isinstance(page, list) for page in pages),
-            "invalid paginated changed-file listing")
-    entries = [entry for page in pages for entry in page]
-    require(len(entries) == expected_count, "incomplete PR changed-file listing")
-    seen: set[str] = set()
-    paths: set[str] = set()
-    for entry in entries:
-        require(isinstance(entry, dict), "malformed changed-file entry")
-        name = safe_path(entry.get("filename"))
-        require(name not in seen, "duplicate changed-file entry")
-        seen.add(name)
-        status = entry.get("status")
-        require(status in {"added","modified","removed","renamed","copied","changed","unchanged"},
-                "unknown changed-file status")
-        paths.add(name)
-        if status == "renamed":
-            paths.add(safe_path(entry.get("previous_filename")))
-        if name == ".github/workflows/dependency-submission.yml":
-            require_supported_publisher_patch(entry)
-    return bool(paths & RELEVANT_PATHS)
+def classify(pull, pages, expected_head, expected_base, base_source, head_source):
+    return classify_source(pull, pages, expected_head, expected_base,
+                           base_source, head_source, PUBLISHER, RELEVANT_PATHS)
 
 
 def extract_job(workflow: str, job_id: str) -> str:
@@ -177,6 +112,18 @@ def check_contract(production: str, pr_workflow: str) -> None:
     )
     require("persist-credentials: false" in job,
             "PR dependency adapter checkout credentials must not persist")
+    for source, job_id in ((production, "submitGraph"), (pr_workflow, "dependencySubmissionValidation")):
+        consumer = extract_job(source, job_id)
+        require(source.count(RESOLVER_CALL) == 1
+                and "\njobs:\n" + RESOLVER_CALL in "\n" + source
+                and consumer.count("          java-version: " + LTS_OUTPUT + "\n") == 1
+                and consumer.count("      JAVA_LTS_MAJOR: " + LTS_OUTPUT + "\n") == 1
+                and consumer.count("          check-latest: true\n") == 1
+                and consumer.count("          distribution: zulu\n") == 1
+                and "java-version-file:" not in consumer
+                and re.findall(r"(?m)^    needs: (.+)$", consumer)
+                    == (["java-lts"] if job_id == "submitGraph" else ["[ headEvidence, java-lts ]"]),
+                "publisher and PR adapter must share the exact run-level LTS selector")
     for action in PIN_ACTIONS:
         require(action_pin(production, action) == action_pin(job, action),
                 f"PR adapter {action} pin does not match production publisher")
@@ -290,70 +237,14 @@ def self_test() -> None:
     import tempfile
     sha = "a" * 40
     coordinate = "example:runtime:1.0"
-    pull = {"head": {"sha": sha}, "changed_files": 1}
-    assert classify(pull, [[{
-        "filename": ".github/scripts/trusted-dependency-submission-validation.py",
-        "status": "modified",
-    }]], sha)
-    assert not classify(pull, [[{"filename": "README.md", "status": "modified"}]], sha)
-
-    pin_patch = (
-        "@@ -1 +1 @@\n"
-        "-        uses: gradle/actions/dependency-submission@" + "b" * 40 + " # v6.3.0\n"
-        "+        uses: gradle/actions/dependency-submission@" + "c" * 40 + " # v6.4.1"
-    )
-    assert classify(pull, [[{
-        "filename": ".github/workflows/dependency-submission.yml",
-        "status": "modified",
-        "patch": pin_patch,
-    }]], sha)
-
-    runtime_scope_patch = (
-        "@@ -1,6 +1,7 @@\n"
-        "+        env:\n"
-        "+          " + RUNTIME_SCOPE_ENV_LINE + "\n"
-        "         with:\n"
-        "+          " + FILTER_LINE + "\n"
-        "-            --head \"$GITHUB_SHA\" \\\n"
-        "-            --version-catalog gradle/libs.versions.toml\n"
-        "+            --head \"$GITHUB_SHA\""
-    )
-    assert classify(pull, [[{
-        "filename": ".github/workflows/dependency-submission.yml",
-        "status": "modified",
-        "patch": runtime_scope_patch,
-    }]], sha)
-
-    bad_cases = [
-        ({"head": {"sha": sha}, "changed_files": 2},
-         [[{"filename": "README.md", "status": "modified"}]], sha),
-        (pull, [[{"filename": "../bad", "status": "modified"}]], sha),
-        (pull, [[{"filename": "new", "status": "renamed"}]], sha),
-        (pull, [[{
-            "filename": ".github/workflows/dependency-submission.yml",
-            "status": "modified",
-            "patch": "@@ -1 +1 @@\n-permissions: {}\n+permissions: write-all",
-        }]], sha),
-        (pull, [[{
-            "filename": ".github/workflows/dependency-submission.yml",
-            "status": "removed",
-            "patch": pin_patch,
-        }]], sha),
-        (pull, [[{"filename": "README.md", "status": "modified"}]], "d" * 40),
-    ]
-    for bad_pull, bad_pages, bad_sha in bad_cases:
-        try:
-            classify(bad_pull, bad_pages, bad_sha)
-        except ValueError:
-            pass
-        else:
-            raise AssertionError("unsafe changed-file classification was accepted")
+    source_self_test()
 
     prod = (
         "on:\n  push:\npermissions: {}\njobs:\n  submitGraph:\n"
         "    permissions:\n      contents: write\n    steps:\n"
         "      - uses: actions/checkout@" + "1" * 40 + "\n"
         "      - uses: actions/setup-java@" + "2" * 40 + "\n"
+        "        with:\n          java-version-file: .java-version\n"
         "      - uses: gradle/actions/dependency-submission@" + "3" * 40 + "\n"
         "        env:\n          " + RUNTIME_SCOPE_ENV_LINE + "\n"
         "        with:\n          cache-read-only: true\n"
@@ -377,6 +268,7 @@ def self_test() -> None:
         "          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || inputs.target_sha || github.sha }}\n"
         "          persist-credentials: false\n"
         "      - uses: actions/setup-java@" + "2" * 40 + "\n"
+        "        with:\n          java-version-file: .java-version\n"
         "      - uses: gradle/actions/dependency-submission@" + "3" * 40 + "\n"
         "        env:\n          " + RUNTIME_SCOPE_ENV_LINE + "\n"
         "        with:\n          cache-read-only: true\n"
@@ -385,11 +277,21 @@ def self_test() -> None:
         "          dependency-graph-report-dir: dependency-graph-reports-pr\n"
         "          dependency-graph-continue-on-failure: false\n"
     )
+    prod = prod.replace("jobs:\n", "jobs:\n" + RESOLVER_CALL, 1).replace(
+        "  submitGraph:\n", "  submitGraph:\n    needs: java-lts\n    env:\n      JAVA_LTS_MAJOR: " + LTS_OUTPUT + "\n")
+    pr = pr.replace("jobs:\n", "jobs:\n" + RESOLVER_CALL, 1).replace(
+        "  dependencySubmissionValidation:\n", "  dependencySubmissionValidation:\n    needs: [ headEvidence, java-lts ]\n    env:\n      JAVA_LTS_MAJOR: " + LTS_OUTPUT + "\n")
+    prod, pr = (source.replace("java-version-file: .java-version\n",
+                              "distribution: zulu\n          java-version: " + LTS_OUTPUT + "\n          check-latest: true\n")
+                for source in (prod, pr))
     check_contract(prod, pr)
     for mutated in (
         pr.replace("dependency-graph: generate-and-upload", "dependency-graph: generate-and-submit"),
         pr.replace("contents: read", "contents: write", 1),
         pr.replace("cache-read-only: true", "cache-read-only: false"),
+        pr.replace("java-version: " + LTS_OUTPUT, "java-version: 25"),
+        pr.replace("JAVA_LTS_MAJOR: " + LTS_OUTPUT, "JAVA_LTS_MAJOR: 25"),
+        pr.replace("needs: [ headEvidence, java-lts ]", "needs: [ headEvidence ]"),
         pr.replace(FILTER_LINE, "dependency-graph-include-configurations: '.*'"),
         pr.replace(RUNTIME_SCOPE_ENV_LINE, "DEPENDENCY_GRAPH_RUNTIME_INCLUDE_CONFIGURATIONS: '.*'"),
         pr.replace("gradle/actions/dependency-submission@" + "3" * 40,
@@ -475,6 +377,9 @@ def main() -> int:
     classify_p.add_argument("--pull", type=Path, required=True)
     classify_p.add_argument("--pages", type=Path, required=True)
     classify_p.add_argument("--head", required=True)
+    classify_p.add_argument("--base", required=True)
+    classify_p.add_argument("--base-source", type=Path, required=True)
+    classify_p.add_argument("--head-source", type=Path, required=True)
     contract_p = sub.add_parser("check-contract")
     contract_p.add_argument("--production", type=Path, required=True)
     contract_p.add_argument("--pr-workflow", type=Path, required=True)
@@ -492,7 +397,9 @@ def main() -> int:
             required = classify(
                 json.loads(args.pull.read_text(encoding="utf-8")),
                 json.loads(args.pages.read_text(encoding="utf-8")),
-                args.head,
+                args.head, args.base,
+                args.base_source.read_text(encoding="utf-8"),
+                args.head_source.read_text(encoding="utf-8"),
             )
             print("required=" + str(required).lower())
         elif args.command == "check-contract":

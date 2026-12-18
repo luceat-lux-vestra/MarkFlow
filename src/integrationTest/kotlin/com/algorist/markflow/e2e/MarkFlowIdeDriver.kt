@@ -16,6 +16,9 @@ import com.intellij.driver.sdk.ui.components.common.JEditorUiComponent
 import com.intellij.driver.sdk.ui.components.common.ideFrame
 import com.intellij.driver.sdk.waitFor
 import java.awt.Point
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.Path
 import kotlin.time.Duration.Companion.seconds
 
 /**
@@ -101,6 +104,37 @@ class MarkFlowIdeDriver(private val driver: Driver) {
         val manager = driver.service<LafManagerRemote>()
         return driver.withContext(OnDispatcher.EDT) {
             manager.getCurrentUIThemeLookAndFeel().isDark()
+        }
+    }
+
+    fun ideThemeId(): String {
+        val manager = driver.service<LafManagerRemote>()
+        return driver.withContext(OnDispatcher.EDT) {
+            manager.getCurrentUIThemeLookAndFeel().getId()
+        }
+    }
+
+    /** Capture the original descriptor, avoiding internal theme lookup APIs. */
+    fun captureIdeThemeRestorer(): () -> Unit {
+        val manager = driver.service<LafManagerRemote>()
+        val original = driver.withContext(OnDispatcher.EDT) {
+            manager.getCurrentUIThemeLookAndFeel()
+        }
+        val id = driver.withContext(OnDispatcher.EDT) { original.getId() }
+        return {
+            driver.withContext(OnDispatcher.EDT) {
+                if (manager.getCurrentUIThemeLookAndFeel().getId() != id) {
+                    manager.setCurrentUIThemeLookAndFeel(original)
+                    manager.updateUI()
+                }
+            }
+            // The enclosing () -> Unit must not infer Unit as the SDK value type.
+            waitFor<String>(
+                message = "IntelliJ UI theme restores exact original id",
+                timeout = 20.seconds,
+                getter = { ideThemeId() },
+                checker = { actual -> actual == id },
+            )
         }
     }
 
@@ -225,15 +259,26 @@ class MarkFlowIdeDriver(private val driver: Driver) {
             checker = { offset -> offset == startOffset },
         )
 
-        repeat(length) {
+        // A shortcut dispatch is not an acknowledgement that the editor consumed the event.
+        // Observe each actual selection extension before issuing the next real shortcut.
+        // Fail on a missing extension rather than replaying a potentially delayed key.
+        for (index in 0 until length) {
+            val expectedEnd = startOffset + index + 1
             editor.invokeActionByShortcut("EditorRightWithSelection")
+            // Explicit value type prevents the enclosing Unit context from affecting SDK inference.
+            waitFor<Pair<Int, Int>>(
+                message = "keyboard selection acknowledges shortcut ${index + 1}/$length",
+                timeout = 10.seconds,
+                getter = { primarySelectionRange(editor) },
+                checker = { it.first == startOffset && it.second == expectedEnd },
+            )
         }
 
-        waitFor(
+        waitFor<Pair<Int, Int>>(
             message = "keyboard selection covers the exact requested source range",
             timeout = 10.seconds,
             getter = { primarySelectionRange(editor) },
-            checker = { (start, end) -> start == startOffset && end == endOffset },
+            checker = { it.first == startOffset && it.second == endOffset },
         )
     }
 
@@ -487,14 +532,22 @@ class MarkFlowIdeDriver(private val driver: Driver) {
             }
         }
 
-    fun save(editor: JEditorUiComponent) {
+    fun save(editor: JEditorUiComponent, fixturePath: Path, expectedSource: String) {
+        val expectedBytes = expectedSource.toByteArray(StandardCharsets.UTF_8)
         driver.invokeAction("SaveAll", component = editor.component)
+        // Since Platform 2026.2, VFS writes may complete after dirty tracking clears.
+        // Observe the external file, not VFS's already-updated view. Do not force a
+        // flush or repeat SaveAll: the product must persist naturally.
         waitFor(
-            message = "Markdown document is saved",
+            message = "SaveAll leaves a clean Document and persists exact Markdown bytes",
             timeout = 10.seconds,
-            getter = { isDirty(editor) },
-            checker = { dirty -> !dirty },
+            getter = {
+                observeMarkdownSave(expectedBytes, Files.readAllBytes(fixturePath), isDirty(editor))
+            },
+            checker = { it.complete },
         )
+        check(source(editor) == expectedSource) { "SaveAll changed the authoritative Markdown source" }
+        check(!isDirty(editor)) { "SaveAll left the authoritative Document dirty" }
     }
 
     fun close(editor: JEditorUiComponent) {
@@ -554,6 +607,7 @@ private interface LafManagerRemote {
 
 @Remote("com.intellij.ide.ui.laf.UIThemeLookAndFeelInfo")
 private interface UIThemeLookAndFeelInfoRemote {
+    fun getId(): String
     fun isDark(): Boolean
 }
 
@@ -637,4 +691,31 @@ private interface FoldRegionRemote {
     fun getEndOffset(): Int
     fun isValid(): Boolean
     fun isExpanded(): Boolean
+}
+
+/** Bounded, source-redacted evidence of external disk persistence, independent of VFS. */
+internal data class MarkdownSaveObservation(
+    val expectedSize: Int,
+    val actualSize: Int,
+    val firstMismatch: Int?,
+    val dirty: Boolean,
+) {
+    val complete: Boolean get() = !dirty && firstMismatch == null
+}
+
+internal fun observeMarkdownSave(expected: ByteArray, actual: ByteArray, dirty: Boolean): MarkdownSaveObservation {
+    val sharedSize = minOf(expected.size, actual.size)
+    val mismatch = (0 until sharedSize).firstOrNull { expected[it] != actual[it] }
+        ?: sharedSize.takeIf { expected.size != actual.size }
+    return MarkdownSaveObservation(expected.size, actual.size, mismatch, dirty)
+}
+
+internal fun checkMarkdownSaveEvidenceControls() {
+    val expected = "edited  \n".toByteArray(StandardCharsets.UTF_8)
+    val stale = "before  \n".toByteArray(StandardCharsets.UTF_8)
+    check(!observeMarkdownSave(expected, stale, false).complete)
+    check(!observeMarkdownSave(expected, expected.copyOf(expected.size - 1), false).complete)
+    check(!observeMarkdownSave(expected, expected + byteArrayOf(10), false).complete)
+    check(!observeMarkdownSave(expected, expected, true).complete)
+    check(observeMarkdownSave(expected, expected.copyOf(), false).complete)
 }

@@ -6,30 +6,53 @@ name: Native Runtime Evidence
 on:
   workflow_call:
     inputs:
+      primary_artifact_id:
+        type: string
+        required: false
+      primary_platform:
+        type: string
+        required: false
+      allow_local_primary:
+        type: boolean
+        required: false
+        default: false
+      force_all_probes:
+        type: boolean
+        required: false
+        default: false
+      java_lts:
+        required: true
+        type: string
       target_sha:
         required: false
         type: string
-  workflow_dispatch:
-    inputs:
-      target_sha:
-        description: Exact trusted main-history commit SHA to probe; defaults to the dispatch ref.
-        required: false
-        type: string
+
+# Cache access is enforced by GitHub, not only by Gradle's client settings.
+cache-mode: read
 
 permissions:
   contents: read
   pull-requests: read
+  actions: read
 
 concurrency:
-  group: native-runtime-evidence-${{ inputs.target_sha || github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: native-runtime-evidence-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  NATIVE_FLOOR_PLATFORM: '2026.2.3'
 
 jobs:
   target:
     name: Resolve exact native evidence target
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 5
+    env:
+      JAVA_LTS_MAJOR: ${{ inputs.java_lts }}
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 30
     outputs:
+      primary_package_id: ${{ inputs.primary_artifact_id || steps.primary_upload.outputs.artifact-id }}
+      primary_platform: ${{ inputs.primary_platform || steps.local_platform.outputs.platform }}
+      floor_package_id: ${{ steps.floor_upload.outputs.artifact-id }}
       source_sha: ${{ steps.resolve.outputs.source_sha }}
       run_derived_renderer: ${{ steps.route.outputs.run_derived_renderer }}
       run_native_derived_presentation: ${{ steps.route.outputs.run_native_derived_presentation }}
@@ -54,8 +77,17 @@ jobs:
           set -euo pipefail
           if [ "$EVENT_NAME" = "pull_request" ]; then
             SOURCE_SHA="$PR_HEAD_SHA"
-          else
+          elif [ "$EVENT_NAME" = "push" ]; then
+            test "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH" || {
+              echo "::error::Push Native evidence requires default branch refs/heads/$DEFAULT_BRANCH."
+              exit 1
+            }
+            SOURCE_SHA="$DISPATCH_SHA"
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             SOURCE_SHA="${REQUESTED_SHA:-$DISPATCH_SHA}"
+          else
+            echo "::error::Unsupported Native evidence event: $EVENT_NAME"
+            exit 1
           fi
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Recovery target is not an exact 40-hex commit SHA."; exit 1; }
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
@@ -78,10 +110,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
           PR_NUMBER: ${{ github.event.pull_request.number || '' }}
+          FORCE_ALL_PROBES: ${{ inputs.force_all_probes }}
         shell: bash
         run: |
           set -euo pipefail
-          if [ "$EVENT_NAME" != "pull_request" ]; then
+          if [ "$EVENT_NAME" != "pull_request" ] || [ "$FORCE_ALL_PROBES" = "true" ]; then
             for key in derived_renderer native_derived_presentation native_editing owned_file_editor_runtime native_host_resources native_image_import native_projection no_jcef_native_editing; do
               printf 'run_%s=true\n' "$key" >> "$GITHUB_OUTPUT"
             done
@@ -100,14 +133,13 @@ jobs:
           from pathlib import Path
 
           patterns = json.loads(r'''{"derived_renderer":[".github/workflows/native-runtime-evidence.yml","build.gradle.kts","gradle.properties","gradle/**","src/main/resources/META-INF/plugin.xml","src/main/resources/META-INF/markflow-jcef.xml","src/main/kotlin/com/algorist/markflow/renderer/**","src/main/kotlin/com/algorist/markflow/browser/MarkFlowWebviewResourceManager.kt","webview/package.json","webview/package-lock.json","webview/derived-renderer.html","webview/vite.derived-renderer.config.ts","webview/src/renderer/**","webview/src/app/derived-renderer-service.ts","webview/src/app/browser-derived-renderer-backends.ts"],"native_derived_presentation":[".github/workflows/native-runtime-evidence.yml","build.gradle.kts","gradle.properties","gradle/**","src/main/resources/META-INF/plugin.xml","src/main/resources/META-INF/markflow-jcef.xml","src/main/kotlin/com/algorist/markflow/editor/native/**","src/main/kotlin/com/algorist/markflow/renderer/**","src/main/kotlin/com/algorist/markflow/browser/MarkFlowWebviewResourceManager.kt","webview/package.json","webview/package-lock.json","webview/derived-renderer.html","webview/vite.derived-renderer.config.ts","webview/src/renderer/**","webview/src/app/derived-renderer-service.ts","webview/src/app/browser-derived-renderer-backends.ts"],"native_editing":[".github/workflows/native-runtime-evidence.yml","build.gradle.kts","gradle.properties","gradle/**","webview/package.json","webview/package-lock.json","src/main/resources/META-INF/plugin.xml","src/main/kotlin/com/algorist/markflow/editor/native/**","src/test/kotlin/com/algorist/markflow/editor/native/**","docs/architecture/native-edit-semantics.md","docs/architecture/native-editor-shell-selection.md","docs/architecture/native-markdown-projection-foundation.md","docs/architecture/README.md"],"owned_file_editor_runtime":[".github/workflows/native-runtime-evidence.yml","build.gradle.kts","gradle.properties","gradle/**","webview/package.json","webview/package-lock.json","src/main/resources/META-INF/plugin.xml","src/main/kotlin/com/algorist/markflow/editor/native/**","docs/architecture/native-editor-shell-selection.md","docs/architecture/0001-native-authority-projection-architecture.md"],"native_host_resources":[".github/workflows/native-runtime-evidence.yml","build.gradle.kts","gradle.properties","gradle/**","webview/package.json","webview/package-lock.json","src/main/resources/META-INF/plugin.xml","src/main/kotlin/com/algorist/markflow/editor/native/**","src/main/kotlin/com/algorist/markflow/trust/**","src/test/kotlin/com/algorist/markflow/editor/native/**","src/test/kotlin/com/algorist/markflow/trust/**","docs/architecture/native-host-resources.md"],"native_image_import":[".github/workflows/native-runtime-evidence.yml","build.gradle.kts","gradle.properties","gradle/**","webview/package.json","webview/package-lock.json","src/main/resources/META-INF/plugin.xml","src/main/kotlin/com/algorist/markflow/editor/native/**","src/main/kotlin/com/algorist/markflow/trust/**","src/test/kotlin/com/algorist/markflow/editor/native/**","src/test/kotlin/com/algorist/markflow/trust/**","docs/product/image-file-import-contract.md"],"native_projection":[".github/workflows/native-runtime-evidence.yml","build.gradle.kts","gradle.properties","gradle/**","webview/package.json","webview/package-lock.json","fixtures/markdown-fidelity/**","src/main/resources/META-INF/plugin.xml","src/main/kotlin/com/algorist/markflow/editor/native/**","src/test/kotlin/com/algorist/markflow/editor/native/**","docs/architecture/native-markdown-projection-foundation.md","docs/architecture/native-editor-shell-selection.md","docs/architecture/0001-native-authority-projection-architecture.md","docs/architecture/README.md"],"no_jcef_native_editing":[".github/workflows/native-runtime-evidence.yml","build.gradle.kts","gradle.properties","gradle/**","webview/package.json","webview/package-lock.json","src/main/resources/META-INF/plugin.xml","src/main/resources/META-INF/markflow-jcef.xml","src/main/kotlin/com/algorist/markflow/settings/**","src/main/kotlin/com/algorist/markflow/editor/native/**","docs/architecture/0002-mermaid-katex-renderer-continuity.md"]}''')
-          # A change to canonical routing or replacement-evidence trust
-          # topology affects every native probe.
+          # A change to canonical routing affects every native probe.
           for globs in patterns.values():
               globs.extend([
+                  ".github/scripts/runtime-package.py",
+                  ".github/scripts/run-owned-native-file-editor-probe.sh",
                   ".github/workflows/build.yml",
                   ".github/scripts/pr-ci-evidence-scope.py",
-                  ".github/scripts/replacement-head-evidence-reuse.py",
-                  ".github/scripts/replacement-head-evidence-proof.py",
               ])
           changed = [
               line.strip()
@@ -146,11 +178,101 @@ jobs:
                   print(f"{key}: {'RUN' if matched else 'SKIP'}")
           PY
 
+      - name: Require canonical package when primary probes are routed
+        if: ${{ (github.event_name == 'pull_request' || inputs.primary_artifact_id != '') && (steps.route.outputs.run_native_derived_presentation == 'true' || steps.route.outputs.run_native_editing == 'true' || steps.route.outputs.run_native_host_resources == 'true' || steps.route.outputs.run_native_image_import == 'true' || steps.route.outputs.run_native_projection == 'true') && !inputs.allow_local_primary }}
+        shell: bash
+        env:
+          PRIMARY_ID: ${{ inputs.primary_artifact_id }}
+          PRIMARY_PLATFORM: ${{ inputs.primary_platform }}
+        run: |
+          set -euo pipefail
+          [[ "$PRIMARY_ID" =~ ^[1-9][0-9]*$ ]] || exit 1
+          [[ "$PRIMARY_PLATFORM" =~ ^[0-9]+(\.[0-9]+)+$ ]] || exit 1
+
+      - name: Fetch source for SDK-specific package
+        if: ${{ (github.event_name == 'pull_request' || inputs.primary_artifact_id != '') && ((steps.route.outputs.run_derived_renderer == 'true' || steps.route.outputs.run_owned_file_editor_runtime == 'true' || steps.route.outputs.run_no_jcef_native_editing == 'true') || (inputs.allow_local_primary && inputs.primary_artifact_id == '' && (steps.route.outputs.run_native_derived_presentation == 'true' || steps.route.outputs.run_native_editing == 'true' || steps.route.outputs.run_native_host_resources == 'true' || steps.route.outputs.run_native_image_import == 'true' || steps.route.outputs.run_native_projection == 'true'))) }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || (github.event_name == 'workflow_dispatch' && inputs.target_sha || github.sha) }}
+          persist-credentials: false
+
+      - name: Setup Java for SDK-specific package
+        if: ${{ (github.event_name == 'pull_request' || inputs.primary_artifact_id != '') && ((steps.route.outputs.run_derived_renderer == 'true' || steps.route.outputs.run_owned_file_editor_runtime == 'true' || steps.route.outputs.run_no_jcef_native_editing == 'true') || (inputs.allow_local_primary && inputs.primary_artifact_id == '' && (steps.route.outputs.run_native_derived_presentation == 'true' || steps.route.outputs.run_native_editing == 'true' || steps.route.outputs.run_native_host_resources == 'true' || steps.route.outputs.run_native_image_import == 'true' || steps.route.outputs.run_native_projection == 'true'))) }}
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: zulu
+          java-version: ${{ inputs.java_lts }}
+          check-latest: true
+
+      - name: Setup Gradle for SDK-specific package
+        if: ${{ (github.event_name == 'pull_request' || inputs.primary_artifact_id != '') && ((steps.route.outputs.run_derived_renderer == 'true' || steps.route.outputs.run_owned_file_editor_runtime == 'true' || steps.route.outputs.run_no_jcef_native_editing == 'true') || (inputs.allow_local_primary && inputs.primary_artifact_id == '' && (steps.route.outputs.run_native_derived_presentation == 'true' || steps.route.outputs.run_native_editing == 'true' || steps.route.outputs.run_native_host_resources == 'true' || steps.route.outputs.run_native_image_import == 'true' || steps.route.outputs.run_native_projection == 'true'))) }}
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          cache-read-only: true
+
+      - name: Build local primary package for native-only docs route
+        if: ${{ github.event_name == 'pull_request' && inputs.allow_local_primary && inputs.primary_artifact_id == '' && (steps.route.outputs.run_native_derived_presentation == 'true' || steps.route.outputs.run_native_editing == 'true' || steps.route.outputs.run_native_host_resources == 'true' || steps.route.outputs.run_native_image_import == 'true' || steps.route.outputs.run_native_projection == 'true') }}
+        id: local_platform
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ steps.resolve.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          [ "$GITHUB_EVENT_NAME" = pull_request ]
+          [ "$(git rev-parse HEAD)" = "$SOURCE_SHA" ]
+          python3 .github/scripts/runtime-package.py self-test
+          platform="$(python3 .github/scripts/runtime-package.py platform)"
+          export MARKFLOW_EXPECTED_CANONICAL_PLATFORM="$platform"
+          ./gradlew buildPlugin --stacktrace
+          python3 .github/scripts/runtime-package.py produce --directory build/native-local-primary --source "$SOURCE_SHA" --platform "$platform"
+          printf 'platform=%s\n' "$platform" >> "$GITHUB_OUTPUT"
+
+      - name: Upload local primary SDK package
+        if: ${{ github.event_name == 'pull_request' && inputs.allow_local_primary && inputs.primary_artifact_id == '' && (steps.route.outputs.run_native_derived_presentation == 'true' || steps.route.outputs.run_native_editing == 'true' || steps.route.outputs.run_native_host_resources == 'true' || steps.route.outputs.run_native_image_import == 'true' || steps.route.outputs.run_native_projection == 'true') }}
+        id: primary_upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: runtime-local-primary-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            build/native-local-primary/plugin.zip
+            build/native-local-primary/manifest.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Build compatibility SDK package once
+        if: ${{ (github.event_name == 'pull_request' || inputs.primary_artifact_id != '') && (steps.route.outputs.run_derived_renderer == 'true' || steps.route.outputs.run_owned_file_editor_runtime == 'true' || steps.route.outputs.run_no_jcef_native_editing == 'true') }}
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ steps.resolve.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          [ "$(git rev-parse HEAD)" = "$SOURCE_SHA" ]
+          python3 .github/scripts/runtime-package.py self-test
+          rm -rf build/distributions
+          export MARKFLOW_EXPECTED_CANONICAL_PLATFORM="$NATIVE_FLOOR_PLATFORM"
+          ./gradlew buildPlugin -PplatformVersion="$NATIVE_FLOOR_PLATFORM" --stacktrace
+          python3 .github/scripts/runtime-package.py produce --directory build/native-floor-package --source "$SOURCE_SHA" --platform "$NATIVE_FLOOR_PLATFORM"
+
+      - name: Upload compatibility SDK package
+        if: ${{ (github.event_name == 'pull_request' || inputs.primary_artifact_id != '') && (steps.route.outputs.run_derived_renderer == 'true' || steps.route.outputs.run_owned_file_editor_runtime == 'true' || steps.route.outputs.run_no_jcef_native_editing == 'true') }}
+        id: floor_upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: runtime-floor-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            build/native-floor-package/plugin.zip
+            build/native-floor-package/manifest.json
+          if-no-files-found: error
+          retention-days: 14
+
+
   derived_renderer:
     needs: target
     if: needs.target.outputs.run_derived_renderer == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     name: Isolated JCEF renderer (${{ matrix.id }})
-    runs-on: ubuntu-24.04-arm
+    env:
+      JAVA_LTS_MAJOR: ${{ inputs.java_lts }}
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -181,8 +303,17 @@ jobs:
       - name: Fetch Sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ needs.target.outputs.source_sha }}
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || (github.event_name == 'workflow_dispatch' && inputs.target_sha || github.sha) }}
           persist-credentials: false
+
+      - name: Verify resolved exact source checkout
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.target.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [ "$(git rev-parse HEAD)" = "$SOURCE_SHA" ]
 
       - name: Record dispatched validation target
         if: ${{ github.event_name == 'workflow_dispatch' }}
@@ -192,16 +323,43 @@ jobs:
           printf 'Validation target: %s\n' "$TARGET_SHA"
 
       - name: Setup Java
-        uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
-          java-version: 25
+          java-version: ${{ inputs.java_lts }}
+          check-latest: true
 
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
         with:
           cache-read-only: true
+
+      - name: Require exact SDK package identity
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
+        shell: bash
+        env:
+          PACKAGE_ID: ${{ needs.target.outputs.floor_package_id }}
+        run: |
+          set -euo pipefail
+          [[ "$PACKAGE_ID" =~ ^[1-9][0-9]*$ ]] || exit 1
+
+      - name: Download exact SDK package
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.target.outputs.floor_package_id }}
+          path: build/runtime-package
+
+      - name: Verify exact SDK package and stage native sandbox input
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.target.outputs.source_sha }}
+          PACKAGE_PLATFORM: ${{ matrix.platform_version }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/runtime-package.py consume --consumer native --source "$SOURCE_SHA" --platform "$PACKAGE_PLATFORM"
 
       - name: Start virtual display
         shell: bash
@@ -346,6 +504,8 @@ jobs:
         with:
           name: derived-renderer-evidence-${{ matrix.id }}
           path: |
+            build/runtime-package/manifest.json
+            build/runtime-package/installed-manifest.txt
             build/derived-renderer-probe/evidence.json
             build/derived-renderer-probe/mermaid-math-literal-fallback.png
             build/derived-renderer-probe/mermaid-math-literal-fallback.svg
@@ -357,26 +517,64 @@ jobs:
     needs: target
     if: needs.target.outputs.run_native_derived_presentation == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     name: Real IntelliJ native derived presentation probe
-    runs-on: ubuntu-24.04-arm
+    env:
+      JAVA_LTS_MAJOR: ${{ inputs.java_lts }}
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 15
     steps:
       - name: Fetch Sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ needs.target.outputs.source_sha }}
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || (github.event_name == 'workflow_dispatch' && inputs.target_sha || github.sha) }}
           persist-credentials: false
 
+      - name: Verify resolved exact source checkout
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.target.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [ "$(git rev-parse HEAD)" = "$SOURCE_SHA" ]
+
       - name: Setup Java
-        uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
-          java-version: 25
+          java-version: ${{ inputs.java_lts }}
+          check-latest: true
 
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
         with:
           cache-read-only: true
+
+      - name: Require exact SDK package identity
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
+        shell: bash
+        env:
+          PACKAGE_ID: ${{ needs.target.outputs.primary_package_id }}
+        run: |
+          set -euo pipefail
+          [[ "$PACKAGE_ID" =~ ^[1-9][0-9]*$ ]] || exit 1
+
+      - name: Download exact SDK package
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.target.outputs.primary_package_id }}
+          path: build/runtime-package
+
+      - name: Verify exact SDK package and stage native sandbox input
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.target.outputs.source_sha }}
+          PACKAGE_PLATFORM: ${{ needs.target.outputs.primary_platform }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/runtime-package.py consume --consumer native --source "$SOURCE_SHA" --platform "$PACKAGE_PLATFORM"
 
       - name: Start virtual display
         shell: bash
@@ -479,6 +677,8 @@ jobs:
         with:
           name: native-derived-presentation-evidence
           path: |
+            build/runtime-package/manifest.json
+            build/runtime-package/installed-manifest.txt
             build/native-derived-presentation-probe/evidence.json
             .intellijPlatform/sandbox/**/idea.log
             ${{ runner.temp }}/markflow-native-derived-xvfb.log
@@ -488,26 +688,80 @@ jobs:
     needs: target
     if: needs.target.outputs.run_native_editing == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     name: Real IntelliJ native editing probe
-    runs-on: ubuntu-24.04-arm
+    env:
+      JAVA_LTS_MAJOR: ${{ inputs.java_lts }}
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 15
     steps:
       - name: Fetch Sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ needs.target.outputs.source_sha }}
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || (github.event_name == 'workflow_dispatch' && inputs.target_sha || github.sha) }}
           persist-credentials: false
 
+      - name: Verify resolved exact source checkout
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.target.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [ "$(git rev-parse HEAD)" = "$SOURCE_SHA" ]
+
       - name: Setup Java
-        uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
-          java-version: 25
+          java-version: ${{ inputs.java_lts }}
+          check-latest: true
 
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
         with:
           cache-read-only: true
+
+      - name: Require exact SDK package identity
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
+        shell: bash
+        env:
+          PACKAGE_ID: ${{ needs.target.outputs.primary_package_id }}
+        run: |
+          set -euo pipefail
+          [[ "$PACKAGE_ID" =~ ^[1-9][0-9]*$ ]] || exit 1
+
+      - name: Download exact SDK package
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.target.outputs.primary_package_id }}
+          path: build/runtime-package
+
+      - name: Verify exact SDK package and stage native sandbox input
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.target.outputs.source_sha }}
+          PACKAGE_PLATFORM: ${{ needs.target.outputs.primary_platform }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/runtime-package.py consume --consumer native --source "$SOURCE_SHA" --platform "$PACKAGE_PLATFORM"
+
+      - name: Reject accidental product rebuild in packaged Native mode
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          log=build/runtime-package/rebuild-negative.log
+          if ./gradlew buildPlugin --dry-run >"$log" 2>&1; then
+            cat "$log"
+            echo "::error::Packaged Native mode accepted a product rebuild graph"
+            exit 1
+          fi
+          grep -Fq 'PACKAGED_NATIVE_REBUILD_FORBIDDEN:' "$log" || {
+            cat "$log"
+            exit 1
+          }
 
       - name: Start virtual display
         shell: bash
@@ -673,6 +927,9 @@ jobs:
         with:
           name: native-editing-evidence
           path: |
+            build/runtime-package/manifest.json
+            build/runtime-package/installed-manifest.txt
+            build/runtime-package/rebuild-negative.log
             build/native-editing-probe/evidence.json
             build/native-editing-probe/parity.json
             .intellijPlatform/sandbox/**/idea.log
@@ -682,33 +939,34 @@ jobs:
   owned_file_editor_runtime:
     needs: target
     if: needs.target.outputs.run_owned_file_editor_runtime == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
-    name: Owned native FileEditor runtime evidence (${{ matrix.id }})
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - id: jcef-enabled
-            task: runIdeForOwnedNativeFileEditorRuntimeProbe
-            evidence: build/owned-native-file-editor-runtime/evidence-jcef.json
-            expect_jcef: "true"
-          - id: jcef-plugin-absent
-            task: runIdeForOwnedNativeFileEditorRuntimeNoJcefProbe
-            evidence: build/owned-native-file-editor-runtime/evidence-no-jcef.json
-            expect_jcef: "false"
+    name: Owned native FileEditor runtime evidence (isolated modes, shared SDK)
+    env:
+      JAVA_LTS_MAJOR: ${{ inputs.java_lts }}
+    runs-on: ubuntu-26.04-arm
+    # Two independent 12-minute probe timeouts plus shared setup and uploads.
+    timeout-minutes: 30
     steps:
       - name: Fetch Sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ needs.target.outputs.source_sha }}
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || (github.event_name == 'workflow_dispatch' && inputs.target_sha || github.sha) }}
           persist-credentials: false
 
+      - name: Verify resolved exact source checkout
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.target.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [ "$(git rev-parse HEAD)" = "$SOURCE_SHA" ]
+
       - name: Setup Java
-        uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
-          java-version: 25
+          java-version: ${{ inputs.java_lts }}
+          check-latest: true
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
@@ -724,161 +982,150 @@ jobs:
           sudo apt-get install -y --no-install-recommends libegl1
           ldconfig -p | grep -F libEGL.so.1
 
-      - name: Start virtual display
-        shell: bash
-        run: |
-          set -euo pipefail
-          Xvfb :99 -screen 0 1920x1080x24 >"$RUNNER_TEMP/markflow-owned-native-file-editor-runtime-xvfb.log" 2>&1 &
-          printf 'DISPLAY=:99\n' >> "$GITHUB_ENV"
-
-      - name: Run Owned native FileEditor runtime evidence
-        shell: bash
-        run: |
-          set -euo pipefail
-          timeout --signal=TERM --kill-after=15s 12m ./gradlew "${{ matrix.task }}" -PplatformVersion=2026.2.3 --stacktrace
-
-      - name: Validate owned native FileEditor runtime evidence
+      - name: Require exact SDK package identity
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
         shell: bash
         env:
-          EVIDENCE_PATH: ${{ matrix.evidence }}
-          EXPECT_JCEF: ${{ matrix.expect_jcef }}
+          PACKAGE_ID: ${{ needs.target.outputs.floor_package_id }}
         run: |
           set -euo pipefail
-          python3 - <<'PY'
-          import json
-          import os
-          from pathlib import Path
+          [[ "$PACKAGE_ID" =~ ^[1-9][0-9]*$ ]] || exit 1
 
-          path = Path(os.environ['EVIDENCE_PATH'])
-          if not path.is_file():
-              raise SystemExit(f'owned FileEditor runtime evidence did not produce {path}')
-          evidence = json.loads(path.read_text(encoding='utf-8'))
-          expected_jcef = os.environ['EXPECT_JCEF'] == 'true'
+      - name: Download exact SDK package
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.target.outputs.floor_package_id }}
+          path: build/runtime-package
 
-          # Always emit the raw proof ledger before enforcing PASS so an INCOMPLETE/FAIL
-          # remains diagnosable from the Actions log without downloading the artifact.
-          print(
-              f"owned FileEditor raw evidence: verdict={evidence.get('verdict')} "
-              f"mode={'JCEF' if expected_jcef else 'NO_JCEF'} "
-              f"ideBuild={evidence.get('ideBuild')}"
-          )
-          for case in evidence.get('cases') or []:
-              print(
-                  f"case {case.get('id')}: outcome={case.get('outcome')} "
-                  f"detail={case.get('detail')}"
-              )
-          for snapshot in evidence.get('resourceSnapshots') or []:
-              print(f"resource: {snapshot}")
+      # Manual recovery may target a main-history commit that predates this helper.
+      - name: Resolve and pin owned FileEditor probe inputs
+        id: owned_inputs
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          helper="$(mktemp "$RUNNER_TEMP/markflow-owned-probe.XXXXXX")"
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            [[ "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]
+            gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/.github/scripts/run-owned-native-file-editor-probe.sh?ref=$WORKFLOW_SHA" > "$helper"
+          else
+            [ "$GITHUB_EVENT_NAME" = pull_request ] || [ "$GITHUB_EVENT_NAME" = push ]
+            cp .github/scripts/run-owned-native-file-editor-probe.sh "$helper"
+          fi
+          if [ "$GITHUB_EVENT_NAME" != workflow_dispatch ] || { [ -f build/runtime-package/plugin.zip ] && [ -f build/runtime-package/manifest.json ]; }; then
+            printf 'package_sha256=%s\n' "$(sha256sum build/runtime-package/plugin.zip | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
+            printf 'manifest_sha256=%s\n' "$(sha256sum build/runtime-package/manifest.json | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
+          fi
+          [ -s "$helper" ]
+          printf 'helper_path=%s\n' "$helper" >> "$GITHUB_OUTPUT"
+          printf 'helper_sha256=%s\n' "$(sha256sum "$helper" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
 
-          if evidence.get('schemaVersion') != 1:
-              raise SystemExit(f"unexpected owned FileEditor runtime evidence schema: {evidence.get('schemaVersion')}")
-          if evidence.get('selectedShell') != 'MARKFLOW_OWNED_NATIVE_FILE_EDITOR_PRODUCTION':
-              raise SystemExit(f"unexpected owned FileEditor production shell: {evidence.get('selectedShell')}")
-          if evidence.get('expectJcef') is not expected_jcef:
-              raise SystemExit(f"owned FileEditor JCEF mode mismatch: {evidence.get('expectJcef')} vs {expected_jcef}")
-          if evidence.get('verdict') != 'PASS':
-              raise SystemExit(f"owned FileEditor runtime verdict is not PASS: {evidence.get('verdict')}")
+      # No-JCEF runs first: the JCEF runtime can leave a JetBrains user daemon.
+      - name: Run runIdeForOwnedNativeFileEditorRuntimeNoJcefProbe in isolated worktree
+        id: no_jcef
+        continue-on-error: true
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.target.outputs.source_sha }}
+          PROBE_RUNNER: ${{ steps.owned_inputs.outputs.helper_path }}
+          PROBE_RUNNER_SHA256: ${{ steps.owned_inputs.outputs.helper_sha256 }}
+          EXPECTED_PACKAGE_SHA256: ${{ steps.owned_inputs.outputs.package_sha256 }}
+          EXPECTED_MANIFEST_SHA256: ${{ steps.owned_inputs.outputs.manifest_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$PROBE_RUNNER_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          [ "$(sha256sum "$PROBE_RUNNER" | cut -d ' ' -f1)" = "$PROBE_RUNNER_SHA256" ]
+          bash "$PROBE_RUNNER" jcef-plugin-absent
 
-          required = {
-              'runtime-boundary',
-              'provider-coexistence-and-ordering',
-              'same-authoritative-document',
-              'provider-selection-and-default-order',
-              'presentation-ownership-isolation',
-              'bidirectional-native-editing',
-              'native-keymap-clipboard-multicaret',
-              'owned-split-lifecycle-isolation',
-              'file-editor-state',
-              'ime-undo-redo-save',
-              'save-close-reopen',
-              'provider-selection-persistence-finding',
-              'lazy-derived-runtime-boundary',
-              'resource-sweep-1-5-20',
-              'final-lifecycle',
-          }
-          cases = evidence.get('cases') or []
-          by_id = {case.get('id'): case for case in cases}
-          if set(by_id) != required:
-              raise SystemExit(
-                  f"owned FileEditor runtime case contract mismatch: missing={sorted(required - set(by_id))}, "
-                  f"unexpected={sorted(set(by_id) - required)}"
-              )
-          failed = [case_id for case_id in required if by_id[case_id].get('outcome') != 'PASS']
-          if failed:
-              raise SystemExit(f"owned FileEditor runtime cases failed: {failed}")
+      - name: Run runIdeForOwnedNativeFileEditorRuntimeProbe in isolated worktree
+        id: jcef
+        continue-on-error: true
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.target.outputs.source_sha }}
+          PROBE_RUNNER: ${{ steps.owned_inputs.outputs.helper_path }}
+          PROBE_RUNNER_SHA256: ${{ steps.owned_inputs.outputs.helper_sha256 }}
+          EXPECTED_PACKAGE_SHA256: ${{ steps.owned_inputs.outputs.package_sha256 }}
+          EXPECTED_MANIFEST_SHA256: ${{ steps.owned_inputs.outputs.manifest_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$PROBE_RUNNER_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          [ "$(sha256sum "$PROBE_RUNNER" | cut -d ' ' -f1)" = "$PROBE_RUNNER_SHA256" ]
+          bash "$PROBE_RUNNER" jcef-enabled
 
-          same_doc = str(by_id['same-authoritative-document'].get('detail', ''))
-          if 'sameDocument=true' not in same_doc or 'distinctEditors=true' not in same_doc:
-              raise SystemExit(f'owned FileEditor same-Document evidence incomplete: {same_doc}')
-          isolation = str(by_id['presentation-ownership-isolation'].get('detail', ''))
-          if 'ownedControllers=1' not in isolation or 'leakedControllers=0' not in isolation:
-              raise SystemExit(f'owned FileEditor presentation isolation incomplete: {isolation}')
-          bidirectional = str(by_id['bidirectional-native-editing'].get('detail', ''))
-          if 'customSyncProtocol=false' not in bidirectional:
-              raise SystemExit(f'owned FileEditor source-authority evidence incomplete: {bidirectional}')
-          derived = str(by_id['lazy-derived-runtime-boundary'].get('detail', ''))
-          if expected_jcef:
-              if 'renderRequests=0' in derived:
-                  raise SystemExit(f'owned FileEditor JCEF-enabled derived path never requested renderer: {derived}')
-          else:
-              for marker in ('renderRequests=0', 'rendererFactories=0', 'sourceEditingAlive=true'):
-                  if marker not in derived:
-                      raise SystemExit(f'owned FileEditor no-JCEF degradation missing {marker}: {derived}')
-
-          snapshots = evidence.get('resourceSnapshots') or []
-          names = {snapshot.get('name') for snapshot in snapshots}
-          for name in ('baseline', 'production-owned-one'):
-              if name not in names:
-                  raise SystemExit(f'owned FileEditor resource snapshot missing {name}: {sorted(names)}')
-          if not expected_jcef:
-              for name in ('production-owned-1', 'production-owned-5', 'production-owned-20', 'after-resource-cleanup'):
-                  if name not in names:
-                      raise SystemExit(f'owned FileEditor no-JCEF resource sweep missing {name}: {sorted(names)}')
-              cleanup = next(snapshot for snapshot in snapshots if snapshot.get('name') == 'after-resource-cleanup')
-              if cleanup.get('ownedEditors') != 0 or cleanup.get('ownedPresentationOwners') != 0:
-                  raise SystemExit(f'owned FileEditor resource cleanup leaked owned state: {cleanup}')
-
-          final = str(by_id['final-lifecycle'].get('detail', ''))
-          for marker in ('ownedEditors=0', 'ownedPresentationOwners=0', 'leakedEvidenceEditors=0'):
-              if marker not in final:
-                  raise SystemExit(f'owned FileEditor final lifecycle missing {marker}: {final}')
-
-          print(f"owned FileEditor mode={'JCEF' if expected_jcef else 'NO_JCEF'} PASS")
-          for case_id in sorted(required):
-              print(f"{case_id}: {by_id[case_id].get('detail')}")
-          for snapshot in snapshots:
-              print('resource:', snapshot)
-          PY
-
-      - name: Upload owned native FileEditor runtime evidence
+      - name: Upload owned native FileEditor runtime evidence (jcef-enabled)
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: owned-native-file-editor-runtime-evidence-${{ matrix.id }}
+          name: owned-native-file-editor-runtime-evidence-jcef-enabled
           path: |
-            ${{ matrix.evidence }}
-            .intellijPlatform/sandbox/**/idea.log
-            ${{ runner.temp }}/markflow-owned-native-file-editor-runtime-xvfb.log
+            ${{ runner.temp }}/markflow-owned-native/jcef-enabled/build/runtime-package/manifest.json
+            ${{ runner.temp }}/markflow-owned-native/jcef-enabled/build/runtime-package/installed-manifest.txt
+            ${{ runner.temp }}/markflow-owned-native/jcef-enabled/build/owned-native-file-editor-runtime/evidence-jcef.json
+            ${{ runner.temp }}/markflow-owned-native/jcef-enabled/.intellijPlatform/sandbox/**/idea.log
+            ${{ runner.temp }}/markflow-owned-native/jcef-enabled/markflow-owned-native-file-editor-runtime-xvfb.log
           if-no-files-found: warn
+
+      - name: Upload owned native FileEditor runtime evidence (jcef-plugin-absent)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: owned-native-file-editor-runtime-evidence-jcef-plugin-absent
+          path: |
+            ${{ runner.temp }}/markflow-owned-native/jcef-plugin-absent/build/runtime-package/manifest.json
+            ${{ runner.temp }}/markflow-owned-native/jcef-plugin-absent/build/runtime-package/installed-manifest.txt
+            ${{ runner.temp }}/markflow-owned-native/jcef-plugin-absent/build/owned-native-file-editor-runtime/evidence-no-jcef.json
+            ${{ runner.temp }}/markflow-owned-native/jcef-plugin-absent/.intellijPlatform/sandbox/**/idea.log
+            ${{ runner.temp }}/markflow-owned-native/jcef-plugin-absent/markflow-owned-native-file-editor-runtime-xvfb.log
+          if-no-files-found: warn
+
+      - name: Require both independent owned FileEditor proofs
+        if: ${{ always() }}
+        shell: bash
+        env:
+          JCEF_OUTCOME: ${{ steps.jcef.outcome }}
+          NO_JCEF_OUTCOME: ${{ steps.no_jcef.outcome }}
+        run: |
+          set -euo pipefail
+          [ "$JCEF_OUTCOME" = success ] && [ "$NO_JCEF_OUTCOME" = success ] || {
+            echo "::error::Owned FileEditor proofs did not both pass: JCEF=$JCEF_OUTCOME NO_JCEF=$NO_JCEF_OUTCOME"
+            exit 1
+          }
+
 
   native_host_resources:
     needs: target
     if: needs.target.outputs.run_native_host_resources == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     name: Real IntelliJ native host resources probe
-    runs-on: ubuntu-24.04-arm
+    env:
+      JAVA_LTS_MAJOR: ${{ inputs.java_lts }}
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 15
     steps:
       - name: Fetch Sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ needs.target.outputs.source_sha }}
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || (github.event_name == 'workflow_dispatch' && inputs.target_sha || github.sha) }}
           persist-credentials: false
 
+      - name: Verify resolved exact source checkout
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.target.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [ "$(git rev-parse HEAD)" = "$SOURCE_SHA" ]
+
       - name: Setup Java
-        uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
-          java-version: 25
+          java-version: ${{ inputs.java_lts }}
+          check-latest: true
 
 
       - name: Setup Gradle
@@ -900,6 +1147,32 @@ jobs:
             echo 'native host-resource implementation depends on forbidden browser/JCEF/loopback capability surface' >&2
             exit 1
           fi
+
+      - name: Require exact SDK package identity
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
+        shell: bash
+        env:
+          PACKAGE_ID: ${{ needs.target.outputs.primary_package_id }}
+        run: |
+          set -euo pipefail
+          [[ "$PACKAGE_ID" =~ ^[1-9][0-9]*$ ]] || exit 1
+
+      - name: Download exact SDK package
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.target.outputs.primary_package_id }}
+          path: build/runtime-package
+
+      - name: Verify exact SDK package and stage native sandbox input
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.target.outputs.source_sha }}
+          PACKAGE_PLATFORM: ${{ needs.target.outputs.primary_platform }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/runtime-package.py consume --consumer native --source "$SOURCE_SHA" --platform "$PACKAGE_PLATFORM"
 
       - name: Start virtual display
         shell: bash
@@ -1006,6 +1279,8 @@ jobs:
         with:
           name: native-host-resources-evidence
           path: |
+            build/runtime-package/manifest.json
+            build/runtime-package/installed-manifest.txt
             build/native-host-resources-probe/evidence.json
             .intellijPlatform/sandbox/**/idea.log
             ${{ runner.temp }}/markflow-native-host-resources-xvfb.log
@@ -1015,20 +1290,32 @@ jobs:
     needs: target
     if: needs.target.outputs.run_native_image_import == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     name: Real IntelliJ native image import probe
-    runs-on: ubuntu-24.04-arm
+    env:
+      JAVA_LTS_MAJOR: ${{ inputs.java_lts }}
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 15
     steps:
       - name: Fetch Sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ needs.target.outputs.source_sha }}
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || (github.event_name == 'workflow_dispatch' && inputs.target_sha || github.sha) }}
           persist-credentials: false
 
+      - name: Verify resolved exact source checkout
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.target.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [ "$(git rev-parse HEAD)" = "$SOURCE_SHA" ]
+
       - name: Setup Java
-        uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
-          java-version: 25
+          java-version: ${{ inputs.java_lts }}
+          check-latest: true
 
 
       - name: Setup Gradle
@@ -1062,6 +1349,32 @@ jobs:
             echo 'native image import depends on forbidden browser/JCEF/loopback capability surface' >&2
             exit 1
           fi
+
+      - name: Require exact SDK package identity
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
+        shell: bash
+        env:
+          PACKAGE_ID: ${{ needs.target.outputs.primary_package_id }}
+        run: |
+          set -euo pipefail
+          [[ "$PACKAGE_ID" =~ ^[1-9][0-9]*$ ]] || exit 1
+
+      - name: Download exact SDK package
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.target.outputs.primary_package_id }}
+          path: build/runtime-package
+
+      - name: Verify exact SDK package and stage native sandbox input
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.target.outputs.source_sha }}
+          PACKAGE_PLATFORM: ${{ needs.target.outputs.primary_platform }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/runtime-package.py consume --consumer native --source "$SOURCE_SHA" --platform "$PACKAGE_PLATFORM"
 
       - name: Start virtual display
         shell: bash
@@ -1157,7 +1470,7 @@ jobs:
               raise SystemExit(f'gesture hardening verdict is not PASS: {gesture}')
           gesture_required = {
               'file-drop-single-multi-stable-order': ('dropSingle=true', 'dropMulti=2', 'stableOrder=true', 'insertedAtResolvedCaret=true'),
-              'mixed-file-list-atomic-rejection': ('mixedFileListRecognized=true', 'atomicReject=true', 'sourceStable=true', 'filesCreated=0'),
+              'mixed-file-list-delegation': ('mixedFileListClaimed=false', 'delegated=true', 'sourceStable=true', 'filesCreated=0'),
               'case-insensitive-multi-collision-reservation': ('caseInsensitiveReservation=true', 'sameBasenameMulti=true', 'suffixes=-2,-3', 'overwrite=false', 'preexistingBytesStable=true'),
           }
           gesture_cases = gesture.get('cases') or []
@@ -1245,6 +1558,8 @@ jobs:
         with:
           name: native-image-import-evidence
           path: |
+            build/runtime-package/manifest.json
+            build/runtime-package/installed-manifest.txt
             build/native-image-import-probe/evidence.json
             build/native-image-import-probe/gesture-hardening.json
             build/native-image-import-probe/destination-race.json
@@ -1257,26 +1572,64 @@ jobs:
     needs: target
     if: needs.target.outputs.run_native_projection == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     name: Real IntelliJ native projection probe
-    runs-on: ubuntu-24.04-arm
+    env:
+      JAVA_LTS_MAJOR: ${{ inputs.java_lts }}
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 15
     steps:
       - name: Fetch Sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ needs.target.outputs.source_sha }}
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || (github.event_name == 'workflow_dispatch' && inputs.target_sha || github.sha) }}
           persist-credentials: false
 
+      - name: Verify resolved exact source checkout
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.target.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [ "$(git rev-parse HEAD)" = "$SOURCE_SHA" ]
+
       - name: Setup Java
-        uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
-          java-version: 25
+          java-version: ${{ inputs.java_lts }}
+          check-latest: true
 
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
         with:
           cache-read-only: true
+
+      - name: Require exact SDK package identity
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
+        shell: bash
+        env:
+          PACKAGE_ID: ${{ needs.target.outputs.primary_package_id }}
+        run: |
+          set -euo pipefail
+          [[ "$PACKAGE_ID" =~ ^[1-9][0-9]*$ ]] || exit 1
+
+      - name: Download exact SDK package
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.target.outputs.primary_package_id }}
+          path: build/runtime-package
+
+      - name: Verify exact SDK package and stage native sandbox input
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.target.outputs.source_sha }}
+          PACKAGE_PLATFORM: ${{ needs.target.outputs.primary_platform }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/runtime-package.py consume --consumer native --source "$SOURCE_SHA" --platform "$PACKAGE_PLATFORM"
 
       - name: Start virtual display
         shell: bash
@@ -1477,6 +1830,8 @@ jobs:
         with:
           name: native-projection-evidence
           path: |
+            build/runtime-package/manifest.json
+            build/runtime-package/installed-manifest.txt
             build/native-projection-probe/evidence.json
             build/native-projection-probe/parity.json
             .intellijPlatform/sandbox/**/idea.log
@@ -1487,7 +1842,9 @@ jobs:
     needs: target
     if: needs.target.outputs.run_no_jcef_native_editing == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     name: No-JCEF owned FileEditor (${{ matrix.id }})
-    runs-on: ubuntu-24.04-arm
+    env:
+      JAVA_LTS_MAJOR: ${{ inputs.java_lts }}
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -1499,20 +1856,56 @@ jobs:
       - name: Fetch Sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ needs.target.outputs.source_sha }}
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || (github.event_name == 'workflow_dispatch' && inputs.target_sha || github.sha) }}
           persist-credentials: false
 
+      - name: Verify resolved exact source checkout
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.target.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [ "$(git rev-parse HEAD)" = "$SOURCE_SHA" ]
+
       - name: Setup Java
-        uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
-          java-version: 25
+          java-version: ${{ inputs.java_lts }}
+          check-latest: true
 
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
         with:
           cache-read-only: true
+
+      - name: Require exact SDK package identity
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
+        shell: bash
+        env:
+          PACKAGE_ID: ${{ needs.target.outputs.floor_package_id }}
+        run: |
+          set -euo pipefail
+          [[ "$PACKAGE_ID" =~ ^[1-9][0-9]*$ ]] || exit 1
+
+      - name: Download exact SDK package
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.target.outputs.floor_package_id }}
+          path: build/runtime-package
+
+      - name: Verify exact SDK package and stage native sandbox input
+        if: github.event_name == 'pull_request' || inputs.primary_artifact_id != ''
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.target.outputs.source_sha }}
+          PACKAGE_PLATFORM: ${{ matrix.platform_version }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/runtime-package.py consume --consumer native --source "$SOURCE_SHA" --platform "$PACKAGE_PLATFORM"
 
       - name: Start virtual display
         shell: bash
@@ -1633,6 +2026,8 @@ jobs:
         with:
           name: no-jcef-native-editing-evidence-${{ matrix.id }}
           path: |
+            build/runtime-package/manifest.json
+            build/runtime-package/installed-manifest.txt
             build/no-jcef-native-editing-probe/evidence.json
             .intellijPlatform/sandbox/**/idea.log
             .intellijPlatform/sandbox/**/bg-wa/**
@@ -1643,7 +2038,7 @@ jobs:
     name: Native runtime evidence gate
     if: ${{ always() }}
     needs: [ target, derived_renderer, native_derived_presentation, native_editing, owned_file_editor_runtime, native_host_resources, native_image_import, native_projection, no_jcef_native_editing ]
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 5
     steps:
       - name: Require every routed native proof

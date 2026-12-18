@@ -43,14 +43,15 @@ class MarkFlowStarterHeadingRobotTest {
         val sandbox = Files.createTempDirectory("markflow-350-heading-robot-")
         val project = sandbox.resolve("project")
         val fixture = project.resolve("heading-robot.md")
-        val output = Path.of("build/e2e-evidence/derived-content/heading-robot").toAbsolutePath()
+        val output = Path.of("build/e2e-evidence/core-editing/heading-robot").toAbsolutePath()
         Files.createDirectories(output)
         val timing = StarterLifecycleTimingProbe("heading-robot",
-            Path.of("build/e2e-evidence/derived-content/heading-robot"))
+            Path.of("build/e2e-evidence/core-editing/heading-robot"))
         try {
             check(Path.of("src/integrationTest/resources/projects/markdown-smoke")
                 .toAbsolutePath().toFile().copyRecursively(project.toFile(), overwrite = true))
             Files.writeString(fixture, source, StandardCharsets.UTF_8)
+            prepareMarkdownFixtureProject(project)
             timing.begin()
             Starter.newContext(
                 testName = "markflow-350-real-os-heading-fold-click",
@@ -64,6 +65,7 @@ class MarkFlowStarterHeadingRobotTest {
                 addSystemProperty("jb.consents.confirmation.enabled", false)
             }.runIdeWithDriver().useDriverAndCloseIde {
                 waitForIndicators(5.minutes)
+                verifyMarkdownFixtureProject(this, project)
                 timing.ideReady()
                 val driver = this
                 val markFlow = MarkFlowIdeDriver(driver)

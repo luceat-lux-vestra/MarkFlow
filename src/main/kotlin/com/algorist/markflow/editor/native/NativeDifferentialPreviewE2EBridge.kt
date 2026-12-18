@@ -1,11 +1,13 @@
 package com.algorist.markflow.editor.native
 
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.fileEditor.FileEditor
 import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.fileEditor.ex.FileEditorProviderManager
+import com.intellij.psi.PsiDocumentManager
 import java.awt.AWTEvent
 import java.awt.Component
 import java.awt.Container
@@ -26,14 +28,14 @@ import org.cef.handler.CefLoadHandlerAdapter
 import org.cef.handler.CefLoadHandler
 import org.cef.browser.CefFrame
 import org.cef.network.CefRequest
-import java.util.concurrent.atomic.AtomicBoolean
 import java.awt.Rectangle
 import java.nio.file.Files
 import java.nio.file.Path
 
 /**
  * #353 Starter-only seam to the genuine bundled IntelliJ Markdown Preview.
- * No product registration, source mutation, or synthetic renderer.
+ * No product registration, arbitrary source mutation, or synthetic renderer;
+ * document text replacement is restricted to the test-owned __markflow_bundled_reference__.md file.
  * An upstream platform internal change fails closed at the inspected boundary.
  */
 @Suppress("unused")
@@ -49,10 +51,8 @@ internal object NativeDifferentialPreviewE2EBridge {
     // browser long enough to prove native close completion before the corpus
     // creates another bundled Preview.
     private var lastDetachedReferenceBrowser: JBCefBrowser? = null
+    private var lastDetachedReferenceCefBrowser: CefBrowser? = null
     private var lastDetachedReferencePanelIdentity: Int? = null
-    private var lastDetachedReferenceBeforeClose = AtomicBoolean(true)
-    private var nextDetachedReferenceCloseMarker: Path? = null
-    private var lastDetachedReferenceCloseMarker: Path? = null
     // Exactly one diagnostic listener per live bundled Preview; removed before
     // that panel's normal disposal so successive iterations do not accumulate it.
     private data class ReferenceLoadTrace(
@@ -654,7 +654,6 @@ internal object NativeDifferentialPreviewE2EBridge {
         blockInlays.forEach { inlay ->
             val renderer = inlay.renderer
             val owned = when (renderer) {
-                is NativeHeadingInlayRenderer -> "heading_inlay" to renderer.sourceRange
                 is NativeBlockQuoteInlayRenderer -> "blockquote_inlay" to renderer.sourceRange
                 is NativeFencedCodeInlayRenderer -> "fenced_code_inlay" to renderer.sourceRange
                 is NativeIndentedCodeInlayRenderer -> "indented_code_inlay" to renderer.sourceRange
@@ -959,6 +958,8 @@ internal object NativeDifferentialPreviewE2EBridge {
             "visible_y=" + region.y,
             "visible_width=" + region.width,
             "visible_height=" + region.height,
+            "mermaid_presentation_width=" +
+                (normalizeMermaidPresentationWidth(region.width)?.toString() ?: "UNAVAILABLE"),
             "raster_count=" + records.size,
         ).joinToString(separator = "\n")
         return header + "\n" + records.joinToString(separator = "\n", postfix = "\n")
@@ -1135,11 +1136,12 @@ internal object NativeDifferentialPreviewE2EBridge {
             !rasterAspectPreserved(320, 180, 1, 1)
 
     /**
-     * #350/#353 source-line geometry ledger, measured from installed production
-     * NativeHeadingInlayRenderer instances (never from estimated CSS or screenshots).
-     * These native-only measurements are NOT platform-preview parity evidence.
-     * No source mutation, renderer substitution, or tolerance-based acceptance.
+     * Source-line geometry ledger measured from the installed production heading replacement.
+     * CustomFold and same-start inline fallback are the only supported native heading surfaces.
      */
+    // Observes the exact CustomFoldRegion production surface; the product controller
+    // already isolates this pinned IntelliJ experimental API.
+    @Suppress("UnstableApiUsage")
     fun nativeHeadingSourceGeometry(editor: Editor): String {
         ApplicationManager.getApplication().assertIsDispatchThread()
         val document = editor.document
@@ -1153,28 +1155,41 @@ internal object NativeDifferentialPreviewE2EBridge {
             val offset = document.getLineStartOffset(line)
             return editor.logicalPositionToXY(editor.offsetToLogicalPosition(offset)).y
         }
+        data class InstalledHeading(
+            val sourceRange: ProjectionRange,
+            val height: Int,
+            val boundsY: Int,
+            val boundsHeight: Int,
+        )
+        val custom = editor.foldingModel.allFoldRegions
+            .filterIsInstance<com.intellij.openapi.editor.CustomFoldRegion>()
+            .mapNotNull { fold ->
+                val renderer = fold.renderer as? NativeHeadingCustomFoldRenderer ?: return@mapNotNull null
+                if (!fold.isValid || fold.isExpanded) return@mapNotNull null
+                val y = editor.offsetToXY(fold.startOffset).y
+                InstalledHeading(renderer.sourceRange, fold.heightInPixels, y, fold.heightInPixels)
+            }
+        val inline = editor.inlayModel.getInlineElementsInRange(0, document.textLength)
+            .mapNotNull { inlay ->
+                val renderer = inlay.renderer as? NativeHeadingInlineFoldRenderer ?: return@mapNotNull null
+                if (!inlay.isValid) return@mapNotNull null
+                val bounds = inlay.bounds ?: return@mapNotNull null
+                InstalledHeading(renderer.sourceRange, inlay.heightInPixels, bounds.y, bounds.height)
+            }
+        val installed = (custom + inline).sortedBy { it.sourceRange.startOffset }
         val baseHeight = editor.lineHeight
         check(baseHeight > 0) { "Native editor line height is unavailable" }
-        val inlays = editor.inlayModel.getBlockElementsInRange(0, document.textLength)
-            .filter { it.renderer is NativeHeadingInlayRenderer }
-            .sortedBy { (it.renderer as NativeHeadingInlayRenderer).sourceRange.startOffset }
-        // Stable first installed ATX inlay is the cumulative reference point.
-        // Avoid mutable origin state inside mapNotNull: Qodana correctly rejects
-        // constant-condition checks that appear to initialize on each iteration.
-        val firstHeadingLine = inlays.asSequence().mapNotNull { inlay ->
-            val sourceLine = document.getLineNumber(
-                (inlay.renderer as NativeHeadingInlayRenderer).sourceRange.startOffset
-            )
+        val firstHeadingLine = installed.asSequence().mapNotNull { presentation ->
+            val sourceLine = document.getLineNumber(presentation.sourceRange.startOffset)
             sourceLine.takeIf { heading.containsMatchIn(lineText(it)) }
         }.firstOrNull()
         val firstHeadingY = firstHeadingLine?.let(::lineY)
         val cumulativeNativeExcess = mutableListOf<Long>()
-        val rows = inlays.mapNotNull { inlay ->
-            val renderer = inlay.renderer as NativeHeadingInlayRenderer
-            val sourceLine = document.getLineNumber(renderer.sourceRange.startOffset)
+        val rows = installed.mapNotNull { presentation ->
+            val sourceLine = document.getLineNumber(presentation.sourceRange.startOffset)
             val match = heading.find(lineText(sourceLine))?.takeIf { it.range.first == 0 }
-                ?: return@mapNotNull null // Setext is handled in a later corpus slice.
-            val endLine = document.getLineNumber(renderer.sourceRange.endOffset)
+                ?: return@mapNotNull null
+            val endLine = document.getLineNumber(presentation.sourceRange.endOffset)
             val nextContentLine = (endLine + 1 until document.lineCount)
                 .firstOrNull { lineText(it).isNotBlank() }
                 ?: error("No following content checkpoint for ATX source line " + sourceLine)
@@ -1190,11 +1205,10 @@ internal object NativeDifferentialPreviewE2EBridge {
                 nextY - requireNotNull(firstHeadingY), baseHeight,
             )
             cumulativeNativeExcess += cumulativePx
-            val bounds = inlay.bounds
             listOf(
                 "level=" + match.groupValues[1].length,
                 "source_line_zero_based=" + sourceLine,
-                "source_offset=" + renderer.sourceRange.startOffset,
+                "source_offset=" + presentation.sourceRange.startOffset,
                 "following_line_zero_based=" + nextContentLine,
                 "following_offset=" + document.getLineStartOffset(nextContentLine),
                 "heading_y_document_px=" + startY,
@@ -1205,18 +1219,15 @@ internal object NativeDifferentialPreviewE2EBridge {
                 "measured_span_px=" + measuredPx,
                 "native_extra_px=" + excessPx,
                 "cumulative_native_extra_px=" + cumulativePx,
-                "inlay_height_px=" + inlay.heightInPixels,
-                "inlay_bounds_y=" + (bounds?.y?.toString() ?: "UNAVAILABLE"),
-                "inlay_bounds_height=" + (bounds?.height?.toString() ?: "UNAVAILABLE"),
+                "presentation_height_px=" + presentation.height,
+                "presentation_bounds_y=" + presentation.boundsY,
+                "presentation_bounds_height=" + presentation.boundsHeight,
             ).joinToString(separator = "\t")
         }
         val atxSourceCount = (0 until document.lineCount)
             .count { heading.find(lineText(it))?.range?.first == 0 }
-        // Raw prefix count is diagnostic only: ATX-looking lines inside fenced
-        // code are not real Markdown headings. The selected H1–H6 fixture
-        // applies an exact expected installed-inlay count in the Starter test.
         return listOf(
-            "schema=markflow-native-heading-source-geometry/v1",
+            "schema=markflow-native-heading-source-geometry/v2",
             "geometry_scope=NATIVE_ONLY_NO_PLATFORM_PARITY",
             "base_line_height_px=" + baseHeight,
             "raw_atx_prefixed_line_count=" + atxSourceCount,
@@ -1253,8 +1264,6 @@ internal object NativeDifferentialPreviewE2EBridge {
             it is com.intellij.openapi.editor.CustomFoldRegion &&
                 it.renderer is NativeHeadingCustomFoldRenderer
         }
-        val additiveInlays = editor.inlayModel.getBlockElementsInRange(0, doc.textLength)
-            .count { it.renderer is NativeHeadingInlayRenderer }
         val coStartInlines = editor.inlayModel.getInlineElementsInRange(0, doc.textLength)
             .filter { it.isValid && it.renderer is NativeHeadingInlineFoldRenderer }
         val headingPattern = Regex("^ {0,3}(#{1,6})(?:[ \\t]+|$)")
@@ -1282,10 +1291,10 @@ internal object NativeDifferentialPreviewE2EBridge {
             val installed = custom.singleOrNull {
                 (it.renderer as NativeHeadingCustomFoldRenderer).sourceRange.startOffset == start
             }
-            val inlinePilot = coStartInlines.singleOrNull {
+            val inlineFallback = coStartInlines.singleOrNull {
                 (it.renderer as NativeHeadingInlineFoldRenderer).sourceRange.startOffset == start
             }
-            val pilotSourceFold = if (inlinePilot == null) null else folds.singleOrNull {
+            val fallbackSourceFold = if (inlineFallback == null) null else folds.singleOrNull {
                 it !is com.intellij.openapi.editor.CustomFoldRegion &&
                     it.isValid && !it.isExpanded &&
                     it.startOffset == start && it.endOffset == end
@@ -1302,30 +1311,23 @@ internal object NativeDifferentialPreviewE2EBridge {
                     ":expanded=" + it.isExpanded
             }
             val origin = installed?.let { editor.offsetToXY(it.startOffset) }
-            // Same declared native font as the opt-in heading renderer.
-            // Records paint inputs, NOT inferred ink boundaries.
-            val font = NativeHeadingPreviewTypographyPilot.font(editor, index + 1)
+            // Match the production editor-native heading typography. Records paint inputs,
+            // not inferred ink boundaries or historical Preview CSS.
+            val font = nativeHeadingFont(editor, index + 1)
+            val horizontalPadding = NativeHeadingLayoutMetrics.horizontalPadding(editor)
             val text = lineText(line).trimStart('#', ' ', '\t')
             val fm = editor.contentComponent.getFontMetrics(font)
-            // Match the real B-pilot drawString baseline inputs for the
-            // installed CustomFold (H2-H6) or Inline (H1) renderer.
+            // Match the production drawString baseline inputs for the
+            // installed CustomFold (H2-H6) or inline fallback (H1) renderer.
             // Paint input is NOT an independently observed raster baseline.
             val paintBaseline = if (installed != null) {
-                val pad = when (index + 1) {
-                    1 -> 10
-                    2 -> 8
-                    3 -> 7
-                    4 -> 6
-                    5 -> 5
-                    else -> 4
-                }
                 requireNotNull(origin).y + maxOf(
-                    fm.ascent + pad,
+                    fm.ascent,
                     (installed.heightInPixels + fm.ascent - fm.descent) / 2,
                 )
             } else {
-                val inline = requireNotNull(inlinePilot) {
-                    "E19 H1 pilot is not installed for paint baseline evidence"
+                val inline = requireNotNull(inlineFallback) {
+                    "H1 inline fallback is not installed for paint baseline evidence"
                 }
                 requireNotNull(inline.bounds).y + maxOf(
                     fm.ascent, (inline.heightInPixels + fm.ascent - fm.descent) / 2,
@@ -1343,17 +1345,18 @@ internal object NativeDifferentialPreviewE2EBridge {
                 "fold_origin_y_document_px=" + (origin?.y ?: "UNAVAILABLE"),
                 "fold_width_px=" + (installed?.widthInPixels ?: "UNAVAILABLE"),
                 "fold_height_px=" + (installed?.heightInPixels ?: "UNAVAILABLE"),
-                "inline_pilot_status=" + (if (inlinePilot != null) "INSTALLED_UNREVIEWED" else "ABSENT"),
-                "inline_pilot_source_fold=" + (if (pilotSourceFold != null) "COLLAPSED_OWN_CANDIDATE" else "ABSENT"),
-                "inline_pilot_width_px=" + (inlinePilot?.widthInPixels ?: "UNAVAILABLE"),
-                "inline_pilot_height_px=" + (inlinePilot?.heightInPixels ?: "UNAVAILABLE"),
-                "inline_pilot_bounds_y_px=" + (inlinePilot?.bounds?.y ?: "UNAVAILABLE"),
+                "inline_fallback_status=" + (if (inlineFallback != null) "INSTALLED" else "ABSENT"),
+                "inline_fallback_source_fold=" + (if (fallbackSourceFold != null) "COLLAPSED_OWN_SOURCE" else "ABSENT"),
+                "inline_fallback_width_px=" + (inlineFallback?.widthInPixels ?: "UNAVAILABLE"),
+                "inline_fallback_height_px=" + (inlineFallback?.heightInPixels ?: "UNAVAILABLE"),
+                "inline_fallback_bounds_y_px=" + (inlineFallback?.bounds?.y ?: "UNAVAILABLE"),
                 "heading_y_document_px=" + headingY,
                 "native_paint_font_family=" + font.family,
                 "native_paint_font_size_px=" + "%.3f".format(java.util.Locale.ROOT, font.size2D),
                 "native_paint_font_weight=BOLD",
                 "native_paint_text_width_px=" + fm.stringWidth(text),
-                "native_paint_text_origin_x_document_px=" + ((origin?.x ?: editor.offsetToXY(start).x) + 4),
+                "native_paint_text_origin_x_document_px=" +
+                    ((origin?.x ?: editor.offsetToXY(start).x) + horizontalPadding),
                 "native_paint_font_ascent_px=" + fm.ascent,
                 "native_paint_font_descent_px=" + fm.descent,
                 "native_paint_baseline_document_px=" + paintBaseline,
@@ -1372,9 +1375,8 @@ internal object NativeDifferentialPreviewE2EBridge {
             "geometry_scope=NATIVE_ONLY_NO_PLATFORM_PARITY",
             "measured_atx_heading_count=" + custom.size,
             "missing_heading_levels=" + absent.joinToString(","),
-            "legacy_heading_inlay_count=" + additiveInlays,
-            "co_start_inline_pilot_count=" + coStartInlines.size,
-            "foreign_fold_count_including_pilot_owned_normal_fold=" + foreign.size,
+            "co_start_inline_fallback_count=" + coStartInlines.size,
+            "foreign_or_owned_normal_fold_count=" + foreign.size,
             "editor_is_showing=" + editor.contentComponent.isShowing,
             "plain_line_height_px=" + editor.lineHeight,
             "native_body_font_family=" + editor.contentComponent.font.family,
@@ -1399,7 +1401,9 @@ internal object NativeDifferentialPreviewE2EBridge {
     fun showReferenceAtSourceLine(editor: Editor, line: Int): String {
         ApplicationManager.getApplication().assertIsDispatchThread()
         require(line in 0 until editor.document.lineCount) { "Invalid source anchor line" }
-        val (selected, preview) = editors(editor)
+        val selectedAndPreview = editors(editor)
+        val selected = selectedAndPreview.first
+        val preview = selectedAndPreview.second
         selectReferenceEditor(editor, selected)
         selected.setLayout(TextEditorWithPreview.Layout.SHOW_PREVIEW)
         // This is intentionally panel-independent. The bundled Preview attaches its
@@ -1422,7 +1426,7 @@ internal object NativeDifferentialPreviewE2EBridge {
     fun reResolveReferenceSourceAnchor(editor: Editor, line: Int): String {
         ApplicationManager.getApplication().assertIsDispatchThread()
         require(line in 0 until editor.document.lineCount) { "Invalid source anchor line" }
-        val (_, preview) = editors(editor)
+        val preview = editors(editor).second
         val panel = checkNotNull(previewPanel(preview)) {
             "Bundled Markdown Preview panel is not attached"
         } as? JBCefBrowser ?: error(
@@ -1455,7 +1459,7 @@ internal object NativeDifferentialPreviewE2EBridge {
         require(sourceOffset in 0 until editor.document.textLength) {
             "Invalid exact source offset"
         }
-        val (_, preview) = editors(editor)
+        val preview = editors(editor).second
         val panel = checkNotNull(previewPanel(preview)) {
             "Bundled Markdown Preview panel is not attached"
         } as? JBCefBrowser ?: error(
@@ -1511,7 +1515,7 @@ internal object NativeDifferentialPreviewE2EBridge {
     fun reResolveReferenceAtPlatformLineEnd(editor: Editor, line: Int): String {
         ApplicationManager.getApplication().assertIsDispatchThread()
         require(line in 0 until editor.document.lineCount) { "Invalid source coordinate line" }
-        val (_, preview) = editors(editor)
+        val preview = editors(editor).second
         val panel = checkNotNull(previewPanel(preview)) {
             "Bundled Markdown Preview panel is not attached"
         } as? JBCefBrowser ?: error(
@@ -1538,20 +1542,20 @@ internal object NativeDifferentialPreviewE2EBridge {
 
     fun referenceShowing(editor: Editor): Boolean {
         ApplicationManager.getApplication().assertIsDispatchThread()
-        val (_, preview) = editors(editor)
+        val preview = editors(editor).second
         val component = preview.component
         return component.isShowing && component.width > 100 && component.height > 100
     }
 
     fun referencePanelAttached(editor: Editor): Boolean {
         ApplicationManager.getApplication().assertIsDispatchThread()
-        val (_, preview) = editors(editor)
+        val preview = editors(editor).second
         return previewPanel(preview) != null
     }
 
     fun referencePanelShowing(editor: Editor): Boolean {
         ApplicationManager.getApplication().assertIsDispatchThread()
-        val (_, preview) = editors(editor)
+        val preview = editors(editor).second
         val panel = previewPanel(preview) ?: return false
         val panelComponent = panel.javaClass.methods
             .firstOrNull { it.name == "getComponent" && it.parameterCount == 0 }
@@ -1594,7 +1598,7 @@ internal object NativeDifferentialPreviewE2EBridge {
      */
     fun referenceBrowserIdentity(editor: Editor): String {
         ApplicationManager.getApplication().assertIsDispatchThread()
-        val (_, preview) = editors(editor)
+        val preview = editors(editor).second
         val panel = checkNotNull(previewPanel(preview)) {
             "Bundled Markdown Preview has no active browser panel"
         }
@@ -1627,7 +1631,7 @@ internal object NativeDifferentialPreviewE2EBridge {
     fun installReferenceLoadTrace(editor: Editor, traceFile: String) {
         ApplicationManager.getApplication().assertIsDispatchThread()
         check(referenceLoadTrace == null) { "Previous bundled Preview load trace was not removed" }
-        val (_, preview) = editors(editor)
+        val preview = editors(editor).second
         val panel = checkNotNull(previewPanel(preview)) {
             "Bundled Preview was not attached for load trace"
         }
@@ -1712,7 +1716,7 @@ internal object NativeDifferentialPreviewE2EBridge {
      */
     fun requestReferenceRenderedTextProbe(editor: Editor, probePath: String) {
         ApplicationManager.getApplication().assertIsDispatchThread()
-        val (_, preview) = editors(editor)
+        val preview = editors(editor).second
         val panel = checkNotNull(previewPanel(preview)) { "No bundled Preview for DOM text probe" }
         val browser = panel as? JBCefBrowser
             ?: error("Bundled Markdown panel is not JBCefBrowser: " + panel.javaClass.name)
@@ -1772,7 +1776,9 @@ internal object NativeDifferentialPreviewE2EBridge {
 
     fun previewLifecycleEvidence(editor: Editor): String {
         ApplicationManager.getApplication().assertIsDispatchThread()
-        val (selected, preview) = editors(editor)
+        val selectedAndPreview = editors(editor)
+        val selected = selectedAndPreview.first
+        val preview = selectedAndPreview.second
         val panel = previewPanel(preview)
         val panelComponent = panel?.javaClass?.methods
             ?.firstOrNull { it.name == "getComponent" && it.parameterCount == 0 }
@@ -1820,7 +1826,9 @@ internal object NativeDifferentialPreviewE2EBridge {
      */
     fun prepareReferenceSplitAtOpen(editor: Editor): String {
         ApplicationManager.getApplication().assertIsDispatchThread()
-        val (selected, preview) = editors(editor)
+        val selectedAndPreview = editors(editor)
+        val selected = selectedAndPreview.first
+        val preview = selectedAndPreview.second
         selectReferenceEditor(editor, selected)
         check(!previewDisposed(preview)) { "New bundled Markdown Preview is already disposed" }
         val before = checkNotNull(selected.getLayout()) { "Bundled Preview layout is null at open" }
@@ -1845,6 +1853,38 @@ internal object NativeDifferentialPreviewE2EBridge {
     fun sourceText(editor: Editor): String {
         ApplicationManager.getApplication().assertIsDispatchThread()
         return editor.document.text
+    }
+    fun replaceReferenceDocumentText(editor: Editor, text: String): Long {
+        ApplicationManager.getApplication().assertIsDispatchThread()
+        val file = fileFor(editor)
+        require(file.name == "__markflow_bundled_reference__.md") {
+            "Differential document swap is restricted to __markflow_bundled_reference__.md: " +
+                file.name
+        }
+        val project = requireNotNull(editor.project) {
+            "Differential reference editor has no project"
+        }
+        val normalized = text.replace("\r\n", "\n").replace('\r', '\n')
+        return WriteCommandAction.writeCommandAction(project).compute<Long, RuntimeException> {
+            editor.document.setText(normalized)
+            PsiDocumentManager.getInstance(project).commitDocument(editor.document)
+            FileDocumentManager.getInstance().saveDocument(editor.document)
+            editor.document.modificationStamp
+        }
+    }
+    fun reloadReferencePreview(editor: Editor, offset: Int) {
+        ApplicationManager.getApplication().assertIsDispatchThread()
+        val file = fileFor(editor)
+        require(file.name == "__markflow_bundled_reference__.md") {
+            "Differential preview reload is restricted to __markflow_bundled_reference__.md: " +
+                file.name
+        }
+        val preview = editors(editor).second
+        val panel = checkNotNull(previewPanel(preview)) {
+            "Bundled Markdown Preview panel is not attached"
+        }
+        val method = panel.javaClass.getMethod("reloadWithOffset", Int::class.javaPrimitiveType)
+        method.invoke(panel, offset.coerceAtLeast(0))
     }
     fun sourceStamp(editor: Editor): Long {
         ApplicationManager.getApplication().assertIsDispatchThread()
@@ -1919,27 +1959,11 @@ internal object NativeDifferentialPreviewE2EBridge {
         return listOf(rect.x, rect.y, rect.width, rect.height).joinToString(",")
     }
 
-    /**
-     * Arm a one-shot host-visible marker for the next bundled Preview close.
-     * The CEF life-span callback writes this file from the IDE process, while
-     * the Starter test polls Files.exists() in its own process. This keeps the
-     * native-close timeout independent of Driver RPC / EDT responsiveness.
-     */
-    fun armDetachedReferenceBrowserCloseMarker(markerPath: String) {
-        ApplicationManager.getApplication().assertIsDispatchThread()
-        val marker = Path.of(markerPath).toAbsolutePath().normalize()
-        val parent = requireNotNull(marker.parent) { "Native-close marker has no parent" }
-        Files.createDirectories(parent)
-        Files.deleteIfExists(marker)
-        nextDetachedReferenceCloseMarker = marker
-    }
-
     fun restoreNative(editor: Editor) {
         ApplicationManager.getApplication().assertIsDispatchThread()
-        val (selected, preview) = editors(editor)
-        val closeMarker = nextDetachedReferenceCloseMarker
-        nextDetachedReferenceCloseMarker = null
-        lastDetachedReferenceCloseMarker = closeMarker
+        val selectedAndPreview = editors(editor)
+        val selected = selectedAndPreview.first
+        val preview = selectedAndPreview.second
         // Stop diagnostic load listeners before the genuine JCEF disposal path.
         // Do not retain one per iteration on a shared client.
         referenceLoadTrace?.let { loadTrace ->
@@ -1960,78 +1984,25 @@ internal object NativeDifferentialPreviewE2EBridge {
             )
             referenceLoadTrace = null
         }
-        // Capture the actual JBCefBrowser before MarkdownPreviewFileEditor hides
-        // and nulls its panel. Do not clear an existing tracker when the panel is
-        // already detached: normal acceptance may restore native earlier and the
-        // finally block still owns the native-close barrier.
+        // Capture the exact platform-owned JBCefBrowser/CefBrowser pair before
+        // MarkdownPreviewFileEditor hides and nulls its panel. Native close
+        // completion is observed from JCEF's own CefBrowser.isClosed state; do
+        // not add a late CefLifeSpanHandler because JBCefBrowserBase's built-in
+        // onBeforeClose handler may remove later handlers during dispatch.
+        //
+        // Do not clear an existing tracker when the panel is already detached:
+        // normal acceptance may restore native earlier and the finally block
+        // still owns the native-close barrier for that exact captured browser.
         previewPanel(preview)?.let { panel ->
             val browser = panel as? JBCefBrowser
                 ?: error("Bundled Markdown panel is not JBCefBrowser: " + panel.javaClass.name)
             val cefBrowser = browser.getCefBrowser()
-            val beforeClose = AtomicBoolean(false)
-            val panelIdentity = System.identityHashCode(panel)
-            val browserIdentity = System.identityHashCode(browser)
-            // Diagnostic-only event journal. In particular, a missing marker alone
-            // cannot distinguish a missing native callback from a swallowed
-            // filesystem write failure. Persist native callbacks on their own
-            // thread; the host timeout must not make a Driver/EDT round-trip.
-            val eventLog = closeMarker?.resolveSibling("native-close.events")
-            fun recordNativeCloseEvent(phase: String, closingBrowser: CefBrowser? = null) {
-                eventLog?.let { log ->
-                    runCatching {
-                        Files.writeString(
-                            log,
-                            "timestamp_ms=" + System.currentTimeMillis() +
-                                " phase=" + phase +
-                                " thread=" + Thread.currentThread().name +
-                                " panel_identity=" + panelIdentity +
-                                " browser_identity=" + browserIdentity +
-                                " cef_identity=" + System.identityHashCode(cefBrowser) +
-                                " callback_cef_identity=" +
-                                    (closingBrowser?.let { System.identityHashCode(it) } ?: "NONE") +
-                                " cef_same=" + (closingBrowser === cefBrowser) + "\n",
-                            java.nio.file.StandardOpenOption.CREATE,
-                            java.nio.file.StandardOpenOption.APPEND,
-                        )
-                    }
-                }
+            check(!cefBrowser.isClosed) {
+                "Bundled Markdown CefBrowser was already closed before native restore"
             }
-            recordNativeCloseEvent("handler-registration-start")
-            browser.getJBCefClient().addLifeSpanHandler(
-                object : CefLifeSpanHandlerAdapter() {
-                    override fun doClose(closingBrowser: CefBrowser): Boolean {
-                        recordNativeCloseEvent("cef-do-close", closingBrowser)
-                        return false // Preserve CefLifeSpanHandlerAdapter default behavior.
-                    }
-
-                    override fun onBeforeClose(closingBrowser: CefBrowser) {
-                        recordNativeCloseEvent("cef-on-before-close", closingBrowser)
-                        if (closingBrowser === cefBrowser && beforeClose.compareAndSet(false, true)) {
-                            closeMarker?.let { marker ->
-                                val write = runCatching {
-                                    Files.writeString(
-                                        marker,
-                                        "schema=markflow-bundled-preview-native-close-marker/v1\n" +
-                                            "panel_identity=" + panelIdentity + "\n" +
-                                            "browser_identity=" + browserIdentity + "\n" +
-                                            "cef_before_close_observed=true\n"
-                                    )
-                                }
-                                recordNativeCloseEvent(
-                                    if (write.isSuccess) "native-marker-written" else
-                                        "native-marker-write-failed-" +
-                                            write.exceptionOrNull()?.javaClass?.simpleName
-                                )
-                            }
-                        }
-                    }
-                },
-                cefBrowser,
-            )
-            recordNativeCloseEvent("handler-registered")
             lastDetachedReferenceBrowser = browser
-            lastDetachedReferencePanelIdentity = panelIdentity
-            lastDetachedReferenceBeforeClose = beforeClose
+            lastDetachedReferenceCefBrowser = cefBrowser
+            lastDetachedReferencePanelIdentity = System.identityHashCode(panel)
         }
         selected.setLayout(TextEditorWithPreview.Layout.SHOW_EDITOR)
         // Do not select the MarkFlow-owned provider yet. MarkdownPreviewFileEditor
@@ -2043,28 +2014,38 @@ internal object NativeDifferentialPreviewE2EBridge {
 
     fun completeNativeRestore(editor: Editor): Boolean {
         ApplicationManager.getApplication().assertIsDispatchThread()
-        val (_, preview) = editors(editor)
+        val preview = editors(editor).second
         if (previewPanel(preview) != null) return false
         selectOwnedEditor(editor)
         return nativeShowing(editor)
     }
 
+    /**
+     * JCEF-owned native-close authority for the exact bundled Preview browser
+     * captured by restoreNative(). CefBrowser_N sets isClosed from its native
+     * onBeforeClose path, after lifespan-handler dispatch. This remains a
+     * read-only test observation and never closes/disposes bundled Markdown.
+     */
+    fun detachedReferenceBrowserClosed(): Boolean {
+        ApplicationManager.getApplication().assertIsDispatchThread()
+        return lastDetachedReferenceCefBrowser?.isClosed == true
+    }
+
     fun detachedReferenceBrowserEvidence(): String {
         ApplicationManager.getApplication().assertIsDispatchThread()
         val browser = lastDetachedReferenceBrowser
-        val beforeCloseObserved = lastDetachedReferenceBeforeClose.get()
+        val cefBrowser = lastDetachedReferenceCefBrowser
+        val nativeClosed = cefBrowser?.isClosed == true
         return listOf(
-            "schema=markflow-bundled-preview-native-close/v1",
-            "tracked=" + (browser != null),
+            "schema=markflow-bundled-preview-native-close/v2",
+            "tracked=" + (browser != null && cefBrowser != null),
             "panel_identity=" + (lastDetachedReferencePanelIdentity?.toString() ?: "NONE"),
             "browser_identity=" + (browser?.let { System.identityHashCode(it) }?.toString() ?: "NONE"),
-            "jbcef_disposed=" + (browser?.isDisposed ?: true),
-            "cef_before_close_observed=" + beforeCloseObserved,
-            "close_marker=" + (lastDetachedReferenceCloseMarker?.toString() ?: "NONE"),
-            "close_marker_exists=" +
-                (lastDetachedReferenceCloseMarker?.let { Files.exists(it) } ?: false),
-            "native_close_complete=" + (browser == null ||
-                (browser.isDisposed && beforeCloseObserved)),
+            "cef_identity=" + (cefBrowser?.let { System.identityHashCode(it) }?.toString() ?: "NONE"),
+            "jbcef_disposed=" + (browser?.isDisposed ?: false),
+            "cef_is_closing=" + (cefBrowser?.isClosing ?: false),
+            "cef_is_closed=" + nativeClosed,
+            "native_close_complete=" + nativeClosed,
         ).joinToString(separator = "\n", postfix = "\n")
     }
 

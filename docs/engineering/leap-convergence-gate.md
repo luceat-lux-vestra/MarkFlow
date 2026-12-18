@@ -32,7 +32,7 @@ Required user-path coverage remains:
 - split-editor behavior where the Driver path is stable;
 - renderer-unavailable degraded editing.
 
-For ordinary product PRs, each required stable shard and the canonical journey execute once on fresh CI runners against the shared exact plugin ZIP. The canonical journey itself traverses production native opening/presentation, source reveal, source-local editing and Markdown-aware paste, Undo/Redo, table and task interaction, host resource/navigation discovery, Mermaid/KaTeX rendering, raw-HTML presentation, save, close, reopen, and exact persisted bytes.
+For full-qualification runs (protected `main`, manual dispatch, or PRs labeled `run-full-e2e`), each required stable shard and the canonical journey execute once on fresh CI runners against the shared exact plugin ZIP. The canonical journey itself traverses production native opening/presentation, source reveal, source-local editing and Markdown-aware paste, Undo/Redo, table and task interaction, host resource/navigation discovery, Mermaid/KaTeX rendering, raw-HTML presentation, save, close, reopen, and exact persisted bytes.
 
 ## Deterministic visual acceptance
 
@@ -92,7 +92,7 @@ Current renderer code splitting may be changed only when measurement shows a use
 
 The #156 closure proved this gate for the initial native convergence. Future changes or releases that touch this envelope must continue to require:
 
-1. exact-final-HEAD Build/Test/Qodana/Plugin Verifier and all native/renderer/Starter evidence workflows pass;
+1. ordinary PRs pass Build, headless unit/webview tests, workflow and dependency checks on the fast route, while full qualification (Kover, Plugin Verifier, Native Runtime Evidence, and Starter Driver E2E) runs on protected `main`, manual dispatch, or PRs labeled `run-full-e2e`, and shipped commits pass full Qodana on protected `main` through `.github/workflows/qodana-full.yml` (scheduled/manual) and release preflight;
 2. the stable IDEA 2026.3 package-once Starter gate passes every maintained shard plus the canonical whole-product journey on one recorded plugin digest;
 3. final #309/release-candidate evidence includes the independent fresh-process canonical repeat; no-JCEF editing and retained-JCEF rendering remain separately evidenced within their maintained scope;
 4. quantitative tripwires pass and their evidence artifacts/logs are reviewable;

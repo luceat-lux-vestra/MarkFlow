@@ -13,7 +13,6 @@ import com.intellij.ide.starter.project.LocalProjectInfo
 import com.intellij.ide.starter.runner.Starter
 import com.intellij.tools.ide.starter.product.idea.ultimate.IdeaUltimate
 import org.junit.jupiter.api.Test
-import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.time.Duration.Companion.minutes
@@ -40,6 +39,7 @@ class MarkFlowStarterFullProductJourneyTest {
             "canonical full-product acceptance is authoritative only on stable IDEA 2026.3, got $platformVersion"
         }
 
+        checkMarkdownFixtureProjectControls()
         val fixtureProject = Path.of("src/integrationTest/resources/projects/markdown-smoke")
             .toAbsolutePath()
             .normalize()
@@ -59,6 +59,7 @@ class MarkFlowStarterFullProductJourneyTest {
         val listIndentSource = Files.readString(listIndentPath)
 
         try {
+            prepareMarkdownFixtureProject(projectPath)
             Starter.newContext(
                 testName = "markflow-starter-full-product-journey",
                 testCase = TestCase(IdeInfo.IdeaUltimate, LocalProjectInfo(projectPath))
@@ -72,6 +73,7 @@ class MarkFlowStarterFullProductJourneyTest {
                 addSystemProperty("jb.consents.confirmation.enabled", false)
             }.runIdeWithDriver().useDriverAndCloseIde {
                 waitForIndicators(5.minutes)
+                verifyMarkdownFixtureProject(this, projectPath)
                 val driver = this
                 val markFlow = MarkFlowIdeDriver(driver)
                 val bridge = driver.utility(FullProductProjectionBridgeRemote::class)
@@ -233,15 +235,8 @@ class MarkFlowStarterFullProductJourneyTest {
                 val persistenceMarker = "\nCanonical full-product persistence marker"
                 markFlow.appendAtEnd(readme, persistenceMarker)
                 val persistedReadme = readmeSource + persistenceMarker
-                val persistedReadmeBytes = persistedReadme.toByteArray(StandardCharsets.UTF_8)
                 check(markFlow.source(readme) == persistedReadme)
-                markFlow.save(readme)
-                waitFor(
-                    message = "canonical saved bytes reach disk",
-                    timeout = 10.seconds,
-                    getter = { Files.readAllBytes(readmePath) },
-                    checker = { bytes -> bytes.contentEquals(persistedReadmeBytes) },
-                )
+                markFlow.save(readme, readmePath, persistedReadme)
                 markFlow.close(readme)
                 val reopenedReadme = markFlow.openMarkdown("README.md")
                 check(markFlow.source(reopenedReadme) == persistedReadme)
@@ -260,14 +255,14 @@ class MarkFlowStarterFullProductJourneyTest {
                     message = "canonical flat list source is active before indent",
                     timeout = 10.seconds,
                     getter = { markFlow.listMaxDepth(listIndent) to markFlow.listOwnedInlays(listIndent) },
-                    checker = { (depth, inlays) -> depth == 0 && inlays == 0 },
+                    checker = { it.first == 0 && it.second == 0 },
                 )
                 markFlow.indentMarkdownListItem(listIndent)
                 waitFor(
                     message = "canonical list indent mutates exactly one hierarchy level",
                     timeout = 10.seconds,
                     getter = { markFlow.source(listIndent) to markFlow.listMaxDepth(listIndent) },
-                    checker = { (source, depth) -> source == indentedListSource && depth == 1 },
+                    checker = { it.first == indentedListSource && it.second == 1 },
                 )
                 markFlow.undo(listIndent)
                 waitFor(
@@ -290,9 +285,9 @@ class MarkFlowStarterFullProductJourneyTest {
                     message = "canonical list outdent restores exact flat source",
                     timeout = 10.seconds,
                     getter = { markFlow.source(listIndent) to markFlow.listMaxDepth(listIndent) },
-                    checker = { (source, depth) -> source == listIndentSource && depth == 0 },
+                    checker = { it.first == listIndentSource && it.second == 0 },
                 )
-                markFlow.save(listIndent)
+                markFlow.save(listIndent, listIndentPath, listIndentSource)
                 check(Files.readString(listIndentPath) == listIndentSource)
                 markFlow.close(listIndent)
 
@@ -313,7 +308,7 @@ class MarkFlowStarterFullProductJourneyTest {
                             markFlow.listOwnedInlays(tasks),
                         )
                     },
-                    checker = { (rows, checked, inlays) -> rows == 2 && checked == 1 && inlays == 1 },
+                    checker = { it.first == 2 && it.second == 1 && it.third == 1 },
                 )
                 val stateOffset = tasksSource.indexOf("[ ]") + 1
                 check(stateOffset > 0)
@@ -324,7 +319,9 @@ class MarkFlowStarterFullProductJourneyTest {
                     message = "canonical native task click mutates exactly its state character",
                     timeout = 10.seconds,
                     getter = { markFlow.source(tasks) to markFlow.taskToggles(tasks) },
-                    checker = { (source, toggles) ->
+                    checker = { sourceAndToggles ->
+                        val source = sourceAndToggles.first
+                        val toggles = sourceAndToggles.second
                         source == toggledTasks && toggles == taskTogglesBefore + 1
                     },
                 )
@@ -349,7 +346,7 @@ class MarkFlowStarterFullProductJourneyTest {
                     getter = { markFlow.source(tasks) },
                     checker = { it == tasksSource },
                 )
-                markFlow.save(tasks)
+                markFlow.save(tasks, tasksPath, tasksSource)
                 check(Files.readString(tasksPath) == tasksSource)
                 markFlow.close(tasks)
 
@@ -439,7 +436,10 @@ graph TD
                             },
                         )
                     },
-                    checker = { (reveals, caret, inlays) ->
+                    checker = { revealsCaretInlays ->
+                        val reveals = revealsCaretInlays.first
+                        val caret = revealsCaretInlays.second
+                        val inlays = revealsCaretInlays.third
                         reveals == mermaidRevealsBefore + 1 &&
                             caret == mermaidContentStart &&
                             inlays == 2
@@ -475,7 +475,10 @@ graph TD
                             )
                         }
                     },
-                    checker = { (inlays, carried, requests) ->
+                    checker = { inlaysCarriedRequests ->
+                        val inlays = inlaysCarriedRequests.first
+                        val carried = inlaysCarriedRequests.second
+                        val requests = inlaysCarriedRequests.third
                         inlays == 2 &&
                             carried == 2 &&
                             requests == renderRequestsBeforeMermaidEdit + 1
@@ -536,7 +539,9 @@ graph TD
                     message = "canonical inline KaTeX inlay click reveals exact source",
                     timeout = 10.seconds,
                     getter = { markFlow.derivedMouseReveals(production) to markFlow.primaryCaretOffset(production) },
-                    checker = { (reveals, caret) ->
+                    checker = { revealsAndCaret ->
+                        val reveals = revealsAndCaret.first
+                        val caret = revealsAndCaret.second
                         reveals == inlineRevealsBefore + 1 && caret == inlineStart + 1
                     },
                 )
@@ -566,7 +571,9 @@ graph TD
                     message = "canonical display KaTeX inlay click reveals exact source",
                     timeout = 10.seconds,
                     getter = { markFlow.derivedMouseReveals(production) to markFlow.primaryCaretOffset(production) },
-                    checker = { (reveals, caret) ->
+                    checker = { revealsAndCaret ->
+                        val reveals = revealsAndCaret.first
+                        val caret = revealsAndCaret.second
                         reveals == displayRevealsBefore + 1 && caret == displayStart + 2
                     },
                 )
@@ -584,7 +591,7 @@ graph TD
                     checker = { it == 3 },
                 )
                 check(markFlow.source(production) == productionSource)
-                markFlow.save(production)
+                markFlow.save(production, productionPath, productionSource)
                 check(Files.readString(productionPath) == productionSource)
                 markFlow.close(production)
             }

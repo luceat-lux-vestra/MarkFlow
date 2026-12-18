@@ -25,9 +25,13 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  java-lts:
+    uses: $/.github/workflows/java-lts.yml
+    permissions: {}
+
   scan-guard:
     name: CodeQL schedule guard
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 5
     permissions:
       actions: read
@@ -71,10 +75,10 @@ jobs:
           echo "No successful scheduled CodeQL run exists for protected main SHA $GITHUB_SHA; running full scan."
 
   analyze:
-    needs: scan-guard
+    needs: [scan-guard, java-lts]
     if: needs.scan-guard.outputs.should_scan == 'true'
     name: CodeQL (${{ matrix.language }})
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 30
     permissions:
       actions: read
@@ -92,6 +96,7 @@ jobs:
           - language: java-kotlin
             build-mode: manual
     env:
+      JAVA_LTS_MAJOR: ${{ needs.java-lts.outputs.major }}
       EXPECTED_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.candidate_sha || github.sha }}
     steps:
       - name: Validate release-evidence source before checkout
@@ -158,10 +163,11 @@ jobs:
 
       - name: Setup Java for Kotlin CodeQL
         if: matrix.language == 'java-kotlin'
-        uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
-          java-version: '25'
+          java-version: ${{ needs.java-lts.outputs.major }}
+          check-latest: true
 
       - name: Setup Gradle for Kotlin CodeQL
         if: matrix.language == 'java-kotlin'
@@ -170,7 +176,7 @@ jobs:
           cache-read-only: true
 
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
@@ -184,7 +190,7 @@ jobs:
 
       - name: Analyze
         id: analyze
-        uses: github/codeql-action/analyze@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           category: "/language:${{ matrix.language }}"
           # Scheduled scans continue uploading main alerts. Only manually dispatched

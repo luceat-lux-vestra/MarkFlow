@@ -10,6 +10,8 @@ import re
 import sys
 from pathlib import Path
 
+from toolchain_source_validation import CODEQL, action_pins, classify as classify_source, self_test as source_self_test
+
 SCRIPT_DIR = Path(__file__).resolve().parent
 
 def load_module(name: str, filename: str):
@@ -28,12 +30,17 @@ eligible_run = _gate.eligible_run
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 JOB = re.compile(r"^  ([A-Za-z0-9_-]+):\s*$", re.MULTILINE)
 RELEVANT_PATHS = frozenset({
+    ".java-version",
+    ".github/workflows/java-lts.yml",
+    ".github/scripts/toolchain_source_validation.py",
+    "build.gradle.kts",
+    "settings.gradle.kts",
+    "gradle.properties",
     ".github/workflows/codeql.yml",
     ".github/workflows/build.yml",
     ".github/scripts/release-codeql-verdict.py",
     ".github/scripts/release-codeql-gate.py",
     ".github/scripts/trusted-codeql-runtime-validation.py",
-    ".github/scripts/hardening-audit.sh",
 })
 
 
@@ -42,68 +49,9 @@ def require(condition: bool, message: str) -> None:
         raise ValueError(message)
 
 
-def safe_path(value: object) -> str:
-    require(isinstance(value, str) and value, "missing changed-file path")
-    require(not value.startswith("/") and ".." not in value.split("/"),
-            "unsafe changed-file path")
-    return value
-
-
-def require_supported_codeql_patch(entry: dict) -> None:
-    require(entry.get("status") == "modified",
-            "unsupported CodeQL workflow change type")
-    patch = entry.get("patch")
-    require(isinstance(patch, str) and patch,
-            "CodeQL workflow change has no reviewable patch")
-    changed = [
-        line[1:].strip()
-        for line in patch.splitlines()
-        if line.startswith(("+", "-")) and not line.startswith(("+++", "---"))
-    ]
-    allowed = re.compile(
-        r"uses:\s*github/codeql-action/(?:init|analyze)@"
-        r"[0-9a-f]{40}(?:\s+#.*)?\Z"
-    )
-    require(changed and all(allowed.fullmatch(line) for line in changed),
-            "CodeQL workflow mutation exceeds the init/analyze runtime adapter")
-
-
-def classify(pull: dict, pages: list, expected_head: str) -> bool:
-    require(SHA.fullmatch(expected_head or "") is not None,
-            "invalid expected PR HEAD")
-    require(isinstance(pull, dict) and isinstance(pull.get("head"), dict),
-            "missing PR metadata")
-    require(pull["head"].get("sha") == expected_head,
-            "PR HEAD changed during classification")
-    expected_count = pull.get("changed_files")
-    require(type(expected_count) is int and 0 < expected_count <= 3000,
-            "invalid or unsupported PR changed-file count")
-    require(isinstance(pages, list) and pages
-            and all(isinstance(page, list) for page in pages),
-            "invalid paginated changed-file listing")
-    entries = [entry for page in pages for entry in page]
-    require(len(entries) == expected_count,
-            "incomplete PR changed-file listing")
-
-    seen: set[str] = set()
-    paths: set[str] = set()
-    for entry in entries:
-        require(isinstance(entry, dict), "malformed changed-file entry")
-        name = safe_path(entry.get("filename"))
-        require(name not in seen, "duplicate changed-file entry")
-        seen.add(name)
-        status = entry.get("status")
-        require(status in {
-            "added", "modified", "removed", "renamed",
-            "copied", "changed", "unchanged",
-        }, "unknown changed-file status")
-        paths.add(name)
-        if status == "renamed":
-            paths.add(safe_path(entry.get("previous_filename")))
-        if name == ".github/workflows/codeql.yml":
-            require_supported_codeql_patch(entry)
-
-    return bool(paths & RELEVANT_PATHS)
+def classify(pull, pages, expected_head, expected_base, base_source, head_source):
+    return classify_source(pull, pages, expected_head, expected_base,
+                           base_source, head_source, CODEQL, RELEVANT_PATHS)
 
 
 def extract_job(workflow: str, job_id: str) -> str:
@@ -142,6 +90,10 @@ def check_contract(codeql: str, pr_workflow: str) -> None:
     require("      security-events: write" in codeql,
             "production CodeQL lost isolated security-events authority")
 
+    prod_pins, pr_pins = action_pins(codeql), action_pins(pr_workflow)
+    require(prod_pins and all(len(values) == 1 and pr_pins.get(action) == values
+                             for action, values in prod_pins.items()),
+            "production CodeQL action identity/pin lacks corresponding PR workflow coverage")
     prod_init = action_pin(codeql, "github/codeql-action/init")
     prod_analyze = action_pin(codeql, "github/codeql-action/analyze")
     require(prod_init == prod_analyze,
@@ -225,47 +177,7 @@ def verify_runtime(directory: Path, source_sha: str) -> dict:
 
 def self_test() -> None:
     sha = "a" * 40
-    pull = {"head": {"sha": sha}, "changed_files": 1}
-    assert classify(pull, [[{
-        "filename": ".github/scripts/trusted-codeql-runtime-validation.py",
-        "status": "modified",
-    }]], sha)
-    assert not classify(pull, [[{
-        "filename": "README.md",
-        "status": "modified",
-    }]], sha)
-
-    pin_patch = (
-        "@@ -1,2 +1,2 @@\n"
-        "-        uses: github/codeql-action/init@" + "b" * 40 + " # v4.39.2\n"
-        "+        uses: github/codeql-action/init@" + "c" * 40 + " # v4.39.3\n"
-        "-        uses: github/codeql-action/analyze@" + "b" * 40 + " # v4.39.2\n"
-        "+        uses: github/codeql-action/analyze@" + "c" * 40 + " # v4.39.3"
-    )
-    assert classify(pull, [[{
-        "filename": ".github/workflows/codeql.yml",
-        "status": "modified",
-        "patch": pin_patch,
-    }]], sha)
-
-    for bad_pull, bad_pages, bad_sha in (
-        ({"head": {"sha": sha}, "changed_files": 2},
-         [[{"filename": "README.md", "status": "modified"}]], sha),
-        (pull, [[{"filename": "../bad", "status": "modified"}]], sha),
-        (pull, [[{"filename": "new", "status": "renamed"}]], sha),
-        (pull, [[{
-            "filename": ".github/workflows/codeql.yml",
-            "status": "modified",
-            "patch": "@@ -1 +1 @@\n-upload: always\n+upload: never",
-        }]], sha),
-        (pull, [[{"filename": "README.md", "status": "modified"}]], "d" * 40),
-    ):
-        try:
-            classify(bad_pull, bad_pages, bad_sha)
-        except ValueError:
-            pass
-        else:
-            raise AssertionError("unsafe CodeQL PR classification was accepted")
+    source_self_test()
 
     pin = "1" * 40
     prod = (
@@ -326,6 +238,9 @@ def main() -> int:
     classify_p.add_argument("--pull", type=Path, required=True)
     classify_p.add_argument("--pages", type=Path, required=True)
     classify_p.add_argument("--head", required=True)
+    classify_p.add_argument("--base", required=True)
+    classify_p.add_argument("--base-source", type=Path, required=True)
+    classify_p.add_argument("--head-source", type=Path, required=True)
 
     contract_p = sub.add_parser("check-contract")
     contract_p.add_argument("--codeql", type=Path, required=True)
@@ -343,7 +258,9 @@ def main() -> int:
             required = classify(
                 json.loads(args.pull.read_text(encoding="utf-8")),
                 json.loads(args.pages.read_text(encoding="utf-8")),
-                args.head,
+                args.head, args.base,
+                args.base_source.read_text(encoding="utf-8"),
+                args.head_source.read_text(encoding="utf-8"),
             )
             print("required=" + str(required).lower())
         elif args.command == "check-contract":

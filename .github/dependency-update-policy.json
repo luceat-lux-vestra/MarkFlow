@@ -1,0 +1,196 @@
+{
+  "schema": "markflow/dependency-update-policy/v1",
+  "policy": "EG-DEP-001",
+  "owner": "luceat-lux-vestra/MarkFlow#655",
+  "reviewed_at": "2026-11-25",
+  "entries": [
+    {
+      "id": "renderer-node",
+      "source": ".nvmrc",
+      "source_paths": [
+        ".nvmrc",
+        "build.gradle.kts",
+        "webview/package.json",
+        "webview/package-lock.json"
+      ],
+      "strategy": "CHANNEL",
+      "authority": "https://nodejs.org/dist/index.json",
+      "mechanism": "Standard nvm lts/*; Gradle resolves the official Node release index and provisions the exact selected artifact without PATH or an updater.",
+      "owner": "luceat-lux-vestra/MarkFlow#652",
+      "validation": "Exact resolved version and cache identity; renderer tests; central EG review of official LTS target; offline reproduction explicitly selects a previously resolved version.",
+      "provenance": {
+        "selector": "lts/*"
+      }
+    },
+    {
+      "id": "github-hosted-arm64",
+      "source": ".github/workflows",
+      "source_paths": [
+        ".github/actionlint.yaml",
+        ".github/scripts/check-dependency-submission.sh",
+        ".github/scripts/check-gradle-cache-seed.sh",
+        ".github/workflows/build.yml",
+        ".github/workflows/codeql.yml",
+        ".github/workflows/dependency-submission.yml",
+        ".github/workflows/full-differential-acceptance.yml",
+        ".github/workflows/gradle-cache-seed.yml",
+        ".github/workflows/workflow-checks.yml",
+        ".github/workflows/issue-labeler.yml",
+        ".github/workflows/native-runtime-evidence.yml",
+        ".github/workflows/pr-labeler.yml",
+        ".github/workflows/qodana-full.yml",
+        ".github/workflows/release-candidate-repeat.yml",
+        ".github/workflows/release-candidate-starter-e2e.yml",
+        ".github/workflows/release.yml",
+        ".github/workflows/starter-driver-e2e.yml"
+      ],
+      "strategy": "UPDATE_PR",
+      "authority": "https://github.com/actions/runner-images and GitHub GA announcements",
+      "mechanism": "Explicit current GA architecture-specific runner; central EG read-only dependency drift audit flags drift for ordinary reviewed PR migration. The shard matrix selects suites, not runner infrastructure.",
+      "owner": "luceat-lux-vestra/MarkFlow#652",
+      "validation": "Real current-GA ARM64 native, Starter, security and cache gates; deterministic visual capture follows the same current GA owner. Central EG provider GA review.",
+      "provenance": {
+        "label": "ubuntu-26.04-arm"
+      }
+    },
+    {
+      "id": "go-stable",
+      "source": ".github/workflows/workflow-checks.yml",
+      "source_paths": [
+        ".github/workflows/workflow-checks.yml"
+      ],
+      "strategy": "CHANNEL",
+      "authority": "https://go.dev/dl/",
+      "mechanism": "setup-go stable with check-latest",
+      "owner": "luceat-lux-vestra/MarkFlow#652",
+      "validation": "Compile actionlint and record go version/module build provenance.",
+      "provenance": {
+        "selector": "stable"
+      }
+    },
+    {
+      "id": "actionlint-module",
+      "source": ".github/tools/actionlint/go.mod",
+      "source_paths": [
+        ".github/tools/actionlint/go.mod"
+      ],
+      "strategy": "DEPENDABOT",
+      "authority": "Go module proxy and checksum database",
+      "mechanism": "Native gomod Dependabot at /.github/tools/actionlint",
+      "owner": "luceat-lux-vestra/MarkFlow#652",
+      "validation": "Build managed Go module; full actionlint positive and negative controls.",
+      "provenance": {
+        "ecosystem": "gomod",
+        "directory": "/.github/tools/actionlint"
+      }
+    },
+    {
+      "id": "zizmor-action",
+      "source": ".github/workflows/workflow-checks.yml",
+      "source_paths": [
+        ".github/workflows/workflow-checks.yml"
+      ],
+      "strategy": "DEPENDABOT",
+      "authority": "https://github.com/zizmorcore/zizmor-action/releases",
+      "mechanism": "Native github-actions Dependabot, root; immutable action supplies its newest bundled hash-locked CLI, no override.",
+      "owner": "luceat-lux-vestra/MarkFlow#652",
+      "validation": "Identical positive and negative action pins; strict collection, no upload, no filtering.",
+      "provenance": {
+        "ecosystem": "github-actions",
+        "directory": "/"
+      }
+    },
+    {
+      "id": "visual-font-evidence",
+      "source": ".github/workflows/starter-driver-e2e.yml",
+      "source_paths": [
+        ".github/workflows/starter-driver-e2e.yml"
+      ],
+      "strategy": "REVIEWED_FREEZE",
+      "authority": "https://packages.ubuntu.com/",
+      "mechanism": "Install the distribution font package on current GA ARM64; record its exact font and package provenance before diagnostic capture and enforce the reviewed font SHA-256 in a mandatory always-run job step. A mismatch cannot pass the visual job.",
+      "owner": "luceat-lux-vestra/MarkFlow#655",
+      "validation": "Reviewed current-GA font file SHA-256, actual ARM64 EGL, original fixed display envelope and unchanged strict visual comparator; retain full diagnostic raster on hash drift.",
+      "provenance": {
+        "package": "fonts-liberation",
+        "font_file_sha256": "075e71be4c58beda172ecb574a799308f04c3d054c6a5b7434954d3b0f1b28d8"
+      },
+      "revisit": {
+        "review_by": "2027-02-22",
+        "rationale": "Current GA evidence was independently reviewed on #657; retain exact font identity for the strict raster oracle without freezing runner or distribution package version.",
+        "evidence": "PR #651 visual job 139278834616 passed on Ubuntu 24.04; PR #653 job 139303713329 failed hash on 26.04; job 139323344662 restored original font SHA but strict raster still failed.; rechecked original jobs under #655: PR #651 Build 45634749195 / job 139278834616 passed original font SHA; #653 job 139323344662 used identical font SHA and failed typography/code/derived. Current provider catalog at actions/runner-images@1ede08b87c78b9a8871f4761a20f9b5fd94796c4 (README blob a69cab6b34307d373b1aedeb5a60891dd18f2bdf) lists both ubuntu-24.04-arm and ubuntu-26.04-arm. PR #657 Build 46312269163, visual job 141501832194, artifact 15329759562 SHA-256 08283ace1f9121fd245d698f95a3350f788e2f05d3448287278f9ddd2d7d9237, source 5b31c1edbcbba9180a5d1f4d4234466ce0192215, plugin SHA-256 ce2b69c2e088f201c6bd2365bcecb92e7e813a8e4f7a0cc0b851b496cf16ed73. Ubuntu 26.04 ARM64, fonts-liberation 1:2.1.5-3build1, fontconfig 2.17.1, FreeType 2.14.2+dfsg-1ubuntu0.2. Independently verified full-frame changed-pixel counts 291/112/218/238/249 (limit 183); four failing rasters reviewed, no product layout regression observed; structure unchanged. A fresh exact-head run is required before acceptance.",
+        "trigger": "Current GA distribution font changes or strict visual oracle fails; resolve evidence separately before accepting a new baseline. Security/support change; review before expiry.",
+        "constraint": "EVIDENCE"
+      }
+    },
+    {
+      "id": "java-build-lts-channel",
+      "source": ".github/workflows/java-lts.yml",
+      "source_paths": [
+        ".github/workflows/java-lts.yml",
+        ".github/workflows/gradle-cache-seed.yml",
+        ".github/workflows/qodana-full.yml",
+        ".github/workflows/full-differential-acceptance.yml",
+        ".github/workflows/release-candidate-repeat.yml",
+        ".github/workflows/release.yml",
+        ".github/workflows/build.yml",
+        ".github/workflows/codeql.yml",
+        ".github/workflows/dependency-submission.yml",
+        ".github/workflows/native-runtime-evidence.yml",
+        ".github/workflows/starter-driver-e2e.yml",
+        ".github/workflows/native-runtime-evidence-dispatch.yml",
+        ".github/workflows/starter-driver-e2e-dispatch.yml",
+        ".github/workflows/release-candidate-starter-e2e.yml"
+      ],
+      "strategy": "CHANNEL",
+      "authority": "https://api.adoptium.net/v3/info/available_releases",
+      "mechanism": "One exact canonical official LTS resolver per top-level Java consumer workflow. Direct jobs and pure reusable evidence jobs receive its output; manual entrypoints forward existing diagnostic inputs, never a numeric Java override. Fresh patch setup; no tracked static Java selector.",
+      "owner": "luceat-lux-vestra/MarkFlow#658",
+      "validation": "Canonical resolver, exact direct and all local reusable caller bindings, fresh patches, product compatibility class gate and real IDE evidence, plus negative controls.",
+      "provenance": {
+        "resolver": "adoptium-lts/v1",
+        "resolver_path": ".github/workflows/java-lts.yml"
+      }
+    },
+    {
+      "id": "plugin-java-target",
+      "source": "gradle.properties",
+      "source_paths": [
+        "gradle.properties",
+        "build.gradle.kts",
+        "qodana.yml"
+      ],
+      "strategy": "REVIEWED_FREEZE",
+      "authority": "https://plugins.jetbrains.com/docs/intellij/build-number-ranges.html; IDEA 2026.2/2026.3 compatibility",
+      "mechanism": "Product bytecode and JDK API target follows the oldest supported IDE, independently of build JDK LTS. Java release, Kotlin target/API and compiled class-file verification preserve this boundary. Qodana projectJDK remains product-analysis target.",
+      "owner": "luceat-lux-vestra/MarkFlow#658",
+      "validation": "Plugin Verifier for IU-262.10968.63 and IU-263.7307.200 plus actual Starter/native gates and compiled class evidence.",
+      "provenance": {
+        "property": "pluginJavaRelease",
+        "platform_since_build": "262"
+      },
+      "revisit": {
+        "review_by": "2027-02-22",
+        "constraint": "EVIDENCE",
+        "rationale": "JetBrains SDK explicitly lists Java 25 for IDE builds 262 and 263; raising bytecode with the next Java LTS would break the supported product runtime.",
+        "evidence": "PR657 exact Build 46348429952 job141616282528: both IU-262.10968.63 and IU-263.7307.200 compatible; current gradle.properties pluginSinceBuild=262; JetBrains SDK build number ranges.",
+        "trigger": "Change supported IDE baseline, upstream platform Java target, security exposure or review deadline."
+      }
+    },
+    {
+      "id": "java-lts-metadata-runner",
+      "source": ".github/workflows/java-lts.yml",
+      "source_paths": [
+        ".github/workflows/java-lts.yml"
+      ],
+      "strategy": "CHANNEL",
+      "authority": "https://github.com/actions/runner-images",
+      "mechanism": "Isolated read-only upstream metadata lookup uses ubuntu-latest; no product builds or test evidence on this runner.",
+      "owner": "luceat-lux-vestra/MarkFlow#658",
+      "validation": "Exact canonical resolver and local workflow ownership",
+      "provenance": {
+        "label": "ubuntu-latest"
+      }
+    }
+  ]
+}

@@ -1,7 +1,16 @@
 package com.algorist.markflow.editor.native
 
 import com.intellij.openapi.editor.FoldRegion
+import com.intellij.openapi.editor.impl.EditorImpl
+import com.intellij.openapi.editor.markup.TextAttributes
+import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
+import java.awt.BorderLayout
+import java.awt.Color
+import java.awt.Graphics
+import java.awt.Rectangle
+import java.awt.image.BufferedImage
+import javax.swing.JFrame
 
 class NativeTablePresentationControllerTest : BasePlatformTestCase() {
     fun testParserProvenRowsBecomeStructuredTableModelWithoutSourceReconstruction() {
@@ -78,14 +87,171 @@ After
             ),
         )
 
-        assertEquals(108, renderer.alignedTextStartX(100, 120, 40, NativeTableAlignment.LEFT))
-        assertEquals(140, renderer.alignedTextStartX(100, 120, 40, NativeTableAlignment.CENTER))
-        assertEquals(172, renderer.alignedTextStartX(100, 120, 40, NativeTableAlignment.RIGHT))
+        val chrome = NativePresentationLayoutPolicy(myFixture.editor).tableChrome()
+        val cellWidth = chrome.minimumColumnWidth * 2
+        val textWidth = chrome.minimumColumnWidth / 2
+        assertEquals(100 + chrome.cellPadding, renderer.alignedTextStartX(100, cellWidth, textWidth, NativeTableAlignment.LEFT))
+        assertEquals(100 + (cellWidth - textWidth) / 2, renderer.alignedTextStartX(100, cellWidth, textWidth, NativeTableAlignment.CENTER))
+        assertEquals(100 + cellWidth - chrome.cellPadding - textWidth, renderer.alignedTextStartX(100, cellWidth, textWidth, NativeTableAlignment.RIGHT))
         assertEquals(
             "clipped text must consume the full padded width rather than drift outside the cell",
-            108,
-            renderer.alignedTextStartX(100, 120, 200, NativeTableAlignment.CENTER),
+            100 + chrome.cellPadding,
+            renderer.alignedTextStartX(100, cellWidth, cellWidth * 2, NativeTableAlignment.CENTER),
         )
+    }
+
+    fun testSharedTableChromeFitsColumnsWithoutLosingReadabilityFloorOrGridEdge() {
+        myFixture.configureByText("table-chrome.md", "plain")
+        val policy = NativePresentationLayoutPolicy(myFixture.editor)
+        val chrome = policy.tableChrome()
+        val floor = chrome.minimumColumnWidth
+        val ceiling = chrome.maximumColumnWidth
+        assertEquals(policy.typographicGutter(), chrome.cellPadding)
+        assertEquals(policy.typographicGutter(), chrome.viewportInset)
+        assertEquals(policy.compactInset(), chrome.baselineInset)
+        assertTrue(chrome.rowHeight > myFixture.editor.lineHeight)
+        assertTrue(ceiling > floor)
+        val preferred = listOf(floor, ceiling, ceiling)
+        val intrinsic = chrome.gridWidth(preferred)
+        assertEquals(preferred, chrome.fitColumns(preferred, intrinsic))
+        val budget = chrome.gridWidth(listOf(floor, floor, floor)) + (ceiling - floor) / 2
+        val fitted = chrome.fitColumns(preferred, budget)
+        assertEquals(budget, chrome.gridWidth(fitted))
+        assertTrue(fitted.zip(preferred).all { (actual, desired) -> actual in floor..desired })
+        assertEquals(floor, fitted.first())
+        val narrow = chrome.fitColumns(preferred, 1)
+        assertEquals(listOf(floor, floor, floor), narrow)
+        assertEquals(floor * 3 + 1, chrome.gridWidth(narrow))
+        assertEquals(chrome.rowHeight * 3 + 1, chrome.gridHeight(3))
+        assertEquals(intrinsic, resolveNativePresentationWidth(0, 0, chrome.viewportInset) { intrinsic })
+        val monotonicPreferred = listOf(floor + 2, floor + 1, floor + 2)
+        var previousFitted: List<Int>? = null
+        for (available in (floor * 3)..monotonicPreferred.sum()) {
+            val current = fitNativeTableColumns(monotonicPreferred, floor, available)
+            assertEquals(available, current.sum())
+            assertTrue(current.zip(monotonicPreferred).all { (actual, desired) -> actual in floor..desired })
+            previousFitted?.let { previous ->
+                assertTrue(
+                    "Column widths must not shrink as available width grows ($previous -> $current at $available)",
+                    current.zip(previous).all { (after, before) -> after >= before },
+                )
+            }
+            previousFitted = current
+        }
+    }
+
+    fun testShowingTableRelayoutPreservesSourceAndReportsPaintedGridWidth() {
+        val source = """Before
+
+| Short | Longer header |
+| :--- | ---: |
+| alpha | A long descriptive cell for viewport geometry |
+
+After
+"""
+        myFixture.configureByText("table-viewport.md", source)
+        val editor = myFixture.editor as EditorImpl
+        val originalFontSize = editor.colorsScheme.editorFontSize2D
+        val document = editor.document
+        val stamp = document.modificationStamp
+        editor.caretModel.moveToOffset(document.textLength)
+        val originalParent = editor.component.parent
+        val window = JFrame("MarkFlow table viewport relayout")
+        var controller: NativePresentationController? = null
+        try {
+            window.contentPane.add(editor.component, BorderLayout.CENTER)
+            window.pack()
+            window.isVisible = true
+            PlatformTestUtil.dispatchAllEventsInIdeEventQueue()
+            assertTrue(editor.contentComponent.isShowing)
+            val chrome = NativePresentationLayoutPolicy(editor).tableChrome()
+            val frameChrome = (window.width - editor.scrollingModel.visibleArea.width).coerceAtLeast(0)
+            window.setSize(frameChrome + chrome.minimumColumnWidth, window.height)
+            window.validate()
+            PlatformTestUtil.dispatchAllEventsInIdeEventQueue()
+            controller = NativePresentationController(editor = editor, richPresentationEnabled = { true })
+            val inlay = editor.inlayModel.getBlockElementsInRange(0, document.textLength)
+                .single { it.renderer is NativeTableInlayRenderer }
+            val renderer = inlay.renderer as NativeTableInlayRenderer
+            inlay.update()
+            val narrowWidth = inlay.widthInPixels
+            assertEquals(chrome.gridWidth(renderer.columnWidths()), narrowWidth)
+            val narrowViewport = editor.scrollingModel.visibleArea.width
+            window.setSize(frameChrome + chrome.maximumColumnWidth * 2 + chrome.viewportInset * 2 + 1, window.height)
+            window.validate()
+            PlatformTestUtil.dispatchAllEventsInIdeEventQueue()
+            assertTrue(editor.scrollingModel.visibleArea.width > narrowViewport)
+            assertTrue(inlay.isValid)
+            assertTrue(inlay.widthInPixels > narrowWidth)
+            val currentChrome = NativePresentationLayoutPolicy(editor).tableChrome()
+            assertEquals(currentChrome.gridWidth(renderer.columnWidths()), inlay.widthInPixels)
+            assertEquals(renderer.columnWidths(), renderer.columnWidths(currentChrome, inlay.widthInPixels))
+            assertEquals(currentChrome.gridHeight(2), inlay.heightInPixels)
+            val stableWindowWidth = window.width
+            val heightBeforeFontChange = inlay.heightInPixels
+            editor.setFontSize(originalFontSize + 6f)
+            PlatformTestUtil.dispatchAllEventsInIdeEventQueue()
+            assertEquals(stableWindowWidth, window.width)
+            val enlargedChrome = NativePresentationLayoutPolicy(editor).tableChrome()
+            assertTrue(inlay.isValid)
+            assertTrue(inlay.heightInPixels > heightBeforeFontChange)
+            assertEquals(enlargedChrome.gridHeight(2), inlay.heightInPixels)
+            assertEquals(source, document.text)
+            assertEquals(stamp, document.modificationStamp)
+        } finally {
+            controller?.dispose()
+            editor.setFontSize(originalFontSize)
+            window.contentPane.remove(editor.component)
+            window.dispose()
+            originalParent?.add(editor.component)
+            originalParent?.revalidate()
+        }
+        assertEquals(source, document.text)
+        assertEquals(stamp, document.modificationStamp)
+    }
+
+    fun testTableRendererPaintedInclusiveEdgesSurviveAllocatedClip() {
+        val source = """Before
+
+| Short | Longer header |
+| :--- | ---: |
+| alpha | A long descriptive cell that exceeds minimum column width |
+
+After
+"""
+        myFixture.configureByText("table-painted-edges.md", source)
+        val editor = myFixture.editor
+        editor.caretModel.moveToOffset(editor.document.textLength)
+        val controller = NativePresentationController(editor = editor, richPresentationEnabled = { true })
+        try {
+            val inlay = editor.inlayModel.getBlockElementsInRange(0, editor.document.textLength)
+                .single { it.renderer is NativeTableInlayRenderer }
+            val renderer = inlay.renderer as NativeTableInlayRenderer
+            val chrome = NativePresentationLayoutPolicy(editor).tableChrome()
+            val height = chrome.gridHeight(2)
+            val intrinsicWidth = chrome.gridWidth(renderer.columnWidths(chrome, Int.MAX_VALUE))
+            val overflowWidth = chrome.gridWidth(renderer.columnWidths(chrome, 1))
+            assertTrue(intrinsicWidth > overflowWidth)
+            val attributes = TextAttributes().apply {
+                foregroundColor = Color.BLACK
+                backgroundColor = Color.WHITE
+            }
+            for (width in listOf(intrinsicWidth, overflowWidth)) {
+                val image = BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB)
+                val g2 = image.createGraphics()
+                try {
+                    g2.setClip(0, 0, width, height)
+                    renderer.paint(inlay, g2 as Graphics, Rectangle(0, 0, width, height), attributes)
+                } finally {
+                    g2.dispose()
+                }
+                assertEquals("Right outer border must survive allocated clip ($width x $height)", Color.BLACK.rgb, image.getRGB(width - 1, height / 2))
+                assertEquals("Bottom outer border must survive allocated clip ($width x $height)", Color.BLACK.rgb, image.getRGB(width / 2, height - 1))
+                assertEquals("Bottom-right corner must survive allocated clip ($width x $height)", Color.BLACK.rgb, image.getRGB(width - 1, height - 1))
+            }
+        } finally {
+            controller.dispose()
+        }
     }
 
     fun testParserOwnedEmphasisStrongInlineCodeAndSimpleLinkBecomeSemanticCellRuns() {

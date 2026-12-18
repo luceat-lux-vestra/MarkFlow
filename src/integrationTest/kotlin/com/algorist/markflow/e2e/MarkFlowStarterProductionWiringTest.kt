@@ -41,18 +41,19 @@ class MarkFlowStarterProductionWiringTest {
             ?.trim()
             ?.takeIf(String::isNotEmpty)
             ?: error("markflow.test.platformVersion must be supplied by the Gradle integrationTest task")
-        // Starter resolves stable release versions and EAP build numbers through different metadata fields.
-        val targetTestCase = TestCase(IdeInfo.IdeaUltimate, LocalProjectInfo(projectPath)).let { testCase ->
-            if (isStarterEapBuildNumber(platformVersion)) {
-                testCase.useEAP(platformVersion)
-            } else {
-                testCase.useRelease(platformVersion)
-            }
-        }
 
         val timing = StarterLifecycleTimingProbe("production-wiring",
             Path.of("build/e2e-evidence/derived-content/production-wiring"))
         try {
+            prepareMarkdownFixtureProject(projectPath)
+            // Starter resolves stable release versions and EAP build numbers through different metadata fields.
+            val targetTestCase = TestCase(IdeInfo.IdeaUltimate, LocalProjectInfo(projectPath)).let { testCase ->
+                if (isStarterEapBuildNumber(platformVersion)) {
+                    testCase.useEAP(platformVersion)
+                } else {
+                    testCase.useRelease(platformVersion)
+                }
+            }
             timing.begin()
             Starter.newContext(
                 testName = "markflow-starter-driver-production-wiring",
@@ -68,6 +69,7 @@ class MarkFlowStarterProductionWiringTest {
                 addSystemProperty("jb.consents.confirmation.enabled", false)
             }.runIdeWithDriver().useDriverAndCloseIde {
                 waitForIndicators(5.minutes)
+                verifyMarkdownFixtureProject(this, projectPath)
                 timing.ideReady()
                 proveInOpenProject(this, fixturePath, expectedSource)
                 timing.scenarioComplete()

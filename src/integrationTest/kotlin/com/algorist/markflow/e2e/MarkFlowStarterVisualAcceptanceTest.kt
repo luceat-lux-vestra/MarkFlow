@@ -102,6 +102,7 @@ class MarkFlowStarterVisualAcceptanceTest {
         var observedEnvironment: String? = null
 
         try {
+            prepareMarkdownFixtureProject(projectPath)
             Starter.newContext(
                 testName = "markflow-starter-visual-acceptance",
                 testCase = TestCase(IdeInfo.IdeaUltimate, LocalProjectInfo(projectPath))
@@ -111,6 +112,10 @@ class MarkFlowStarterVisualAcceptanceTest {
             }.applyVMOptionsPatch {
                 addSystemProperty("ide.browser.jcef.enabled", true)
                 addSystemProperty("ide.browser.jcef.testMode.enabled", true)
+                // Pinned IDEA 263 GotItTooltip has a dedicated integration-test switch.
+                // Exclude IDE onboarding overlays (including trial-widget tips), not license checks.
+                // Preserve the full native editor raster, semantic checks, and golden tolerance.
+                addSystemProperty("ide.integration.test.disable.got.it.tooltips", true)
                 addSystemProperty("idea.trust.all.projects", true)
                 addSystemProperty("jb.consents.confirmation.enabled", false)
                 addSystemProperty("ide.enable.notification.trace.data.sharing", false)
@@ -118,6 +123,7 @@ class MarkFlowStarterVisualAcceptanceTest {
                 addSystemProperty("ide.ui.scale", "1.0")
             }.runIdeWithDriver().useDriverAndCloseIde {
                 waitForIndicators(5.minutes)
+                verifyMarkdownFixtureProject(this, projectPath)
                 val driver = this
                 val markFlow = MarkFlowIdeDriver(driver)
                 val visual = driver.utility(NativeVisualAcceptanceE2EBridgeRemote::class)
@@ -267,14 +273,7 @@ class MarkFlowStarterVisualAcceptanceTest {
 
             VISUAL_CASES.forEach { spec ->
                 val actualPath = checkNotNull(captures[spec.name])
-                val versionedGolden = goldenRoot.resolve(platformVersion).resolve("${spec.name}.svg")
-                val goldenPath = if (Files.exists(versionedGolden)) {
-                    versionedGolden
-                } else if (spec.name in STABLE_263_ROOT_REFERENCE_CASES) {
-                    goldenRoot.resolve("${spec.name}.svg")
-                } else {
-                    versionedGolden
-                }
+                val goldenPath = goldenRoot.resolve(platformVersion).resolve("${spec.name}.svg")
                 if (!Files.exists(goldenPath)) {
                     failures += "missing versioned golden ${goldenPath.toAbsolutePath().normalize()}"
                     return@forEach
@@ -414,10 +413,12 @@ class MarkFlowStarterVisualAcceptanceTest {
                     it["used_as_list_coverage"] == "true"
             }
             .map { it.getValue("start").toInt() to it.getValue("end").toInt() }
-            .filter { (start, end) -> start < nestedEnd && end > nestedStart }
+            .filter { it.first < nestedEnd && it.second > nestedStart }
             .sortedWith(compareBy<Pair<Int, Int>> { it.first }.thenBy { it.second })
         var coveredEnd = nestedStart
-        ownedCollapsedCoverage.forEach { (start, end) ->
+        ownedCollapsedCoverage.forEach { startAndEnd ->
+            val start = startAndEnd.first
+            val end = startAndEnd.second
             if (coveredEnd in start until end) coveredEnd = end
         }
         check(coveredEnd >= nestedEnd) {
@@ -486,12 +487,6 @@ class MarkFlowStarterVisualAcceptanceTest {
     companion object {
         private const val CAPTURE_WIDTH = 1200
         private const val CAPTURE_HEIGHT = 760
-
-        // Stable 263 changed typography/structure/code painting enough to require dedicated
-        // reviewed rasters. Derived/resources independently reproduced within the existing
-        // strict comparator tolerance on two 263 runs, so only those cases may use the
-        // retained root (2026.2.3-origin) reference pixels.
-        private val STABLE_263_ROOT_REFERENCE_CASES = setOf("derived", "resources")
 
         private val VISUAL_CASES = listOf(
             VisualCase("typography", "VISUAL-TYPOGRAPHY.md") { evidence ->

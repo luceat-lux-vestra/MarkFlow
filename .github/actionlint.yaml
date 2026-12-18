@@ -1,0 +1,16 @@
+# GitHub's Ubuntu 26.04 Arm64 label is GA; actionlint's built-in table
+# predates it. Remove this one compatibility label after upstream support.
+self-hosted-runner:
+  labels:
+    - ubuntu-26.04-arm
+
+# actionlint 1.7.x predates GitHub's GA cache-mode key. Review the
+# workflow-level read mode and any job overrides on changes to these files.
+# The compatibility exception below does not enforce read-only access.
+paths:
+  ".github/workflows/native-runtime-evidence.yml":
+    ignore:
+      - '^unexpected key "cache-mode" for "workflow" section\.'
+  ".github/workflows/native-runtime-evidence-dispatch.yml":
+    ignore:
+      - '^unexpected key "cache-mode" for "workflow" section\.'

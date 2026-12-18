@@ -1,0 +1,73 @@
+name: Starter Driver E2E (manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_sha:
+        description: 'Exact current work-branch HEAD SHA for manual targeted validation'
+        required: false
+        type: string
+      mode:
+        description: 'Full canonical suite or bounded manual diagnostic'
+        required: false
+        type: choice
+        options: [full, targeted]
+        default: full
+      target_shard:
+        description: 'Manual targeted shard: canonical/core-editing/ordinary-markdown/derived-content/lifecycle/visual; validated by allowlist'
+        required: false
+        type: string
+      target_suite:
+        description: 'Optional exact allowlisted fully qualified E2E suite in target_shard'
+        required: false
+        type: string
+      differential_case_ids:
+        description: 'Optional exact comma-separated supported/comparable case IDs for manifest suite only'
+        required: false
+        type: string
+      source_anchor_four_case_capture:
+        description: '#353 diagnostic: target four Markdown source-anchor cases in derived-content (not 89-case acceptance)'
+        required: false
+        type: boolean
+        default: false
+      source_ownership_diagnostic:
+        description: '#497 diagnostic: inspect pinned IDEA 2026.3 Preview source ownership on representative Markdown structures'
+        required: false
+        type: boolean
+        default: false
+      source_range_capture_diagnostic:
+        description: '#498 diagnostic: prove exact logical source-range ownership on representative Markdown structures'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: starter-driver-e2e-manual-entry-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  java-lts:
+    uses: $/.github/workflows/java-lts.yml
+    permissions: {}
+
+  evidence:
+    name: Starter Driver E2E
+    needs: java-lts
+    uses: $/.github/workflows/starter-driver-e2e.yml
+    with:
+      java_lts: ${{ needs.java-lts.outputs.major }}
+      target_sha: ${{ inputs.target_sha }}
+      mode: ${{ inputs.mode }}
+      target_shard: ${{ inputs.target_shard }}
+      target_suite: ${{ inputs.target_suite }}
+      differential_case_ids: ${{ inputs.differential_case_ids }}
+      source_anchor_four_case_capture: ${{ inputs.source_anchor_four_case_capture }}
+      source_ownership_diagnostic: ${{ inputs.source_ownership_diagnostic }}
+      source_range_capture_diagnostic: ${{ inputs.source_range_capture_diagnostic }}
+    permissions:
+      contents: read
+      actions: read

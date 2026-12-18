@@ -18,9 +18,13 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  java-lts:
+    uses: $/.github/workflows/java-lts.yml
+    permissions: {}
+
   validate:
     name: Validate exact release candidate target
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 5
     steps:
       - name: Require exact current protected-main identity
@@ -46,8 +50,10 @@ jobs:
 
   starter:
     name: Starter Driver E2E
-    needs: [validate]
+    needs: [validate, java-lts]
     uses: ./.github/workflows/starter-driver-e2e.yml # zizmor: ignore[self-repository]
+    with:
+      java_lts: ${{ needs.java-lts.outputs.major }}
     permissions:
       contents: read
       actions: read

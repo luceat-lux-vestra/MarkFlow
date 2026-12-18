@@ -1,0 +1,354 @@
+#!/usr/bin/env python3
+"""Fail-closed local consistency and scheduled authoritative upstream drift check."""
+import argparse
+import hashlib
+from datetime import date
+import json
+import re
+from pathlib import Path
+from urllib.request import urlopen
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def read(path):
+    return (ROOT / path).read_text(encoding="utf-8")
+
+
+def parse_node_lts(data):
+    require(isinstance(data, list), "invalid Node release index")
+    versions = [tuple(map(int, row["version"][1:].split(".")))
+                for row in data if isinstance(row.get("lts"), str)
+                and row["lts"] and re.fullmatch(r"v\d+\.\d+\.\d+", row.get("version", ""))]
+    require(versions, "no LTS release found")
+    return ".".join(map(str, max(versions)))
+
+
+def parse_runner_catalog(data):
+    versions = []
+    for line in data.splitlines():
+        if not line.startswith("| Ubuntu ") or "| arm64 |" not in line:
+            continue
+        if re.search(r"\b(?:preview|beta|deprecated)\b", line, re.I):
+            continue
+        label = re.search(r"\| arm64 \| `ubuntu-(\d+)\.(\d+)-arm` \|", line)
+        if label:
+            versions.append(tuple(map(int, label.groups())))
+    require(versions, "no GA Ubuntu ARM64 label found in provider catalog")
+    major, minor = max(versions)
+    return f"ubuntu-{major}.{minor:02}-arm"
+
+
+RESOLVER = ".github/workflows/java-lts.yml"
+RESOLVER_CALL = "  java-lts:\n    uses: $/.github/workflows/java-lts.yml\n    permissions: {}\n"
+LTS_OUTPUT = "$" + "{{ needs.java-lts.outputs.major }}"
+
+
+def verify_resolver(source):
+    # Canonical versioned resolver is identical to the reviewed EG v1 contract;
+    # Git blob identity binds all permissions, trigger, output and shell content.
+    raw = source.encode("utf-8")
+    blob = hashlib.sha1(f"blob {len(raw)}\0".encode("ascii") + raw).hexdigest()
+    require(blob == "00f2397d37f525d56e73bf16a537f9b6df02af60", "canonical Java LTS resolver drift")
+
+
+LTS_INPUT = "$" + "{{ inputs.java_lts }}"
+REUSABLE = {
+    ".github/workflows/native-runtime-evidence.yml",
+    ".github/workflows/starter-driver-e2e.yml",
+}
+LOCAL_CALL = re.compile(r"(?m)^    uses: (?:\./|\$/)([.]github/workflows/[A-Za-z0-9_-]+[.]ya?ml)(?:[ \t]+#.*)?$")
+
+
+def workflow_jobs(text):
+    require("\njobs:\n" in text or text.startswith("jobs:\n"), "jobs missing")
+    section = text.split("jobs:\n", 1)[1]
+    return re.split(r"(?m)^  [A-Za-z0-9_-]+:[ \t]*$", section)[1:]
+
+
+def direct_resolver(text):
+    require(text.count(RESOLVER_CALL) == 1
+            and len([m for m in LOCAL_CALL.finditer(text) if m[1] == RESOLVER]) == 1,
+            "Java LTS resolver must be a unique isolated local job")
+
+
+def resolver_dependency(job):
+    needs = re.findall(r"(?m)^    needs: ([^\n]+)$", job)
+    require(len(needs) == 1 and "java-lts" in
+            [n.strip() for n in needs[0].strip("[]").split(",")],
+            "Java LTS consumer lacks direct resolver dependency")
+
+
+# Status functions suppress GitHub's implicit success() condition. A direct
+# resolver consumer may explicitly tolerate an optional skipped dependency,
+# but only with the complete reviewed conjunction of mandatory successes.
+OPTIONAL_DEPENDENCY_GUARD = (
+    "    if: " + "$" + "{{ !cancelled() && needs.headEvidence.result == 'success'"
+    " && needs.java-lts.result == 'success' }}"
+)
+
+
+def fail_closed(block, indent, *, direct=False):
+    conditions = re.findall(r"(?m)^" + " " * indent + r"if:[^\n]*", block)
+    require(len(conditions) <= 1
+            and not re.search(r"(?m)^" + " " * indent + r"continue-on-error:", block),
+            "Java LTS selector may not bypass failure")
+    if not conditions or not re.search(r"(?:always|failure|cancelled)\(", conditions[0]):
+        return
+    require(direct and indent == 4 and conditions[0] == OPTIONAL_DEPENDENCY_GUARD,
+            "Java LTS selector may not bypass failure")
+    resolver_dependency(block)
+    needs = re.findall(r"(?m)^    needs: ([^\n]+)$", block)
+    require("headEvidence" in [n.strip() for n in needs[0].strip("[]").split(",")],
+            "Optional-dependency guard lacks direct head evidence")
+
+
+def java_consumers(path, text):
+    jobs = workflow_jobs(text)
+    reusable = path in REUSABLE
+    observed = 0
+    if reusable:
+        require(re.findall(r"(?m)^  (workflow_call|workflow_dispatch|push|pull_request|pull_request_target|schedule|repository_dispatch|workflow_run):", text)
+                == ["workflow_call"]
+                and text.count("      java_lts:\n        required: true\n        type: string\n") == 1
+                and "    uses: $/.github/workflows/java-lts.yml" not in text,
+                "Java LTS reusable workflow must require forwarded input only")
+    selector = LTS_INPUT if reusable else LTS_OUTPUT
+    for job in jobs:
+        for step in re.split(r"(?m)^      - ", job)[1:]:
+            if not re.search(r"(?m)^        uses: actions/setup-java@[0-9a-f]{40}(?:[ \t]+#[^\n]*)?$", step):
+                continue
+            observed += 1
+            require(re.findall(r"(?m)^          java-version: ([^\n]+)$", step) == [selector]
+                    and not re.search(r"(?m)^          (?:java-version-file|architecture|java-package):", step)
+                    and re.findall(r"(?m)^          check-latest: ([^\n]+)$", step) == ["true"]
+                    and re.findall(r"(?m)^          distribution: ([^\n]+)$", step) == ["zulu"]
+                    and re.findall(r"(?m)^      JAVA_LTS_MAJOR: ([^\n]+)$", job) == [selector],
+                    f"{path}: Java LTS selector drift")
+            fail_closed(job, 4, direct=not reusable)
+            fail_closed(step, 8)
+            if not reusable:
+                resolver_dependency(job)
+    require(observed == text.count("actions/setup-java@"), f"{path}: unsupported Java setup declaration")
+    if observed and not reusable:
+        direct_resolver(text)
+    return observed
+
+
+def forwarded_callers(path, text):
+    calls = set()
+    for job in workflow_jobs(text):
+        matches = [m[1] for m in LOCAL_CALL.finditer(job) if m[1] in REUSABLE]
+        if not matches:
+            continue
+        require(len(matches) == 1, "ambiguous reusable consumer")
+        direct_resolver(text)
+        resolver_dependency(job)
+        fail_closed(job, 4)
+        require(re.findall(r"(?m)^      java_lts: ([^\n]+)$", job) == [LTS_OUTPUT],
+                f"{path}: reusable Java LTS input must be exact resolver output")
+        calls.add(matches[0])
+    return calls
+
+
+def local():
+    raw_entries = json.loads(read(".github/dependency-update-policy.json"))["entries"]
+    entries = {e["id"]: e for e in raw_entries}
+    require(len(entries) == len(raw_entries), "duplicate lifecycle owner")
+    for entry in entries.values():
+        require(all((ROOT / p).is_file() or (ROOT / p).is_dir() for p in entry["source_paths"]),
+                f"{entry['id']}: missing source")
+        if entry["strategy"] == "REVIEWED_FREEZE":
+            revisit = entry["revisit"]
+            require(revisit.get("constraint") == "EVIDENCE"
+                    and date.fromisoformat(revisit["review_by"]) > date.today()
+                    and all(revisit.get(key) for key in ("rationale", "evidence", "trigger")),
+                    f"{entry['id']}: expired or incomplete review")
+    node = read(".nvmrc").strip()
+    require(node == "lts/*" and entries["renderer-node"]["strategy"] == "CHANNEL"
+            and entries["renderer-node"]["provenance"]["selector"] == node,
+            "renderer Node must use newest-LTS channel")
+    pkg = json.loads(read("webview/package.json"))
+    lock = json.loads(read("webview/package-lock.json"))["packages"][""]
+    require(re.fullmatch(r">=\d+", pkg["engines"]["node"]), "Node engine must allow future LTS")
+    require(pkg["engines"] == lock["engines"] and pkg["devDependencies"] == lock["devDependencies"],
+            "renderer lock root mismatch")
+    runner = entries["github-hosted-arm64"]["provenance"]["label"]
+    require(re.fullmatch(r"ubuntu-\d+\.\d+-arm", runner), "invalid ARM64 runner label")
+    require(re.findall(r"^    - (ubuntu-\d+\.\d+-arm)$", read(".github/actionlint.yaml"), re.M) == [runner],
+            "actionlint compatibility label mismatch")
+    visual_path = ".github/workflows/starter-driver-e2e.yml"
+    require(not (ROOT / ".java-version").exists() and "java-build-lts" not in entries,
+            "static Java version authority returned")
+    require(entries["github-hosted-arm64"]["strategy"] == "UPDATE_PR",
+            "ARM64 runner owner drift")
+    channel = entries["java-build-lts-channel"]
+    require(channel["strategy"] == "CHANNEL" and channel["source"] == RESOLVER
+            and channel["authority"] == "https://api.adoptium.net/v3/info/available_releases"
+            and channel["provenance"] == {"resolver": "adoptium-lts/v1", "resolver_path": RESOLVER},
+            "Java LTS channel owner drift")
+    verify_resolver(read(RESOLVER))
+    gradle = read("build.gradle.kts")
+    require(gradle.count("jvmToolchain(resolvedBuildJava)") == 1
+            and 'providers.environmentVariable("JAVA_LTS_MAJOR")' in gradle
+            and "actualBuildJava == resolvedBuildJava" in gradle
+            and "resolvedBuildJava >= pluginJavaRelease" in gradle
+            and not re.search(r"jvmToolchain\(\s*\d+|\.java-version", gradle),
+            "Gradle must consume the actual selected build JDK, not a fixed major")
+    target = entries["plugin-java-target"]
+    props = read("gradle.properties")
+    release = re.findall(r"(?m)^pluginJavaRelease = ([1-9][0-9]*)$", props)
+    since = re.findall(r"(?m)^pluginSinceBuild = ([1-9][0-9]*)$", props)
+    require(len(release) == len(since) == 1 and target["strategy"] == "REVIEWED_FREEZE"
+            and target["provenance"] == {"property": "pluginJavaRelease", "platform_since_build": since[0]}
+            and set(target["source_paths"]) == {"gradle.properties", "build.gradle.kts", "qodana.yml"}
+            and re.findall(r'(?m)^projectJDK: "([1-9][0-9]*)"$', read("qodana.yml")) == release,
+            "Plugin Java compatibility target ownership drift")
+    require(all(s in gradle for s in (
+        'providers.gradleProperty("pluginJavaRelease")',
+        "JvmTarget.fromTarget(pluginJavaRelease.toString())",
+        'freeCompilerArgs.add("-Xjdk-release=$pluginJavaRelease")',
+        "options.release.set(pluginJavaRelease)", "val maximumMajor = pluginJavaRelease + 44",
+        "major <= maximumMajor && minor != 65535",
+        'tasks.named("buildPlugin").configure { dependsOn(verifyPluginBytecodeTarget) }')),
+        "Plugin Java compatibility target enforcement drift")
+    runner_paths = set(entries["github-hosted-arm64"]["source_paths"])
+    require("matrix.runner" not in read(visual_path), "Starter runner must not come from dynamic matrix")
+    dynamic_paths = set(channel["source_paths"])
+    observed_dynamic_paths = {RESOLVER}
+    observed_callees = set()
+    for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+        p = str(path.relative_to(ROOT))
+        text = read(p)
+        runners = re.findall(r"^\s*runs-on:\s*(ubuntu-[\d.]+-arm)\s*$", text, re.M)
+        if runners:
+            require(p in runner_paths and set(runners) == {runner}, f"runner ownership drift: {p}")
+        if java_consumers(p, text):
+            observed_dynamic_paths.add(p)
+        calls = forwarded_callers(p, text)
+        if calls:
+            observed_dynamic_paths.add(p)
+            observed_callees.update(calls)
+    require(observed_callees == REUSABLE, "missing reusable Java LTS caller authority")
+    require(dynamic_paths == observed_dynamic_paths and len(dynamic_paths) == len(channel["source_paths"]),
+            "Dynamic Java ownership paths differ from actual consumers/callers")
+    for p in runner_paths:
+        labels = re.findall(r"ubuntu-\d+\.\d+-arm", read(p))
+        require(labels and set(labels) == {runner}, f"ARM64 declaration/fixture mismatch: {p}")
+    require('package-ecosystem: "gomod"' in read(".github/dependabot.yml")
+            and 'directory: "/.github/tools/actionlint"' in read(".github/dependabot.yml"),
+            "actionlint native updater absent")
+    print(json.dumps({"node": node, "runner": runner, "java": "latest-lts"}, sort_keys=True))
+    return node, runner, "latest-lts"
+
+
+def fetch(url):
+    with urlopen(url, timeout=25) as response:
+        return response.read().decode("utf-8")
+
+
+def upstream(current):
+    actual = (
+        parse_node_lts(json.loads(fetch("https://nodejs.org/dist/index.json"))),
+        parse_runner_catalog(fetch("https://raw.githubusercontent.com/actions/runner-images/main/README.md")),
+        json.loads(fetch("https://api.adoptium.net/v3/info/available_releases"))["most_recent_lts"],
+    )
+    print(json.dumps({"observed": current, "upstream_targets": actual}))
+    node, runner, java = actual
+    pkg = json.loads(read("webview/package.json"))
+    major = int(node.split(".")[0])
+    require(major >= int(pkg["engines"]["node"][2:]), "Node LTS below supported floor")
+    require(pkg["devDependencies"]["@types/node"].startswith(f"^{major}."),
+            "Node LTS types major needs ordinary Dependabot/compatibility review")
+    require(current == ("lts/*", runner, "latest-lts"),
+            "runner drift: ordinary reviewed migration required")
+    require(type(java) is int and java >= int(re.search(r"(?m)^pluginJavaRelease = (\d+)$", read("gradle.properties"))[1]),
+            "upstream LTS below supported plugin target")
+
+
+def self_test():
+    fixture = ("name: publisher\njobs:\n" + RESOLVER_CALL +
+               "  job:\n    needs: java-lts\n    env:\n      JAVA_LTS_MAJOR: " + LTS_OUTPUT + "\n    steps:\n"
+               "      - name: Setup Java\n        uses: actions/setup-java@" + "b"*40 + "\n"
+               "        with:\n          distribution: zulu\n"
+               "          java-version: " + LTS_OUTPUT + "\n          check-latest: true\n")
+    publisher = ".github/workflows/dependency-submission.yml"
+    assert java_consumers(publisher, fixture) == 1
+    optional = fixture.replace("    needs: java-lts\n",
+                               "    needs: [headEvidence, java-lts, starterEvidence]\n"
+                               + OPTIONAL_DEPENDENCY_GUARD + "\n")
+    assert java_consumers(publisher, optional) == 1
+    for unsafe in (
+        optional.replace(" && needs.java-lts.result == 'success'", ""),
+        optional.replace("needs.java-lts.result == 'success'", "needs.java-lts.result == 'skipped'"),
+        optional.replace("needs.java-lts.result == 'success'", "needs.java-lts.result == 'failure'"),
+        optional.replace("needs.java-lts.result == 'success'", "needs.java-lts.result == 'cancelled'"),
+        optional.replace(" && needs.java-lts.result", " || needs.java-lts.result"),
+        optional.replace("headEvidence, java-lts, starterEvidence", "headEvidence, starterEvidence"),
+        optional.replace("headEvidence, java-lts, starterEvidence", "java-lts, starterEvidence"),
+        optional.replace("!cancelled()", "always()"),
+        optional.replace("    env:", "    continue-on-error: true\n    env:"),
+        optional.replace("        uses: actions/setup-java@", "        if: always()\n        uses: actions/setup-java@"),
+    ):
+        try:
+            java_consumers(publisher, unsafe)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("unsafe optional-dependency Java LTS fixture accepted")
+    reusable = ".github/workflows/native-runtime-evidence.yml"
+    pure = fixture.replace(RESOLVER_CALL, "").replace("name: publisher\n", "name: pure\non:\n  workflow_call:\n    inputs:\n      java_lts:\n        required: true\n        type: string\n").replace("    needs: java-lts\n", "").replace(LTS_OUTPUT, LTS_INPUT)
+    assert java_consumers(reusable, pure) == 1
+    caller = ("name: caller\njobs:\n" + RESOLVER_CALL + "  evidence:\n    needs: java-lts\n    uses: $/" + reusable
+              + "\n    with:\n      java_lts: " + LTS_OUTPUT + "\n")
+    assert forwarded_callers("caller", caller) == {reusable}
+    for fn, source in (
+        (lambda t: java_consumers(publisher, t), fixture.replace("needs: java-lts", "needs: missing")),
+        (lambda t: java_consumers(publisher, t), fixture.replace("java-version: " + LTS_OUTPUT, "java-version: 25")),
+        (lambda t: java_consumers(publisher, t), fixture.replace("JAVA_LTS_MAJOR: " + LTS_OUTPUT, "JAVA_LTS_MAJOR: 25")),
+        (lambda t: java_consumers(publisher, t), fixture.replace("permissions: {}", "permissions: {contents: write}")),
+        (lambda t: java_consumers(publisher, t), fixture.replace("check-latest: true", "check-latest: false")),
+        (lambda t: java_consumers(publisher, t), fixture.replace("    needs: java-lts", "    needs: java-lts\n    if: always()")),
+        (lambda t: java_consumers(reusable, t), pure.replace("  workflow_call:", "  workflow_dispatch:\n  workflow_call:")),
+        (lambda t: java_consumers(reusable, t), pure.replace("required: true", "required: false")),
+        (lambda t: forwarded_callers("caller", t), caller.replace("java_lts: " + LTS_OUTPUT, "java_lts: 25")),
+        (lambda t: forwarded_callers("caller", t), caller.replace("needs: java-lts", "needs: missing")),
+        (lambda t: forwarded_callers("caller", t), caller.replace("permissions: {}", "permissions: {contents: write}")),
+        (verify_resolver, read(RESOLVER).replace("permissions: {}", "permissions: {contents: write}")),
+    ):
+        try:
+            fn(source)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("unsafe Java LTS fixture accepted")
+    assert parse_node_lts([{"version":"v27.0.0","lts":False},
+                           {"version":"v26.13.1","lts":"LTS"},
+                           {"version":"v24.99.0","lts":"older"}]) == "26.13.1"
+    assert parse_runner_catalog("| Ubuntu 26.04 Arm64 | arm64 | `ubuntu-26.04-arm` | image |\n"
+                                "| Ubuntu 28.04 Arm64 beta | arm64 | `ubuntu-28.04-arm` | image |") == "ubuntu-26.04-arm"
+    for fn, value in ((parse_node_lts, []), (parse_runner_catalog, "missing")):
+        try:
+            fn(value)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("missing upstream metadata accepted")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--upstream", action="store_true")
+    args = parser.parse_args()
+    if args.self_test:
+        self_test()
+    current = local()
+    if args.upstream:
+        upstream(current)
+    print("Toolchain lifecycle contract: PASS")
