@@ -582,10 +582,20 @@ internal object NativeMarkdownProjectionPlanner {
         sourceRange: ProjectionRange,
     ): ProjectionRange? {
         val children = container.children
-        val first = children.firstOrNull() ?: return null
-        val last = children.lastOrNull() ?: return null
-        if (first.type != MarkdownTokenTypes.LBRACKET || last.type != MarkdownTokenTypes.RBRACKET) return null
-        val range = projectionRangeOrNull(first.endOffset, last.startOffset, source) ?: return null
+        val first = children.firstOrNull()
+        val last = children.lastOrNull()
+        val range = when {
+            first != null &&
+                last != null &&
+                first.type == MarkdownTokenTypes.LBRACKET &&
+                last.type == MarkdownTokenTypes.RBRACKET ->
+                projectionRangeOrNull(first.endOffset, last.startOffset, source)
+            container.endOffset - container.startOffset >= 2 &&
+                source[container.startOffset] == '[' &&
+                source[container.endOffset - 1] == ']' ->
+                projectionRangeOrNull(container.startOffset + 1, container.endOffset - 1, source)
+            else -> null
+        } ?: return null
         if (range.startOffset < sourceRange.startOffset || range.endOffset > sourceRange.endOffset) return null
         return range
     }
@@ -606,6 +616,7 @@ internal object NativeMarkdownProjectionPlanner {
         sourceRange: ProjectionRange,
     ): NativeReferenceDefinitionRanges? {
         if (node.type != MarkdownElementTypes.LINK_DEFINITION) return null
+        if (hasFootnoteLikeReferenceLabel(node, source, sourceRange)) return null
 
         fun directChild(type: IElementType): ProjectionRange? =
             directChildRanges(node, setOf(type), source, sourceRange).singleOrNull()

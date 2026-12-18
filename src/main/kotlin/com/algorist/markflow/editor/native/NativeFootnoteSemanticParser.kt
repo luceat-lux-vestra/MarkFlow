@@ -60,6 +60,7 @@ internal object NativeFootnoteSemanticParser {
         val references = mutableListOf<ReferenceCandidate>()
 
         fun visit(node: ASTNode) {
+            if (node.type == MarkdownElementTypes.IMAGE) return
             definitionCandidate(node, source)?.let(definitions::add)
             referenceCandidate(node, source)?.let(references::add)
             node.children.forEach(::visit)
@@ -196,19 +197,21 @@ internal object NativeFootnoteSemanticParser {
      * only when the parser-owned definition label itself has footnote syntax.
      */
     private fun linkDefinition(node: ASTNode, source: String): DefinitionCandidate? {
-        val sourceRange = projectionRangeOrNull(node.startOffset, node.endOffset, source) ?: return null
         val children = node.children
+        val trimmedEnd = children.lastOrNull { child -> !child.isLayoutToken() }?.endOffset ?: node.endOffset
+        val sourceRange = projectionRangeOrNull(node.startOffset, trimmedEnd, source) ?: return null
         val labelNode = children.singleOrNull { child -> child.type == MarkdownElementTypes.LINK_LABEL }
             ?: return null
         val label = footnoteLabel(labelNode, source, sourceRange) ?: return null
 
-        val colonIndex = children.indexOfFirst { child -> child.type == MarkdownTokenTypes.COLON }
-        if (colonIndex < 0) return null
-        val bodyRange = children
-            .drop(colonIndex + 1)
-            .firstOrNull { child -> !child.isLayoutToken() }
+        val bodyStart = children.firstOrNull { child -> child.type == MarkdownElementTypes.LINK_DESTINATION }
             ?.startOffset
-            ?.let { bodyStart -> singleLineBodyRangeOrNull(bodyStart, node.endOffset, source) }
+            ?: run {
+                val colonIndex = children.indexOfFirst { child -> child.type == MarkdownTokenTypes.COLON }
+                if (colonIndex < 0) return null
+                children.drop(colonIndex + 1).firstOrNull { child -> !child.isLayoutToken() }?.startOffset
+            }
+        val bodyRange = bodyStart?.let { start -> singleLineBodyRangeOrNull(start, trimmedEnd, source) }
 
         return DefinitionCandidate(
             sourceRange = sourceRange,
@@ -229,11 +232,20 @@ internal object NativeFootnoteSemanticParser {
     ): Label? {
         if (node.type != MarkdownElementTypes.LINK_LABEL || node.endOffset <= node.startOffset) return null
         val children = node.children
-        val first = children.firstOrNull() ?: return null
-        val last = children.lastOrNull() ?: return null
-        if (first.type != MarkdownTokenTypes.LBRACKET || last.type != MarkdownTokenTypes.RBRACKET) return null
-
-        val contentRange = projectionRangeOrNull(first.endOffset, last.startOffset, source) ?: return null
+        val first = children.firstOrNull()
+        val last = children.lastOrNull()
+        val contentRange = when {
+            first != null &&
+                last != null &&
+                first.type == MarkdownTokenTypes.LBRACKET &&
+                last.type == MarkdownTokenTypes.RBRACKET ->
+                projectionRangeOrNull(first.endOffset, last.startOffset, source)
+            node.endOffset - node.startOffset >= 2 &&
+                source[node.startOffset] == '[' &&
+                source[node.endOffset - 1] == ']' ->
+                projectionRangeOrNull(node.startOffset + 1, node.endOffset - 1, source)
+            else -> null
+        } ?: return null
         if (
             contentRange.startOffset < ownerRange.startOffset ||
             contentRange.endOffset > ownerRange.endOffset

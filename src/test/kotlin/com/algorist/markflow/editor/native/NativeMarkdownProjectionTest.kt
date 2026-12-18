@@ -64,6 +64,10 @@ val fenced = 1
 | --- | ---: |
 | alpha | 1 |
 | beta | 2 |
+
+Footnote reference.[^rep]
+
+[^rep]: Representative footnote.
 """
         val plan = NativeMarkdownProjectionPlanner.plan(
             ProjectionSnapshot(
@@ -955,6 +959,39 @@ Footnote-like syntax remains unsupported.[^note]
     }
 
 
+
+    fun testFootnoteSemanticGrammarIgnoresImageShortReferenceLink() {
+        val source = """Image syntax ![^asset] is not a footnote reference.
+
+[^asset]: /images/asset.png
+"""
+        val semantics = footnoteSemantics(source)
+
+        assertTrue(semantics.references.isEmpty())
+        assertTrue(semantics.definitions.isEmpty())
+    }
+
+    fun testRejectedFootnoteLinkDefinitionDoesNotFallThroughToOrdinaryReferenceDefinition() {
+        val source = """Duplicate reference.[^dup]
+
+[^orphan]: https://example.com/orphan
+[^dup]: https://example.com/first
+[^dup]: https://example.com/second
+"""
+        val plan = NativeMarkdownProjectionPlanner.plan(
+            ProjectionSnapshot(ProjectionSourceIdentity(33L, source, 0L))
+        )
+
+        assertEquals(ProjectionPlanStatus.READY, plan.status)
+        assertTrue(
+            plan.projections.none { projection ->
+                projection.kind == NativeProjectionKind.FOOTNOTE_REFERENCE ||
+                    projection.kind == NativeProjectionKind.FOOTNOTE_DEFINITION ||
+                    projection.kind == NativeProjectionKind.REFERENCE_DEFINITION
+            }
+        )
+        assertEquals(source, plan.identity.source)
+    }
 
     private fun footnoteSemantics(source: String): NativeFootnoteSemanticParser.Result {
         val parser = MarkdownParserManager.createMarkdownParser(

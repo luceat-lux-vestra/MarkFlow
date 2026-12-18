@@ -623,10 +623,24 @@ Tail
                             "saved footnote bytes differ from the authoritative Document"
                         }
 
+                        file.refresh(false, false)
+                        val reopenedFile = requireNotNull(
+                            LocalFileSystem.getInstance().refreshAndFindFileByNioFile(Path.of(file.path))
+                        ) {
+                            "saved footnote file disappeared from disk before reopen"
+                        }
+                        val reopenedDocument = requireNotNull(
+                            FileDocumentManager.getInstance().getDocument(reopenedFile)
+                        ) {
+                            "saved footnote file did not reload into a Document"
+                        }
+                        FileDocumentManager.getInstance().reloadFromDisk(reopenedDocument)
+                        val reopenedStampBefore = reopenedDocument.modificationStamp
+
                         val reopenedEditor = EditorFactory.getInstance().createEditor(
-                            footnoteEditor.document,
+                            reopenedDocument,
                             project,
-                            file,
+                            reopenedFile,
                             false,
                         )
                         try {
@@ -642,7 +656,7 @@ Tail
                                     "saved/recreated editor did not restore footnote presentation: $reopenedEvidence"
                                 }
                                 check(reopenedEditor.document.text == source)
-                                check(reopenedEditor.document.modificationStamp == stampBefore)
+                                check(reopenedEditor.document.modificationStamp == reopenedStampBefore)
                             } finally {
                                 Disposer.dispose(reopened)
                             }

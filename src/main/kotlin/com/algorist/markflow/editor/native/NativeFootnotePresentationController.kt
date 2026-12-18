@@ -157,7 +157,11 @@ internal class NativeFootnotePresentationController(
             accessibilityFallbacks += currentModels.size
             return
         }
-        currentModels.filterNot(::isActive).forEach { model -> installIfCurrent(plan.identity, model) }
+        var foreignFolds: List<FoldRegion>? = null
+        val getForeignFolds = { foreignFolds ?: snapshotForeignFolds().also { foreignFolds = it } }
+        currentModels.filterNot(::isActive).forEach { model ->
+            installIfCurrent(plan.identity, model, getForeignFolds)
+        }
     }
 
     fun refreshActivity(plan: NativeProjectionPlan, richPresentationEnabled: Boolean) {
@@ -169,9 +173,11 @@ internal class NativeFootnotePresentationController(
             return
         }
 
+        var foreignFolds: List<FoldRegion>? = null
+        val getForeignFolds = { foreignFolds ?: snapshotForeignFolds().also { foreignFolds = it } }
         currentModels.forEach { model ->
             val key = FootnoteKey.of(model)
-            if (isActive(model)) removeOwned(key) else installIfCurrent(plan.identity, model)
+            if (isActive(model)) removeOwned(key) else installIfCurrent(plan.identity, model, getForeignFolds)
         }
     }
 
@@ -220,6 +226,7 @@ internal class NativeFootnotePresentationController(
     private fun installIfCurrent(
         identity: ProjectionSourceIdentity,
         model: NativeFootnotePresentationModel,
+        foreignFolds: () -> List<FoldRegion>,
     ) {
         if (!isCurrent(identity) || isActive(model)) return
         val key = FootnoteKey.of(model)
@@ -227,8 +234,8 @@ internal class NativeFootnotePresentationController(
         removeOwned(key)
 
         when (model) {
-            is NativeFootnotePresentationModel.Reference -> installReference(identity, key, model)
-            is NativeFootnotePresentationModel.Definition -> installDefinition(identity, key, model)
+            is NativeFootnotePresentationModel.Reference -> installReference(identity, key, model, foreignFolds())
+            is NativeFootnotePresentationModel.Definition -> installDefinition(identity, key, model, foreignFolds())
         }
     }
 
@@ -236,8 +243,9 @@ internal class NativeFootnotePresentationController(
         identity: ProjectionSourceIdentity,
         key: FootnoteKey,
         model: NativeFootnotePresentationModel.Reference,
+        foreignFolds: List<FoldRegion>,
     ) {
-        if (!isCurrent(identity) || hasForeignFoldOverlap(model.sourceRange)) return
+        if (!isCurrent(identity) || hasForeignFoldOverlap(model.sourceRange, foreignFolds)) return
         val sourceBefore = editor.document.immutableCharSequence.toString()
         val stampBefore = editor.document.modificationStamp
 
@@ -268,10 +276,11 @@ internal class NativeFootnotePresentationController(
         identity: ProjectionSourceIdentity,
         key: FootnoteKey,
         model: NativeFootnotePresentationModel.Definition,
+        foreignFolds: List<FoldRegion>,
     ) {
         if (!isCurrent(identity)) return
         val prefixRange = ProjectionRange(model.sourceRange.startOffset, model.bodyRange.startOffset)
-        if (hasForeignFoldOverlap(prefixRange)) return
+        if (hasForeignFoldOverlap(prefixRange, foreignFolds)) return
 
         val sourceBefore = editor.document.immutableCharSequence.toString()
         val stampBefore = editor.document.modificationStamp
@@ -324,12 +333,24 @@ internal class NativeFootnotePresentationController(
         return fold
     }
 
-    private fun hasForeignFoldOverlap(range: ProjectionRange): Boolean =
-        editor.foldingModel.allFoldRegions.any { fold ->
-            fold.isValid &&
-                fold.startOffset < range.endOffset &&
-                fold.endOffset > range.startOffset
+    private fun snapshotForeignFolds(): List<FoldRegion> {
+        val ownedFolds = owned.values.mapTo(HashSet()) { it.fold }
+        return editor.foldingModel.allFoldRegions
+            .filter { fold -> fold.isValid && fold !in ownedFolds }
+            .sortedBy(FoldRegion::getStartOffset)
+    }
+
+    private fun hasForeignFoldOverlap(
+        range: ProjectionRange,
+        foreignFolds: List<FoldRegion>,
+    ): Boolean {
+        for (fold in foreignFolds) {
+            if (!fold.isValid) continue
+            if (fold.startOffset >= range.endOffset) break
+            if (fold.endOffset > range.startOffset) return true
         }
+        return false
+    }
 
     private fun isFullyPresented(presentation: OwnedFootnotePresentation): Boolean =
         presentation.fold.isValid &&

@@ -5,6 +5,7 @@ import com.intellij.openapi.command.undo.UndoManager
 import com.intellij.openapi.editor.DefaultLanguageHighlighterColors
 import com.intellij.openapi.editor.EditorFactory
 import com.intellij.openapi.editor.colors.EditorColors
+import com.intellij.openapi.editor.colors.EditorColorsManager
 import com.intellij.openapi.editor.colors.EditorColorsScheme
 import com.intellij.openapi.editor.ex.EditorEx
 import com.intellij.openapi.editor.markup.TextAttributes
@@ -167,8 +168,7 @@ Tail
             val definition = renderers.single { renderer -> renderer.role == FootnoteRole.DEFINITION }
 
             val editorEx = editor as EditorEx
-            val originalScheme = editorEx.colorsScheme
-            val themedScheme = originalScheme.clone() as EditorColorsScheme
+            val themedScheme = EditorColorsManager.getInstance().globalScheme.clone() as EditorColorsScheme
             val referenceAttributes = requireNotNull(
                 themedScheme.getAttributes(EditorColors.REFERENCE_HYPERLINK_COLOR)
             ).clone()
