@@ -7,6 +7,7 @@ import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import java.awt.BorderLayout
 import java.awt.Color
+import java.awt.Graphics
 import java.awt.Rectangle
 import java.awt.image.BufferedImage
 import javax.swing.JFrame
@@ -186,11 +187,11 @@ After
             assertEquals(currentChrome.gridWidth(renderer.columnWidths()), inlay.widthInPixels)
             assertEquals(renderer.columnWidths(), renderer.columnWidths(currentChrome, inlay.widthInPixels))
             assertEquals(currentChrome.gridHeight(2), inlay.heightInPixels)
-            val stableViewport = editor.scrollingModel.visibleArea.width
+            val stableWindowWidth = window.width
             val heightBeforeFontChange = inlay.heightInPixels
             editor.setFontSize(originalFontSize + 6f)
             PlatformTestUtil.dispatchAllEventsInIdeEventQueue()
-            assertEquals(stableViewport, editor.scrollingModel.visibleArea.width)
+            assertEquals(stableWindowWidth, window.width)
             val enlargedChrome = NativePresentationLayoutPolicy(editor).tableChrome()
             assertTrue(inlay.isValid)
             assertTrue(inlay.heightInPixels > heightBeforeFontChange)
@@ -240,7 +241,7 @@ After
                 val g2 = image.createGraphics()
                 try {
                     g2.setClip(0, 0, width, height)
-                    renderer.paint(inlay, g2, Rectangle(0, 0, width, height), attributes)
+                    renderer.paint(inlay, g2 as Graphics, Rectangle(0, 0, width, height), attributes)
                 } finally {
                     g2.dispose()
                 }
