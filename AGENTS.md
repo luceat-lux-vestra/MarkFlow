@@ -8,7 +8,7 @@ The accepted Leap architecture is **IntelliJ-native authoritative editing with i
 
 ## Required reading
 
-For non-trivial work, first read and apply the local [EG-AI-001 execution policy](docs/engineering/agent-execution-policy.md) and [agent recovery](docs/engineering/agent-recovery.md). They own the shared authorization, bounded work-unit, checkpoint and CI-observation lifecycle; this file owns MarkFlow domain obligations. Then read in this order:
+For non-trivial work, first read and apply the local [EG-AI-001 (v2) execution policy](docs/engineering/agent-execution-policy.md) (3-layer governance model with no repository-local Layer 2 contract currently adopted, authorization, 4 coarse-grained bounded work units, 3-tier review isolation and single-writer integrity, replacement-first design, native CI observation, and anti-hardcoding) and [agent recovery](docs/engineering/agent-recovery.md). They own the shared authorization, bounded work-unit, review-isolation, checkpoint and CI-observation lifecycle; this file owns MarkFlow domain obligations. Then read in this order:
 
 1. `README.md` for current shipped/runtime behavior and project status;
 2. `docs/architecture/README.md` for architecture authority and accepted target invariants;
