@@ -96,3 +96,37 @@ and mandatory gates remain unchanged.
 
 Fresh exact-HEAD CI and review remain mandatory.
 This is not owner-manual acceptance or release approval.
+
+## #645 / #667 shared table geometry candidate
+
+Reviewed exact visual artifact `15900755740`, Build `47445723901`,
+visual job `145435802131`, capture source `aa8aa60666ee8fe2012d8630f8ae4a1f51904312`.
+
+- ZIP SHA-256: `400d7e5ae71b0b72d2b7cd689b98d34bbd306680049e19ffb1f225c83a9e9811`
+- Plugin SHA-256: `8412c2d5d81264b5da52a7bdbcc1cb958971693b4f4d847b487f1929c48a71f2`
+- SVG SHA-256: `841fa22387c109bee5c2470c9452994d1642839cb098de1e4d8f8c931492b221`
+- IDEA IU-263.7307.200; 1200x760, Islands Light, Inter 13, scale 1.0
+- Ubuntu 26 ARM64, ubuntu26-arm64/20261129.201.1
+- Liberation Sans SHA-256: `075e71be4c58beda172ecb574a799308f04c3d054c6a5b7434954d3b0f1b28d8`
+- Fontconfig 2.17.1, FreeType 2.14.2+dfsg-1ubuntu0.2; native EGL confirmed.
+
+Independent ZIP integrity, embedded PNG identity and full-frame comparison
+verified. Differing-pixel counts using the unchanged comparator: typography 46,
+structure 10791, code 0, derived 46, resources 0; limit 183 per case.
+
+The representative table is slightly wider and taller with evenly spaced rows,
+visible borders and readable labels in all six cells. The trailing paragraph
+moves down with the grid; preceding list and blockquote remain visually stable
+apart from minor caret variation. This is intentional editor-derived table
+geometry, not a claim of full theme, DPI, overflow or owner-manual acceptance.
+
+The capture HEAD passed Build, Test, native evidence and all five Starter
+shards. The structure mismatch was its only primary CI failure. The import
+uses the reviewed historical capture, not a capture of the consolidated HEAD.
+The table implementation and previous baseline are unchanged relative to the
+capture composition, but main has advanced in CI, fixture setup and dependencies.
+Fresh applicable exact-HEAD CI is mandatory on the consolidated candidate.
+
+Only the versioned structure raster is replaced. Other goldens, comparator,
+tolerance, environment authority and source/runtime assertions are unchanged.
+This is not release approval.
