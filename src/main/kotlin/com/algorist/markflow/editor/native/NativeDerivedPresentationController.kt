@@ -29,6 +29,7 @@ import java.awt.Rectangle
 import java.awt.RenderingHints
 import java.awt.event.MouseEvent
 import java.awt.image.BufferedImage
+import java.beans.PropertyChangeListener
 import java.io.ByteArrayInputStream
 import java.util.Base64
 import java.util.LinkedHashMap
@@ -110,7 +111,21 @@ internal class NativeDerivedPresentationController(
             val width = event.newRectangle.width
             if (width == lastObservedVisibleAreaWidth) return
             lastObservedVisibleAreaWidth = width
+            updateKatexDisplayInlayGeometry()
             schedulePresentationWidthRefresh()
+        }
+    }
+
+    private val fontListener = PropertyChangeListener {
+        if (disposed || editor.isDisposed) return@PropertyChangeListener
+        updateKatexDisplayInlayGeometry()
+    }
+
+    private fun updateKatexDisplayInlayGeometry() {
+        ownedInlays.forEach { (key, inlay) ->
+            if (key.kind == NativeDerivedProjectionKind.KATEX_DISPLAY && inlay.isValid) {
+                inlay.update()
+            }
         }
     }
 
@@ -134,6 +149,7 @@ internal class NativeDerivedPresentationController(
         ApplicationManager.getApplication().assertIsDispatchThread()
         editor.addEditorMouseListener(mouseListener)
         editor.scrollingModel.addVisibleAreaListener(visibleAreaListener)
+        editor.contentComponent.addPropertyChangeListener("font", fontListener)
     }
 
     fun applyPlan(plan: NativeProjectionPlan) {
@@ -763,6 +779,7 @@ internal class NativeDerivedPresentationController(
         viewportRefreshGeneration += 1
         editor.removeEditorMouseListener(mouseListener)
         editor.scrollingModel.removeVisibleAreaListener(visibleAreaListener)
+        editor.contentComponent.removePropertyChangeListener("font", fontListener)
         cancelPending()
         clearOwnedPresentation()
         clearErrorPresentation()
@@ -875,15 +892,84 @@ internal fun calculateNativeRasterDimensions(
     return max(1, (scaledWidth * heightScale).roundToInt()) to maxHeight
 }
 
-private class NativeRasterInlayRenderer(
+internal data class NativeDerivedInlayLayout(
+    val inlayWidth: Int,
+    val inlayHeight: Int,
+    val drawXOffset: Int,
+    val drawYOffset: Int,
+    val drawWidth: Int,
+    val drawHeight: Int,
+)
+
+/**
+ * Compute host block/inline inlay box dimensions and raster draw offset.
+ *
+ * For #554, KaTeX display rasters strip KaTeX's outer `.katex-display` vertical CSS margin so the
+ * host block inlay owns both horizontal centering across available editor width and vertical rhythm
+ * above the collapsed `\u200B` source line.
+ */
+internal fun calculateNativeDerivedInlayLayout(
+    kind: NativeDerivedProjectionKind,
+    imageWidth: Int,
+    imageHeight: Int,
+    availableWidth: Int,
+    lineHeight: Int,
+    compactInset: Int,
+    mermaidSizeMode: String = "FIT_TO_VIEWPORT",
+    mermaidZoomPercent: Int = 100,
+    katexDisplayDensity: String = "COMFORTABLE",
+): NativeDerivedInlayLayout {
+    val boundedAvailableWidth = max(1, availableWidth)
+    val drawDimensions = calculateNativeRasterDimensions(
+        kind = kind,
+        imageWidth = imageWidth,
+        imageHeight = imageHeight,
+        viewportWidth = boundedAvailableWidth,
+        lineHeight = lineHeight,
+        mermaidSizeMode = mermaidSizeMode,
+        mermaidZoomPercent = mermaidZoomPercent,
+    )
+    val drawWidth = drawDimensions.first
+    val drawHeight = drawDimensions.second
+    if (kind != NativeDerivedProjectionKind.KATEX_DISPLAY) {
+        return NativeDerivedInlayLayout(
+            inlayWidth = drawWidth,
+            inlayHeight = drawHeight,
+            drawXOffset = 0,
+            drawYOffset = 0,
+            drawWidth = drawWidth,
+            drawHeight = drawHeight,
+        )
+    }
+    val inlayWidth = max(drawWidth, boundedAvailableWidth)
+    // Block inlays are attached with showAbove=true directly above the collapsed source line,
+    // which already provides trailing vertical separation. Keep bottom padding zero so display
+    // math does not double-space below while preserving a density-sensitive top rhythm.
+    val topPadding = if (katexDisplayDensity == "COMPACT") 0 else max(0, compactInset)
+    val inlayHeight = drawHeight + topPadding
+    val drawXOffset = max(0, (inlayWidth - drawWidth) / 2)
+    return NativeDerivedInlayLayout(
+        inlayWidth = inlayWidth,
+        inlayHeight = inlayHeight,
+        drawXOffset = drawXOffset,
+        drawYOffset = topPadding,
+        drawWidth = drawWidth,
+        drawHeight = drawHeight,
+    )
+}
+
+internal class NativeRasterInlayRenderer(
     private val editor: Editor,
     var projection: NativeDerivedProjection,
     private val image: BufferedImage,
     private val settingsProvider: () -> MarkFlowRuntimeSettings,
 ) : EditorCustomElementRenderer {
-    override fun calcWidthInPixels(inlay: Inlay<*>): Int = dimensions().first
+    private val layoutPolicy = NativePresentationLayoutPolicy(editor)
+    private var lastPaintedRasterBounds: Rectangle? = null
 
-    override fun calcHeightInPixels(inlay: Inlay<*>): Int = dimensions().second
+    override fun calcWidthInPixels(inlay: Inlay<*>): Int = layout().inlayWidth
+
+    override fun calcHeightInPixels(inlay: Inlay<*>): Int = layout().inlayHeight
 
     override fun paint(
         inlay: Inlay<*>,
@@ -891,30 +977,58 @@ private class NativeRasterInlayRenderer(
         targetRegion: Rectangle,
         textAttributes: TextAttributes,
     ) {
-        val widthAndHeight = dimensions()
-        val width = widthAndHeight.first
-        val height = widthAndHeight.second
-        val x = targetRegion.x
-        val y = targetRegion.y + max(0, (targetRegion.height - height) / 2)
+        val raster = rasterDrawBounds(targetRegion)
+        lastPaintedRasterBounds = Rectangle(raster)
         val graphics2D = g as? Graphics2D
-        val previousInterpolation = graphics2D?.getRenderingHint(RenderingHints.KEY_INTERPOLATION)
-        graphics2D?.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR)
-        g.drawImage(image, x, y, width, height, null)
-        if (previousInterpolation != null) {
-            graphics2D.setRenderingHint(RenderingHints.KEY_INTERPOLATION, previousInterpolation)
+        if (graphics2D != null) {
+            val previousInterpolation = graphics2D.getRenderingHint(RenderingHints.KEY_INTERPOLATION)
+            graphics2D.setRenderingHint(
+                RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_BILINEAR,
+            )
+            try {
+                graphics2D.drawImage(image, raster.x, raster.y, raster.width, raster.height, null)
+            } finally {
+                if (previousInterpolation != null) {
+                    graphics2D.setRenderingHint(RenderingHints.KEY_INTERPOLATION, previousInterpolation)
+                }
+            }
+        } else {
+            g.drawImage(image, raster.x, raster.y, raster.width, raster.height, null)
         }
     }
 
-    private fun dimensions(): Pair<Int, Int> {
+    val decodedRasterWidth: Int get() = image.width
+    val decodedRasterHeight: Int get() = image.height
+
+    fun lastPaintedRasterBounds(): Rectangle? = lastPaintedRasterBounds?.let(::Rectangle)
+
+    fun rasterDrawBounds(targetRegion: Rectangle): Rectangle {
+        val currentLayout = layout()
+        val x = targetRegion.x + currentLayout.drawXOffset
+        val y = targetRegion.y + currentLayout.drawYOffset +
+            max(0, (targetRegion.height - currentLayout.inlayHeight) / 2)
+        return Rectangle(x, y, currentLayout.drawWidth, currentLayout.drawHeight)
+    }
+
+    private fun layout(): NativeDerivedInlayLayout {
         val settings = runCatching(settingsProvider).getOrNull()
-        return calculateNativeRasterDimensions(
+        val compactInset = layoutPolicy.compactInset()
+        val availableWidth = if (projection.kind == NativeDerivedProjectionKind.KATEX_DISPLAY) {
+            layoutPolicy.availableContentWidth(compactInset) { image.width }
+        } else {
+            max(1, editor.scrollingModel.visibleArea.width - 24)
+        }
+        return calculateNativeDerivedInlayLayout(
             kind = projection.kind,
             imageWidth = image.width,
             imageHeight = image.height,
-            viewportWidth = max(1, editor.scrollingModel.visibleArea.width - 24),
+            availableWidth = availableWidth,
             lineHeight = editor.lineHeight,
+            compactInset = compactInset,
             mermaidSizeMode = settings?.mermaidSizeMode ?: "FIT_TO_VIEWPORT",
             mermaidZoomPercent = settings?.mermaidZoomPercent ?: 100,
+            katexDisplayDensity = settings?.katexDisplayDensity ?: "COMFORTABLE",
         )
     }
 }

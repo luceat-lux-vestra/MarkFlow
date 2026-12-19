@@ -6,8 +6,13 @@ import com.algorist.markflow.renderer.DerivedRendererRuntimeRequest
 import com.algorist.markflow.renderer.DerivedRendererRuntimeResult
 import com.algorist.markflow.settings.state.MarkFlowRuntimeSettings
 import com.intellij.openapi.command.WriteCommandAction
+import com.intellij.openapi.editor.markup.TextAttributes
 import com.intellij.openapi.util.Disposer
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
+import java.awt.Color
+import java.awt.Graphics
+import java.awt.Rectangle
+import java.awt.RenderingHints
 import java.awt.image.BufferedImage
 import java.io.ByteArrayOutputStream
 import java.nio.file.Files
@@ -476,6 +481,179 @@ class NativeDerivedPresentationControllerTest : BasePlatformTestCase() {
                 mermaidSizeMode = "FIT_TO_VIEWPORT", mermaidZoomPercent = 50,
             )
         )
+    }
+
+    fun testKatexDisplayLayoutCentersWithinAvailableWidthAndControlsVerticalRhythm() {
+        val comfortable = calculateNativeDerivedInlayLayout(
+            kind = NativeDerivedProjectionKind.KATEX_DISPLAY,
+            imageWidth = 180,
+            imageHeight = 48,
+            availableWidth = 800,
+            lineHeight = 22,
+            compactInset = 5,
+            katexDisplayDensity = "COMFORTABLE",
+        )
+        assertEquals(800, comfortable.inlayWidth)
+        assertEquals(53, comfortable.inlayHeight)
+        assertEquals(310, comfortable.drawXOffset)
+        assertEquals(5, comfortable.drawYOffset)
+        assertEquals(180, comfortable.drawWidth)
+        assertEquals(48, comfortable.drawHeight)
+
+        val compact = calculateNativeDerivedInlayLayout(
+            kind = NativeDerivedProjectionKind.KATEX_DISPLAY,
+            imageWidth = 180,
+            imageHeight = 48,
+            availableWidth = 800,
+            lineHeight = 22,
+            compactInset = 5,
+            katexDisplayDensity = "COMPACT",
+        )
+        assertEquals(800, compact.inlayWidth)
+        assertEquals(48, compact.inlayHeight)
+        assertEquals(310, compact.drawXOffset)
+        assertEquals(0, compact.drawYOffset)
+        assertTrue(compact.inlayHeight < comfortable.inlayHeight)
+
+        // Wide display math clamps to available width without negative offsets.
+        val wide = calculateNativeDerivedInlayLayout(
+            kind = NativeDerivedProjectionKind.KATEX_DISPLAY,
+            imageWidth = 1000,
+            imageHeight = 100,
+            availableWidth = 500,
+            lineHeight = 22,
+            compactInset = 5,
+            katexDisplayDensity = "COMFORTABLE",
+        )
+        assertEquals(500, wide.inlayWidth)
+        assertEquals(500, wide.drawWidth)
+        assertEquals(50, wide.drawHeight)
+        assertEquals(55, wide.inlayHeight)
+        assertEquals(0, wide.drawXOffset)
+        assertEquals(5, wide.drawYOffset)
+
+        // Inline KaTeX and Mermaid keep their tight raster boxes untouched.
+        val inline = calculateNativeDerivedInlayLayout(
+            kind = NativeDerivedProjectionKind.KATEX_INLINE,
+            imageWidth = 80,
+            imageHeight = 40,
+            availableWidth = 800,
+            lineHeight = 20,
+            compactInset = 5,
+        )
+        assertEquals(40, inline.inlayWidth)
+        assertEquals(20, inline.inlayHeight)
+        assertEquals(0, inline.drawXOffset)
+        assertEquals(0, inline.drawYOffset)
+
+        val mermaid = calculateNativeDerivedInlayLayout(
+            kind = NativeDerivedProjectionKind.MERMAID,
+            imageWidth = 284,
+            imageHeight = 196,
+            availableWidth = 800,
+            lineHeight = 22,
+            compactInset = 5,
+        )
+        assertEquals(568, mermaid.inlayWidth)
+        assertEquals(392, mermaid.inlayHeight)
+        assertEquals(0, mermaid.drawXOffset)
+        assertEquals(0, mermaid.drawYOffset)
+
+        // Zero or negative compactInset clamps topPadding to 0 without negative dimensions.
+        val zeroInset = calculateNativeDerivedInlayLayout(
+            kind = NativeDerivedProjectionKind.KATEX_DISPLAY,
+            imageWidth = 180,
+            imageHeight = 48,
+            availableWidth = 800,
+            lineHeight = 22,
+            compactInset = 0,
+            katexDisplayDensity = "COMFORTABLE",
+        )
+        assertEquals(800, zeroInset.inlayWidth)
+        assertEquals(48, zeroInset.inlayHeight)
+        assertEquals(310, zeroInset.drawXOffset)
+        assertEquals(0, zeroInset.drawYOffset)
+
+        val negativeInset = calculateNativeDerivedInlayLayout(
+            kind = NativeDerivedProjectionKind.KATEX_DISPLAY,
+            imageWidth = 180,
+            imageHeight = 48,
+            availableWidth = 800,
+            lineHeight = 22,
+            compactInset = -4,
+            katexDisplayDensity = "COMFORTABLE",
+        )
+        assertEquals(48, negativeInset.inlayHeight)
+        assertEquals(0, negativeInset.drawYOffset)
+    }
+
+    fun testKatexDisplayRendererPaintsAtLayoutOffsetRecordsBoundsAndRestoresInterpolationHint() {
+        myFixture.configureByText("katex-paint.md", "${'$'}${'$'}\\frac{1}{2}${'$'}${'$'}\n\nTail.\n")
+        val editor = myFixture.editor
+        editor.contentComponent.setSize(800, 300)
+        val projection = NativeDerivedProjectionPlanner.plan(plan(configGeneration = 1L))
+            .single { it.kind == NativeDerivedProjectionKind.KATEX_DISPLAY }
+        val formulaImage = BufferedImage(120, 40, BufferedImage.TYPE_INT_ARGB).apply {
+            val g = createGraphics()
+            try {
+                g.color = Color(0x22, 0x44, 0x88, 0xFF)
+                g.fillRect(0, 0, width, height)
+            } finally {
+                g.dispose()
+            }
+        }
+        val renderer = NativeRasterInlayRenderer(
+            editor = editor,
+            projection = projection,
+            image = formulaImage,
+            settingsProvider = { runtimeSettings() },
+        )
+        assertNull(renderer.lastPaintedRasterBounds())
+
+        val inlay = editor.inlayModel.addBlockElement(
+            projection.sourceRange.startOffset,
+            false,
+            true,
+            0,
+            renderer,
+        )
+        assertNotNull(inlay)
+        try {
+            val slotWidth = renderer.calcWidthInPixels(inlay!!)
+            val slotHeight = renderer.calcHeightInPixels(inlay)
+            assertTrue("Expected full-width display slot wider than formula: $slotWidth", slotWidth > formulaImage.width)
+            val targetRegion = Rectangle(12, 8, slotWidth, slotHeight)
+            val canvas = BufferedImage(slotWidth + 40, slotHeight + 24, BufferedImage.TYPE_INT_ARGB)
+            val graphics = canvas.createGraphics()
+            try {
+                graphics.setRenderingHint(
+                    RenderingHints.KEY_INTERPOLATION,
+                    RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR,
+                )
+                renderer.paint(inlay, graphics as Graphics, targetRegion, TextAttributes())
+                assertEquals(
+                    RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR,
+                    graphics.getRenderingHint(RenderingHints.KEY_INTERPOLATION),
+                )
+            } finally {
+                graphics.dispose()
+            }
+
+            val painted = renderer.lastPaintedRasterBounds()
+            assertNotNull(painted)
+            assertEquals(renderer.rasterDrawBounds(targetRegion), painted)
+            assertTrue("Expected centered x > targetRegion.x: painted=$painted target=$targetRegion", painted!!.x > targetRegion.x)
+            assertEquals(formulaImage.width, painted.width)
+            assertEquals(formulaImage.height, painted.height)
+
+            // Verify pixels were actually drawn inside the centered rectangle and not at targetRegion.x.
+            assertEquals(0, (canvas.getRGB(targetRegion.x + 2, painted.y + 4) ushr 24) and 0xFF)
+            assertEquals(0xFF, (canvas.getRGB(painted.x + 4, painted.y + 4) ushr 24) and 0xFF)
+            assertEquals(0xFF, (canvas.getRGB(painted.x + painted.width - 4, painted.y + painted.height - 4) ushr 24) and 0xFF)
+            assertEquals(0, (canvas.getRGB(painted.x + painted.width + 4, painted.y + 4) ushr 24) and 0xFF)
+        } finally {
+            inlay?.dispose()
+        }
     }
 
     private fun plan(configGeneration: Long): NativeProjectionPlan =

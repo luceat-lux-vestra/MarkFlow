@@ -45,8 +45,8 @@ test("responsive Mermaid info SVGs measure live layout instead of collapsing to 
 test("KaTeX capture reuses packaged KaTeX CSS and applies bounded host presentation settings", () => {
     assert.match(bootstrap, /import "katex\/dist\/katex\.min\.css"/);
     assert.match(bootstrap, /wrapper\.style\.color = safeHexColor\(config\.foreground\) \?\? "currentColor"/);
+    assert.match(bootstrap, /\.katex-display[\s\S]*setProperty\("margin", "0"\)/);
     assert.match(bootstrap, /config\.displayDensity === "COMPACT"/);
-    assert.match(bootstrap, /setProperty\("margin", "0\.6em 0"\)/);
     assert.match(bootstrap, /setProperty\("line-height", "1\.1"\)/);
     assert.match(bootstrap, /#\[0-9a-fA-F\]\{3\}/);
     assert.equal(bootstrap.includes("renderToString"), false);
