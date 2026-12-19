@@ -23,6 +23,7 @@ import com.intellij.openapi.editor.event.VisibleAreaEvent
 import com.intellij.openapi.editor.event.VisibleAreaListener
 import com.intellij.openapi.editor.markup.TextAttributes
 import com.intellij.util.ui.accessibility.ScreenReader
+import java.awt.Color
 import java.awt.Graphics
 import java.awt.Graphics2D
 import java.awt.Rectangle
@@ -40,9 +41,25 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 private const val MAX_NATIVE_PRESENTATION_DIMENSION = 4096
+private const val DERIVED_VIEWPORT_HORIZONTAL_INSET = 24
 
 internal fun normalizeMermaidPresentationWidth(width: Int): Int? =
     width.takeIf { it > 0 }?.coerceAtMost(MAX_NATIVE_PRESENTATION_DIMENSION)
+
+internal fun mermaidChromeInset(layoutPolicy: NativePresentationLayoutPolicy): Int =
+    layoutPolicy.compactInset() + layoutPolicy.typographicGutter()
+
+internal fun mermaidPresentationAvailableWidth(
+    visibleAreaWidth: Int,
+    mermaidChromeInset: Int,
+): Int? {
+    if (visibleAreaWidth <= 0) return null
+    val contentWidth = max(
+        1,
+        visibleAreaWidth - DERIVED_VIEWPORT_HORIZONTAL_INSET - max(0, mermaidChromeInset) * 2,
+    )
+    return normalizeMermaidPresentationWidth(contentWidth)
+}
 
 internal data class NativeDerivedPresentationEvidence(
     val planIdentity: ProjectionSourceIdentity?,
@@ -111,19 +128,21 @@ internal class NativeDerivedPresentationController(
             val width = event.newRectangle.width
             if (width == lastObservedVisibleAreaWidth) return
             lastObservedVisibleAreaWidth = width
-            updateKatexDisplayInlayGeometry()
+            updateBlockInlayGeometry()
             schedulePresentationWidthRefresh()
         }
     }
 
     private val fontListener = PropertyChangeListener {
         if (disposed || editor.isDisposed) return@PropertyChangeListener
-        updateKatexDisplayInlayGeometry()
+        updateBlockInlayGeometry()
     }
 
-    private fun updateKatexDisplayInlayGeometry() {
+    private fun updateBlockInlayGeometry() {
         ownedInlays.forEach { (key, inlay) ->
-            if (key.kind == NativeDerivedProjectionKind.KATEX_DISPLAY && inlay.isValid) {
+            if ((key.kind == NativeDerivedProjectionKind.KATEX_DISPLAY ||
+                    key.kind == NativeDerivedProjectionKind.MERMAID) && inlay.isValid
+            ) {
                 inlay.update()
             }
         }
@@ -915,22 +934,39 @@ internal fun calculateNativeDerivedInlayLayout(
     availableWidth: Int,
     lineHeight: Int,
     compactInset: Int,
+    mermaidChromeInset: Int = 0,
     mermaidSizeMode: String = "FIT_TO_VIEWPORT",
     mermaidZoomPercent: Int = 100,
     katexDisplayDensity: String = "COMFORTABLE",
 ): NativeDerivedInlayLayout {
     val boundedAvailableWidth = max(1, availableWidth)
+    val chromeInset = if (kind == NativeDerivedProjectionKind.MERMAID) max(0, mermaidChromeInset) else 0
+    val contentAvailableWidth = if (kind == NativeDerivedProjectionKind.MERMAID) {
+        max(1, boundedAvailableWidth - chromeInset * 2)
+    } else {
+        boundedAvailableWidth
+    }
     val drawDimensions = calculateNativeRasterDimensions(
         kind = kind,
         imageWidth = imageWidth,
         imageHeight = imageHeight,
-        viewportWidth = boundedAvailableWidth,
+        viewportWidth = contentAvailableWidth,
         lineHeight = lineHeight,
         mermaidSizeMode = mermaidSizeMode,
         mermaidZoomPercent = mermaidZoomPercent,
     )
     val drawWidth = drawDimensions.first
     val drawHeight = drawDimensions.second
+    if (kind == NativeDerivedProjectionKind.MERMAID) {
+        return NativeDerivedInlayLayout(
+            inlayWidth = drawWidth + chromeInset * 2,
+            inlayHeight = drawHeight + chromeInset * 2,
+            drawXOffset = chromeInset,
+            drawYOffset = chromeInset,
+            drawWidth = drawWidth,
+            drawHeight = drawHeight,
+        )
+    }
     if (kind != NativeDerivedProjectionKind.KATEX_DISPLAY) {
         return NativeDerivedInlayLayout(
             inlayWidth = drawWidth,
@@ -958,6 +994,92 @@ internal fun calculateNativeDerivedInlayLayout(
     )
 }
 
+internal data class NativeMermaidSurfacePalette(
+    val background: Color,
+    val border: Color,
+)
+
+/**
+ * Resolve the host-painted Mermaid diagram surface palette for #555.
+ *
+ * Mermaid 12 emits a transparent `<svg>` root and `captureSvg()` preserves alpha when rasterizing
+ * to PNG. Painting the diagram surface in the native host inlay keeps corners/borders crisp across
+ * DPI and zoom levels while guaranteeing contrast for `LIGHT`, `DARK`, and `IDE_SYNC` modes.
+ *
+ * For `IDE_SYNC`, the card background blends 4% of the editor foreground into `editorBackground`
+ * so diagrams remain subtly separated from pure-white (`#ffffff`) Light editors while staying
+ * close to the IDE scheme.
+ */
+internal fun resolveMermaidSurfacePalette(
+    themeSource: String,
+    editorBackground: Color,
+    editorForeground: Color,
+    ideBorderHex: String? = null,
+): NativeMermaidSurfacePalette = when (themeSource) {
+    "LIGHT" -> NativeMermaidSurfacePalette(
+        background = Color(0xFF, 0xFF, 0xFF),
+        border = Color(0x11, 0x18, 0x27, MERMAID_SURFACE_BORDER_ALPHA),
+    )
+
+    "DARK" -> NativeMermaidSurfacePalette(
+        background = Color(0x11, 0x18, 0x27),
+        border = Color(0xF9, 0xFA, 0xFB, MERMAID_SURFACE_BORDER_ALPHA),
+    )
+
+    "IDE_SYNC" -> ideSyncMermaidSurfacePalette(editorBackground, editorForeground, ideBorderHex)
+
+    else -> ideSyncMermaidSurfacePalette(editorBackground, editorForeground, ideBorderHex)
+}
+
+private fun ideSyncMermaidSurfacePalette(
+    editorBackground: Color,
+    editorForeground: Color,
+    ideBorderHex: String?,
+): NativeMermaidSurfacePalette = NativeMermaidSurfacePalette(
+    background = blendOpaqueSurface(editorBackground, editorForeground, IDE_SYNC_SURFACE_TINT_WEIGHT),
+    border = parseOpaqueHexColor(ideBorderHex)
+        ?: Color(
+            editorForeground.red,
+            editorForeground.green,
+            editorForeground.blue,
+            MERMAID_SURFACE_BORDER_ALPHA,
+        ),
+)
+
+/** Blend [base] toward [tint] by [weight] and return a fully opaque (`alpha = 255`) [Color]. */
+private fun blendOpaqueSurface(base: Color, tint: Color, weight: Double): Color {
+    val clamped = weight.coerceIn(0.0, 1.0)
+    val inverse = 1.0 - clamped
+    val r = (base.red * inverse + tint.red * clamped).roundToInt().coerceIn(0, 255)
+    val g = (base.green * inverse + tint.green * clamped).roundToInt().coerceIn(0, 255)
+    val b = (base.blue * inverse + tint.blue * clamped).roundToInt().coerceIn(0, 255)
+    return Color(r, g, b)
+}
+
+/** Parse `#RGB` or `#RRGGBB` into an opaque [Color], returning `null` for other formats. */
+private fun parseOpaqueHexColor(raw: String?): Color? {
+    val trimmed = raw?.trim() ?: return null
+    if (!trimmed.startsWith('#')) return null
+    return when (trimmed.length) {
+        4 -> {
+            val r = trimmed[1].digitToIntOrNull(16) ?: return null
+            val g = trimmed[2].digitToIntOrNull(16) ?: return null
+            val b = trimmed[3].digitToIntOrNull(16) ?: return null
+            Color((r shl 4) or r, (g shl 4) or g, (b shl 4) or b)
+        }
+        7 -> {
+            val rgb = trimmed.substring(1).toIntOrNull(16) ?: return null
+            Color((rgb shr 16) and 0xFF, (rgb shr 8) and 0xFF, rgb and 0xFF)
+        }
+        else -> null
+    }
+}
+
+// ~14% alpha (36/255) yields a crisp hairline card border without overpowering diagram strokes.
+private const val MERMAID_SURFACE_BORDER_ALPHA = 36
+// 4% foreground tint gives subtle card separation on pure-white Light editors under IDE_SYNC.
+private const val IDE_SYNC_SURFACE_TINT_WEIGHT = 0.04
+
 internal class NativeRasterInlayRenderer(
     private val editor: Editor,
     var projection: NativeDerivedProjection,
@@ -979,22 +1101,46 @@ internal class NativeRasterInlayRenderer(
     ) {
         val raster = rasterDrawBounds(targetRegion)
         lastPaintedRasterBounds = Rectangle(raster)
-        val graphics2D = g as? Graphics2D
-        if (graphics2D != null) {
-            val previousInterpolation = graphics2D.getRenderingHint(RenderingHints.KEY_INTERPOLATION)
-            graphics2D.setRenderingHint(
+        val graphics = g.create()
+        try {
+            val graphics2D = graphics as? Graphics2D
+            if (projection.kind == NativeDerivedProjectionKind.MERMAID) {
+                paintMermaidSurfaceCard(graphics, graphics2D, targetRegion)
+            }
+            graphics2D?.setRenderingHint(
                 RenderingHints.KEY_INTERPOLATION,
                 RenderingHints.VALUE_INTERPOLATION_BILINEAR,
             )
-            try {
-                graphics2D.drawImage(image, raster.x, raster.y, raster.width, raster.height, null)
-            } finally {
-                if (previousInterpolation != null) {
-                    graphics2D.setRenderingHint(RenderingHints.KEY_INTERPOLATION, previousInterpolation)
-                }
-            }
-        } else {
-            g.drawImage(image, raster.x, raster.y, raster.width, raster.height, null)
+            graphics.drawImage(image, raster.x, raster.y, raster.width, raster.height, null)
+        } finally {
+            graphics.dispose()
+        }
+    }
+
+    private fun paintMermaidSurfaceCard(
+        graphics: Graphics,
+        graphics2D: Graphics2D?,
+        targetRegion: Rectangle,
+    ) {
+        val outerMargin = layoutPolicy.compactInset()
+        val arc = layoutPolicy.cornerArc()
+        val settings = runCatching(settingsProvider).getOrNull()
+        val palette = resolveMermaidSurfacePalette(
+            themeSource = settings?.themeSource ?: "LIGHT",
+            editorBackground = editor.colorsScheme.defaultBackground,
+            editorForeground = editor.colorsScheme.defaultForeground,
+            ideBorderHex = settings?.ideColorScheme?.get("border"),
+        )
+        val cardX = targetRegion.x + outerMargin
+        val cardY = targetRegion.y + outerMargin
+        val cardWidth = max(1, targetRegion.width - outerMargin * 2)
+        val cardHeight = max(1, targetRegion.height - outerMargin * 2)
+        graphics2D?.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+        graphics.color = palette.background
+        graphics.fillRoundRect(cardX, cardY, cardWidth, cardHeight, arc, arc)
+        if (cardWidth >= 2 && cardHeight >= 2) {
+            graphics.color = palette.border
+            graphics.drawRoundRect(cardX, cardY, cardWidth - 1, cardHeight - 1, arc, arc)
         }
     }
 
@@ -1014,10 +1160,15 @@ internal class NativeRasterInlayRenderer(
     private fun layout(): NativeDerivedInlayLayout {
         val settings = runCatching(settingsProvider).getOrNull()
         val compactInset = layoutPolicy.compactInset()
+        val chromeInset = if (projection.kind == NativeDerivedProjectionKind.MERMAID) {
+            mermaidChromeInset(layoutPolicy)
+        } else {
+            0
+        }
         val availableWidth = if (projection.kind == NativeDerivedProjectionKind.KATEX_DISPLAY) {
             layoutPolicy.availableContentWidth(compactInset) { image.width }
         } else {
-            max(1, editor.scrollingModel.visibleArea.width - 24)
+            max(1, editor.scrollingModel.visibleArea.width - DERIVED_VIEWPORT_HORIZONTAL_INSET)
         }
         return calculateNativeDerivedInlayLayout(
             kind = projection.kind,
@@ -1026,6 +1177,7 @@ internal class NativeRasterInlayRenderer(
             availableWidth = availableWidth,
             lineHeight = editor.lineHeight,
             compactInset = compactInset,
+            mermaidChromeInset = chromeInset,
             mermaidSizeMode = settings?.mermaidSizeMode ?: "FIT_TO_VIEWPORT",
             mermaidZoomPercent = settings?.mermaidZoomPercent ?: 100,
             katexDisplayDensity = settings?.katexDisplayDensity ?: "COMFORTABLE",

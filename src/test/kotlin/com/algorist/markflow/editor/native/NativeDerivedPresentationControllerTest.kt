@@ -656,6 +656,141 @@ class NativeDerivedPresentationControllerTest : BasePlatformTestCase() {
         }
     }
 
+    fun testMermaidSurfacePaletteHandlesLightDarkAndIdeSyncThemes() {
+        val lightOnDarkEditor = resolveMermaidSurfacePalette(
+            themeSource = "LIGHT",
+            editorBackground = Color(0x1E, 0x1F, 0x22),
+            editorForeground = Color(0xBC, 0xBE, 0xC4),
+        )
+        assertEquals(Color(0xFF, 0xFF, 0xFF), lightOnDarkEditor.background)
+        assertEquals(255, lightOnDarkEditor.background.alpha)
+        assertTrue(lightOnDarkEditor.border.alpha > 0)
+
+        val darkOnLightEditor = resolveMermaidSurfacePalette(
+            themeSource = "DARK",
+            editorBackground = Color(0xFF, 0xFF, 0xFF),
+            editorForeground = Color(0x1E, 0x1E, 0x1E),
+        )
+        assertEquals(Color(0x11, 0x18, 0x27), darkOnLightEditor.background)
+        assertEquals(255, darkOnLightEditor.background.alpha)
+        assertTrue(darkOnLightEditor.border.alpha > 0)
+
+        val ideSyncLight = resolveMermaidSurfacePalette(
+            themeSource = "IDE_SYNC",
+            editorBackground = Color(0xFF, 0xFF, 0xFF),
+            editorForeground = Color(0x1E, 0x1E, 0x1E),
+            ideBorderHex = "#d4d4d4",
+        )
+        assertEquals(255, ideSyncLight.background.alpha)
+        assertTrue(
+            "IDE_SYNC Light surface must subtly distinguish diagram card from pure-white editor",
+            ideSyncLight.background != Color(0xFF, 0xFF, 0xFF),
+        )
+        assertEquals(Color(0xD4, 0xD4, 0xD4), ideSyncLight.border)
+
+        val ideSyncShortHex = resolveMermaidSurfacePalette(
+            themeSource = "IDE_SYNC",
+            editorBackground = Color(0xFF, 0xFF, 0xFF),
+            editorForeground = Color(0x1E, 0x1E, 0x1E),
+            ideBorderHex = " #abc ",
+        )
+        assertEquals(Color(0xAA, 0xBB, 0xCC), ideSyncShortHex.border)
+
+        val ideSyncDark = resolveMermaidSurfacePalette(
+            themeSource = "IDE_SYNC",
+            editorBackground = Color(0x1E, 0x1F, 0x22),
+            editorForeground = Color(0xBC, 0xBE, 0xC4),
+            ideBorderHex = "invalid",
+        )
+        assertEquals(255, ideSyncDark.background.alpha)
+        assertTrue(ideSyncDark.background != Color(0x1E, 0x1F, 0x22))
+        assertEquals(Color(0xBC, 0xBE, 0xC4, 36), ideSyncDark.border)
+    }
+
+    fun testMermaidInlayLayoutReservesCardChromeAndMatchesPresentationWidth() {
+        val chromeInset = 18
+        val visibleAreaWidth = 900
+        val requestedWidth = mermaidPresentationAvailableWidth(visibleAreaWidth, chromeInset)
+        // 900 - 24 (viewport inset) - 36 (chrome * 2) = 840
+        assertEquals(840, requestedWidth)
+        assertNull(mermaidPresentationAvailableWidth(0, chromeInset))
+
+        val layout = calculateNativeDerivedInlayLayout(
+            kind = NativeDerivedProjectionKind.MERMAID,
+            imageWidth = 1000,
+            imageHeight = 400,
+            availableWidth = visibleAreaWidth - 24,
+            lineHeight = 20,
+            compactInset = 6,
+            mermaidChromeInset = chromeInset,
+            mermaidSizeMode = "FIT_TO_VIEWPORT",
+            mermaidZoomPercent = 100,
+        )
+        assertEquals(840, layout.drawWidth)
+        assertEquals(840 + chromeInset * 2, layout.inlayWidth)
+        assertEquals(layout.drawHeight + chromeInset * 2, layout.inlayHeight)
+        assertEquals(chromeInset, layout.drawXOffset)
+        assertEquals(chromeInset, layout.drawYOffset)
+    }
+
+    fun testMermaidInlayPaintDrawsOpaqueCardAndPreservesCallerGraphicsHints() {
+        myFixture.configureByText("mermaid-card.md", "```mermaid\ngraph TD\n  A --> B\n```\n")
+        val projection = NativeDerivedProjectionPlanner.plan(plan(1L))
+            .single { it.kind == NativeDerivedProjectionKind.MERMAID }
+        val diagram = BufferedImage(40, 24, BufferedImage.TYPE_INT_ARGB).apply {
+            val g = createGraphics()
+            try {
+                // Transparent background with opaque center pixel.
+                g.color = Color(0x10, 0x20, 0x30, 0xFF)
+                g.fillRect(10, 6, 20, 12)
+            } finally {
+                g.dispose()
+            }
+        }
+        val renderer = NativeRasterInlayRenderer(
+            editor = myFixture.editor,
+            projection = projection,
+            image = diagram,
+            settingsProvider = { runtimeSettings(mermaidSizeMode = "ACTUAL_SIZE_SCROLL") },
+        )
+        val inlay = myFixture.editor.inlayModel.addBlockElement(0, false, true, 0, renderer)
+        try {
+            val width = renderer.calcWidthInPixels(inlay!!)
+            val height = renderer.calcHeightInPixels(inlay)
+            assertTrue(width > diagram.width)
+            assertTrue(height > diagram.height)
+
+            val canvas = BufferedImage(width + 20, height + 20, BufferedImage.TYPE_INT_ARGB)
+            val graphics = canvas.createGraphics()
+            try {
+                graphics.setRenderingHint(
+                    RenderingHints.KEY_ANTIALIASING,
+                    RenderingHints.VALUE_ANTIALIAS_OFF,
+                )
+                graphics.color = Color.RED
+                val targetRegion = Rectangle(10, 10, width, height)
+                renderer.paint(inlay, graphics as java.awt.Graphics, targetRegion, TextAttributes())
+
+                // Caller Graphics2D state must remain untouched.
+                assertEquals(
+                    RenderingHints.VALUE_ANTIALIAS_OFF,
+                    graphics.getRenderingHint(RenderingHints.KEY_ANTIALIASING),
+                )
+                assertEquals(Color.RED, graphics.color)
+
+                val painted = requireNotNull(renderer.lastPaintedRasterBounds())
+                assertEquals(diagram.width, painted.width)
+                assertEquals(diagram.height, painted.height)
+                // Card interior behind transparent corner of diagram must be opaque white (LIGHT theme).
+                assertEquals(Color(0xFF, 0xFF, 0xFF).rgb, canvas.getRGB(painted.x + 1, painted.y + 1))
+            } finally {
+                graphics.dispose()
+            }
+        } finally {
+            inlay?.dispose()
+        }
+    }
+
     private fun plan(configGeneration: Long): NativeProjectionPlan =
         NativeMarkdownProjectionPlanner.plan(
             ProjectionSnapshot.capture(myFixture.editor.document, configGeneration)
@@ -672,8 +807,9 @@ class NativeDerivedPresentationControllerTest : BasePlatformTestCase() {
 
     private fun runtimeSettings(
         mermaidErrorDisplay: String = "INLINE_ERROR_BOX",
+        mermaidSizeMode: String = "FIT_TO_VIEWPORT",
     ) = MarkFlowRuntimeSettings(
-        mermaidSizeMode = "FIT_TO_VIEWPORT",
+        mermaidSizeMode = mermaidSizeMode,
         mermaidZoomPercent = 100,
         themeSource = "LIGHT",
         mermaidErrorDisplay = mermaidErrorDisplay,
