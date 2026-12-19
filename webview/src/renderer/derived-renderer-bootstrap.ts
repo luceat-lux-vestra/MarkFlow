@@ -170,9 +170,13 @@ const captureKatex = async (
 
     // #554: Strip KaTeX's outer .katex-display vertical margin (1em 0) so the PNG raster
     // captures tight formula bounds; the native host block inlay owns vertical rhythm and centering.
-    wrapper.querySelector<HTMLElement>(".katex-display")?.style.setProperty("margin", "0");
+    for (const displayEl of wrapper.querySelectorAll<HTMLElement>(".katex-display")) {
+        displayEl.style.setProperty("margin", "0");
+    }
     if (config.displayDensity === "COMPACT") {
-        wrapper.querySelector<HTMLElement>(".katex")?.style.setProperty("line-height", "1.1");
+        for (const katexEl of wrapper.querySelectorAll<HTMLElement>(".katex")) {
+            katexEl.style.setProperty("line-height", "1.1");
+        }
     }
 
     document.body.appendChild(wrapper);

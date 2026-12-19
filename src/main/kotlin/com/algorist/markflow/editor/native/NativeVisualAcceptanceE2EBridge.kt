@@ -374,18 +374,24 @@ internal object NativeVisualAcceptanceE2EBridge {
                 NativeDerivedProjectionKind.KATEX_DISPLAY }
         val renderer = displayMath.renderer as NativeRasterInlayRenderer
         val bounds = requireNotNull(displayMath.bounds)
-        val raster = renderer.rasterDrawBounds(bounds)
-        check(bounds.contains(raster) && raster.width < bounds.width) {
-            "Display math must paint a tight raster inside its full-width slot: raster=$raster slot=$bounds"
+        val painted = requireNotNull(renderer.lastPaintedRasterBounds()) {
+            "Display math inlay was not painted before visual evidence capture"
         }
-        check(kotlin.math.abs((raster.x - bounds.x) * 2 + raster.width - bounds.width) <= 1) {
-            "Display math raster is not centered in its slot: raster=$raster slot=$bounds"
+        val expected = renderer.rasterDrawBounds(bounds)
+        check(painted == expected) {
+            "Display math painted rectangle drifted from layout bounds: painted=$painted expected=$expected slot=$bounds"
         }
-        check(raster.width == renderer.decodedRasterWidth &&
-            raster.height == renderer.decodedRasterHeight) {
+        check(bounds.contains(painted) && painted.width < bounds.width) {
+            "Display math must paint a tight raster inside its full-width slot: raster=$painted slot=$bounds"
+        }
+        check(kotlin.math.abs((painted.x - bounds.x) * 2 + painted.width - bounds.width) <= 1) {
+            "Display math raster is not centered in its slot: raster=$painted slot=$bounds"
+        }
+        check(painted.width == renderer.decodedRasterWidth &&
+            painted.height == renderer.decodedRasterHeight) {
             "The fixture's display math must fit at its decoded raster size"
         }
-        return "display_math_raster=$raster\ndisplay_math_slot=$bounds\n"
+        return "display_math_raster=$painted\ndisplay_math_slot=$bounds\n"
     }
 
     fun structureGeometryEvidence(editor: Editor): String {

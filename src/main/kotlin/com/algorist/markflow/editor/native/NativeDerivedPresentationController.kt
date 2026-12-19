@@ -29,6 +29,7 @@ import java.awt.Rectangle
 import java.awt.RenderingHints
 import java.awt.event.MouseEvent
 import java.awt.image.BufferedImage
+import java.beans.PropertyChangeListener
 import java.io.ByteArrayInputStream
 import java.util.Base64
 import java.util.LinkedHashMap
@@ -110,12 +111,21 @@ internal class NativeDerivedPresentationController(
             val width = event.newRectangle.width
             if (width == lastObservedVisibleAreaWidth) return
             lastObservedVisibleAreaWidth = width
-            ownedInlays.forEach { (key, inlay) ->
-                if (key.kind == NativeDerivedProjectionKind.KATEX_DISPLAY && inlay.isValid) {
-                    inlay.update()
-                }
-            }
+            updateKatexDisplayInlayGeometry()
             schedulePresentationWidthRefresh()
+        }
+    }
+
+    private val fontListener = PropertyChangeListener {
+        if (disposed || editor.isDisposed) return@PropertyChangeListener
+        updateKatexDisplayInlayGeometry()
+    }
+
+    private fun updateKatexDisplayInlayGeometry() {
+        ownedInlays.forEach { (key, inlay) ->
+            if (key.kind == NativeDerivedProjectionKind.KATEX_DISPLAY && inlay.isValid) {
+                inlay.update()
+            }
         }
     }
 
@@ -139,6 +149,7 @@ internal class NativeDerivedPresentationController(
         ApplicationManager.getApplication().assertIsDispatchThread()
         editor.addEditorMouseListener(mouseListener)
         editor.scrollingModel.addVisibleAreaListener(visibleAreaListener)
+        editor.contentComponent.addPropertyChangeListener("font", fontListener)
     }
 
     fun applyPlan(plan: NativeProjectionPlan) {
@@ -768,6 +779,7 @@ internal class NativeDerivedPresentationController(
         viewportRefreshGeneration += 1
         editor.removeEditorMouseListener(mouseListener)
         editor.scrollingModel.removeVisibleAreaListener(visibleAreaListener)
+        editor.contentComponent.removePropertyChangeListener("font", fontListener)
         cancelPending()
         clearOwnedPresentation()
         clearErrorPresentation()
@@ -908,7 +920,7 @@ internal fun calculateNativeDerivedInlayLayout(
     katexDisplayDensity: String = "COMFORTABLE",
 ): NativeDerivedInlayLayout {
     val boundedAvailableWidth = max(1, availableWidth)
-    val (drawWidth, drawHeight) = calculateNativeRasterDimensions(
+    val drawDimensions = calculateNativeRasterDimensions(
         kind = kind,
         imageWidth = imageWidth,
         imageHeight = imageHeight,
@@ -917,6 +929,8 @@ internal fun calculateNativeDerivedInlayLayout(
         mermaidSizeMode = mermaidSizeMode,
         mermaidZoomPercent = mermaidZoomPercent,
     )
+    val drawWidth = drawDimensions.first
+    val drawHeight = drawDimensions.second
     if (kind != NativeDerivedProjectionKind.KATEX_DISPLAY) {
         return NativeDerivedInlayLayout(
             inlayWidth = drawWidth,
@@ -951,6 +965,7 @@ internal class NativeRasterInlayRenderer(
     private val settingsProvider: () -> MarkFlowRuntimeSettings,
 ) : EditorCustomElementRenderer {
     private val layoutPolicy = NativePresentationLayoutPolicy(editor)
+    private var lastPaintedRasterBounds: Rectangle? = null
 
     override fun calcWidthInPixels(inlay: Inlay<*>): Int = layout().inlayWidth
 
@@ -963,25 +978,34 @@ internal class NativeRasterInlayRenderer(
         textAttributes: TextAttributes,
     ) {
         val raster = rasterDrawBounds(targetRegion)
+        lastPaintedRasterBounds = Rectangle(raster)
         val graphics2D = g as? Graphics2D
-        val previousInterpolation = graphics2D?.getRenderingHint(RenderingHints.KEY_INTERPOLATION)
-        graphics2D?.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR)
-        g.drawImage(image, raster.x, raster.y, raster.width, raster.height, null)
-        if (previousInterpolation != null) {
-            graphics2D.setRenderingHint(RenderingHints.KEY_INTERPOLATION, previousInterpolation)
+        if (graphics2D != null) {
+            val previousInterpolation = graphics2D.getRenderingHint(RenderingHints.KEY_INTERPOLATION)
+            graphics2D.setRenderingHint(
+                RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_BILINEAR,
+            )
+            try {
+                graphics2D.drawImage(image, raster.x, raster.y, raster.width, raster.height, null)
+            } finally {
+                if (previousInterpolation != null) {
+                    graphics2D.setRenderingHint(RenderingHints.KEY_INTERPOLATION, previousInterpolation)
+                }
+            }
+        } else {
+            g.drawImage(image, raster.x, raster.y, raster.width, raster.height, null)
         }
     }
 
     val decodedRasterWidth: Int get() = image.width
     val decodedRasterHeight: Int get() = image.height
 
+    fun lastPaintedRasterBounds(): Rectangle? = lastPaintedRasterBounds?.let(::Rectangle)
+
     fun rasterDrawBounds(targetRegion: Rectangle): Rectangle {
         val currentLayout = layout()
-        val x = if (projection.kind == NativeDerivedProjectionKind.KATEX_DISPLAY) {
-            targetRegion.x + max(0, (targetRegion.width - currentLayout.drawWidth) / 2)
-        } else {
-            targetRegion.x + currentLayout.drawXOffset
-        }
+        val x = targetRegion.x + currentLayout.drawXOffset
         val y = targetRegion.y + currentLayout.drawYOffset +
             max(0, (targetRegion.height - currentLayout.inlayHeight) / 2)
         return Rectangle(x, y, currentLayout.drawWidth, currentLayout.drawHeight)
