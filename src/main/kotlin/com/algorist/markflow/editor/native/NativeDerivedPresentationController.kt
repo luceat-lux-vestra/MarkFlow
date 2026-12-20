@@ -155,6 +155,7 @@ internal class NativeDerivedPresentationController(
     private val fontListener = PropertyChangeListener {
         if (disposed || editor.isDisposed) return@PropertyChangeListener
         updateBlockInlayGeometry()
+        schedulePresentationWidthRefresh()
     }
 
     private val editorFontListener = PropertyChangeListener { event ->

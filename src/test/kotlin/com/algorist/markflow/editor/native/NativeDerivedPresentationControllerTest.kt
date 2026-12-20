@@ -368,6 +368,56 @@ class NativeDerivedPresentationControllerTest : BasePlatformTestCase() {
         }
     }
 
+    fun testMermaidContentFontEventRefreshesFamilyMetricsAtSameFontSize() {
+        myFixture.configureByText("family-viewport.md", representativeSource())
+        val editor = myFixture.editor as EditorEx
+        editor.scrollPane.viewport.setSize(900, 300)
+        editor.caretModel.moveToOffset(editor.document.text.indexOf("Plain body") + 2)
+        val originalScheme = editor.colorsScheme
+        val scheme = com.intellij.openapi.editor.colors.EditorColorsManager.getInstance().globalScheme.clone()
+            as com.intellij.openapi.editor.colors.EditorColorsScheme
+        scheme.editorFontName = "Monospaced"
+        scheme.editorFontSize = 32
+        editor.setColorsScheme(scheme)
+
+        val runtime = DeferredRuntime()
+        val controller = NativeDerivedPresentationController(
+            editor = editor,
+            runtime = runtime,
+            settingsProvider = { runtimeSettings() },
+            richPresentationEnabled = { true },
+        )
+        Disposer.register(testRootDisposable, controller)
+        try {
+            val viewport = editor.scrollingModel.visibleArea.width
+            val fontSize = editor.colorsScheme.editorFontSize2D
+            controller.applyPlan(plan(configGeneration = 1L))
+            val first = runtime.rendered.single { it.request.kind.wireName == "mermaid" }
+            val originalWidth = mermaidPresentationAvailableWidth(editor)
+            val families = listOf("Dialog", "SansSerif", "Serif", "Liberation Sans", "DejaVu Sans")
+            val newWidth = families.firstNotNullOfOrNull { family ->
+                editor.colorsScheme.editorFontName = family
+                mermaidPresentationAvailableWidth(editor)?.takeIf { it != originalWidth }
+            }
+            assertNotNull("fixture needs two distinct font-family gutters", newWidth)
+            assertEquals(fontSize, editor.colorsScheme.editorFontSize2D)
+            assertEquals(viewport, editor.scrollingModel.visibleArea.width)
+            editor.contentComponent.font = editor.colorsScheme.getFont(
+                com.intellij.openapi.editor.colors.EditorFontType.PLAIN,
+            )
+
+            UIUtil.dispatchAllInvocationEvents()
+
+            val requests = runtime.rendered.filter { it.request.kind.wireName == "mermaid" }
+            assertEquals("same-size font change must trigger a width refresh", 2, requests.size)
+            assertTrue(first.request.requestId in runtime.cancelled)
+            assertTrue(requests.last().request.configJson.contains("\"presentationWidthPx\":$newWidth"))
+        } finally {
+            Disposer.dispose(controller)
+            editor.setColorsScheme(originalScheme)
+        }
+    }
+
     fun testMermaidDecodeFromOlderWidthGenerationCannotRestoreStaleInlay() {
         myFixture.configureByText("stale-decode.md", representativeSource())
         val editor = myFixture.editor
