@@ -61,6 +61,16 @@ internal fun mermaidPresentationAvailableWidth(
     return normalizeMermaidPresentationWidth(contentWidth)
 }
 
+/**
+ * Gantt lays out labels inside the raster; pass the live card's content width rather
+ * than asking Mermaid to lay out at the outer editor width and then shrinking its result.
+ */
+internal fun mermaidPresentationAvailableWidth(editor: Editor): Int? =
+    mermaidPresentationAvailableWidth(
+        editor.scrollingModel.visibleArea.width,
+        mermaidChromeInset(NativePresentationLayoutPolicy(editor)),
+    )
+
 internal data class NativeDerivedPresentationEvidence(
     val planIdentity: ProjectionSourceIdentity?,
     val derivedFragments: Int,
@@ -97,7 +107,7 @@ internal class NativeDerivedPresentationController(
     },
     private val richPresentationEnabled: () -> Boolean = { !ScreenReader.isActive() },
     private val presentationWidthProvider: () -> Int? = {
-        normalizeMermaidPresentationWidth(editor.scrollingModel.visibleArea.width)
+        mermaidPresentationAvailableWidth(editor)
     },
 ) : Disposable {
     private val gson = Gson()
@@ -136,6 +146,7 @@ internal class NativeDerivedPresentationController(
     private val fontListener = PropertyChangeListener {
         if (disposed || editor.isDisposed) return@PropertyChangeListener
         updateBlockInlayGeometry()
+        schedulePresentationWidthRefresh()
     }
 
     private fun updateBlockInlayGeometry() {

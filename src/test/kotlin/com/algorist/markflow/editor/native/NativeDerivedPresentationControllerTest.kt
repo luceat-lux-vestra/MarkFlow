@@ -6,6 +6,7 @@ import com.algorist.markflow.renderer.DerivedRendererRuntimeRequest
 import com.algorist.markflow.renderer.DerivedRendererRuntimeResult
 import com.algorist.markflow.settings.state.MarkFlowRuntimeSettings
 import com.intellij.openapi.command.WriteCommandAction
+import com.intellij.openapi.editor.ex.EditorEx
 import com.intellij.openapi.editor.markup.TextAttributes
 import com.intellij.openapi.util.Disposer
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
@@ -310,6 +311,36 @@ class NativeDerivedPresentationControllerTest : BasePlatformTestCase() {
         controller.refreshMermaidPresentationWidth(presentationWidth)
         assertEquals("unchanged viewport width must not rerender", 4, runtime.rendered.size)
         Disposer.dispose(controller)
+    }
+
+    fun testGanttRequestUsesMeasuredCardContentWidthWithoutInjectedProvider() {
+        val source = "Plain body\n\n```mermaid\ngantt\n    title Schedule\n" +
+            "    dateFormat YYYY-MM-DD\n    Task : 2026-01-01, 1d\n```\n"
+        myFixture.configureByText("gantt-card-width.md", source)
+        val editor = myFixture.editor as EditorEx
+        editor.scrollPane.viewport.setSize(900, 300)
+        editor.caretModel.moveToOffset(2)
+        val viewport = editor.scrollingModel.visibleArea.width
+        assertEquals("test must exercise a measured production viewport", 900, viewport)
+        val chromeInset = mermaidChromeInset(NativePresentationLayoutPolicy(editor))
+        val expectedWidth = viewport - 24 - 2 * chromeInset
+        val runtime = DeferredRuntime()
+        val controller = NativeDerivedPresentationController(
+            editor = editor,
+            runtime = runtime,
+            settingsProvider = { runtimeSettings() },
+            richPresentationEnabled = { true },
+        )
+        Disposer.register(testRootDisposable, controller)
+
+        controller.applyPlan(plan(configGeneration = 1L))
+
+        val req = runtime.rendered.single { it.request.kind.wireName == "mermaid" }.request
+        assertTrue(
+            "Gantt must receive the card content width, not the outer viewport: ${req.configJson}",
+            req.configJson.contains("\"presentationWidthPx\":$expectedWidth"),
+        )
+        assertEquals(source, editor.document.text)
     }
 
     fun testMermaidPresentationWidthUsesNativeArtifactSafetyBound() {
