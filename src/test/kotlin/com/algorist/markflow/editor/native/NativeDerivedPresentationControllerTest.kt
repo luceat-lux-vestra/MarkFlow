@@ -10,6 +10,7 @@ import com.intellij.openapi.editor.ex.EditorEx
 import com.intellij.openapi.editor.markup.TextAttributes
 import com.intellij.openapi.util.Disposer
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
+import com.intellij.util.ui.UIUtil
 import java.awt.Color
 import java.awt.Graphics
 import java.awt.Rectangle
@@ -341,6 +342,29 @@ class NativeDerivedPresentationControllerTest : BasePlatformTestCase() {
             req.configJson.contains("\"presentationWidthPx\":$expectedWidth"),
         )
         assertEquals(source, editor.document.text)
+
+        val originalFont = editor.contentComponent.font
+        try {
+            editor.contentComponent.font = originalFont.deriveFont(originalFont.size2D + 12f)
+            assertEquals("font-only change must preserve the measured viewport", viewport,
+                editor.scrollingModel.visibleArea.width)
+            val resizedWidth = viewport - 24 - 2 * mermaidChromeInset(NativePresentationLayoutPolicy(editor))
+            assertTrue("fixture must change the card content width", resizedWidth < expectedWidth)
+
+            UIUtil.dispatchAllInvocationEvents()
+
+            assertEquals(2, runtime.rendered.size)
+            assertTrue("the old-width request must be cancelled", req.requestId in runtime.cancelled)
+            val refreshed = runtime.rendered.last().request
+            assertEquals("mermaid", refreshed.kind.wireName)
+            assertTrue(
+                "Font refresh must use the new chrome width: ${refreshed.configJson}",
+                refreshed.configJson.contains("\"presentationWidthPx\":$resizedWidth"),
+            )
+            assertEquals(source, editor.document.text)
+        } finally {
+            editor.contentComponent.font = originalFont
+        }
     }
 
     fun testMermaidPresentationWidthUsesNativeArtifactSafetyBound() {
