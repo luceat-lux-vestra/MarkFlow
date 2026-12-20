@@ -7,10 +7,10 @@ import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import java.awt.BorderLayout
 import java.awt.Color
-import java.awt.Font
+import java.awt.FontMetrics
 import java.awt.Graphics
 import java.awt.Rectangle
-import java.awt.geom.AffineTransform
+import java.awt.RenderingHints
 import java.awt.image.BufferedImage
 import javax.swing.JFrame
 
@@ -266,26 +266,22 @@ After
         myFixture.configureByText("table-fractional-glyphs.md", source)
         val editor = myFixture.editor
         val component = editor.contentComponent
-        val originalFont = component.font
+        val font = component.font
         val texts = listOf("escaped | pipe", "code | literal")
-        // Use logical fonts so the comparison works on any supported JBR. A fractional
-        // horizontal scale makes whole-run and separately rounded advances disagree.
-        val font = sequenceOf(Font.MONOSPACED, Font.SANS_SERIF)
-            .flatMap { name -> (80..120).asSequence().map { scale ->
-                Font(name, Font.PLAIN, 14).deriveFont(AffineTransform.getScaleInstance(scale / 100.0, 1.0))
-            } }
-            .first { candidate ->
-                val metrics = component.getFontMetrics(candidate)
-                texts.all { text -> text.sumOf { metrics.stringWidth(it.toString()) } > metrics.stringWidth(text) }
-            }
+        // Keep real whole-run widths and Graphics2D output; model separately rounded
+        // glyph advances deterministically instead of depending on host fonts/JBR hinting.
+        val measureText: (FontMetrics, String) -> Int = { metrics, text ->
+            metrics.stringWidth(text) + if (text.length == 1) 4 else 0
+        }
         val (document, stamp) = editor.document.let { it to it.modificationStamp }
+        val plan = NativeMarkdownProjectionPlanner.plan(ProjectionSnapshot.capture(document, 0L))
+        val model = NativeTableProjectionPlanner.plan(plan).single()
         editor.caretModel.moveToOffset(document.textLength)
-        component.font = font
         val controller = NativePresentationController(editor = editor, richPresentationEnabled = { true })
         try {
             val inlay = editor.inlayModel.getBlockElementsInRange(0, document.textLength)
                 .single { it.renderer is NativeTableInlayRenderer }
-            val renderer = inlay.renderer as NativeTableInlayRenderer
+            val renderer = NativeTableInlayRenderer(editor, model, measureText)
             val chrome = NativePresentationLayoutPolicy(editor).tableChrome()
             val columns = renderer.columnWidths(chrome, Int.MAX_VALUE)
             val width = chrome.gridWidth(columns)
@@ -294,6 +290,9 @@ After
             val actualGraphics = actual.createGraphics()
             val expected = BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB)
             val expectedGraphics = expected.createGraphics()
+            listOf(actualGraphics, expectedGraphics).forEach { graphics ->
+                graphics.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_OFF)
+            }
             val attributes = TextAttributes().apply {
                 foregroundColor = Color.BLACK
                 backgroundColor = Color.WHITE
@@ -309,8 +308,8 @@ After
                 expectedGraphics.font = font
                 var x = 0
                 texts.forEachIndexed { index, text ->
-                    val whole = metrics.stringWidth(text)
-                    val isolated = text.sumOf { metrics.stringWidth(it.toString()) }
+                    val whole = measureText(metrics, text)
+                    val isolated = text.sumOf { measureText(metrics, it.toString()) }
                     val available = chrome.contentWidth(columns[index])
                     assertTrue("fixture must fit the full run but not its separately rounded glyphs: $text",
                         whole <= available && isolated > available)
@@ -337,7 +336,6 @@ After
             assertEquals(stamp, document.modificationStamp)
         } finally {
             controller.dispose()
-            component.font = originalFont
         }
     }
 

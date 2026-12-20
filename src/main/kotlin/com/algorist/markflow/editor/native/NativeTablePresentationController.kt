@@ -16,6 +16,7 @@ import com.intellij.openapi.editor.markup.TextAttributes
 import com.intellij.util.ui.accessibility.ScreenReader
 import java.awt.Color
 import java.awt.Font
+import java.awt.FontMetrics
 import java.awt.Graphics
 import java.awt.Graphics2D
 import java.awt.Rectangle
@@ -606,6 +607,7 @@ internal class NativeTablePresentationController(
 internal class NativeTableInlayRenderer(
     private val editor: Editor,
     private val model: NativeTableModel,
+    private val textWidth: (FontMetrics, String) -> Int = FontMetrics::stringWidth,
 ) : EditorCustomElementRenderer {
     val sourceRange: ProjectionRange
         get() = model.sourceRange
@@ -730,7 +732,7 @@ internal class NativeTableInlayRenderer(
     private fun runsWidth(runs: List<NativeTableTextRun>, baseFont: Font): Int =
         runs.sumOf { run ->
             val font = styledFont(baseFont, run.style)
-            editor.contentComponent.getFontMetrics(font).stringWidth(run.text)
+            textWidth(editor.contentComponent.getFontMetrics(font), run.text)
         }
 
     private fun drawRunsClipped(
@@ -746,8 +748,7 @@ internal class NativeTableInlayRenderer(
         var remaining = maxWidth
         val fullWidth = runsWidth(runs, baseFont)
         val ellipsis = "…"
-        val ellipsisMetrics = editor.contentComponent.getFontMetrics(baseFont)
-        val ellipsisWidth = ellipsisMetrics.stringWidth(ellipsis)
+        val ellipsisWidth = textWidth(editor.contentComponent.getFontMetrics(baseFont), ellipsis)
         val clip = fullWidth > maxWidth
         val textBudget = if (clip) max(0, maxWidth - ellipsisWidth) else maxWidth
 
@@ -766,7 +767,7 @@ internal class NativeTableInlayRenderer(
                 while (offset < run.text.length) {
                     val codePoint = run.text.codePointAt(offset)
                     val glyph = String(Character.toChars(codePoint))
-                    val glyphWidth = metrics.stringWidth(glyph)
+                    val glyphWidth = textWidth(metrics, glyph)
                     if (consumed + glyphWidth > textBudget) {
                         clippedRun = true
                         break
@@ -778,7 +779,7 @@ internal class NativeTableInlayRenderer(
                 buffer.toString()
             }
             if (rendered.isNotEmpty()) {
-                val drawn = metrics.stringWidth(rendered)
+                val drawn = textWidth(metrics, rendered)
                 val baseForeground = g2.color
                 if (run.style == NativeTableInlineStyle.INLINE_CODE) {
                     g2.color = Color(
