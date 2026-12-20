@@ -24,6 +24,7 @@ import java.awt.event.MouseEvent
 import java.awt.font.FontRenderContext
 import java.beans.PropertyChangeListener
 import java.util.LinkedHashMap
+import java.util.regex.Pattern
 import kotlin.math.max
 import kotlin.math.min
 
@@ -752,31 +753,16 @@ internal class NativeTableInlayRenderer(
         val clip = fullWidth > maxWidth
         val textBudget = if (clip) max(0, maxWidth - ellipsisWidth) else maxWidth
 
-        var consumed = 0
         for (run in runs) {
             val font = styledFont(baseFont, run.style)
             val metrics = editor.contentComponent.getFontMetrics(font)
-            var clippedRun = false
-            // Preferred/alignment widths use whole-run advances. Separately rounded
-            // glyph advances can overstate the same run and silently drop its suffix.
-            val rendered = if (!clip) {
-                run.text
+            // Reserve the ellipsis with the same whole-prefix advance used to
+            // paint it. Separately rounded glyph advances can undercount too.
+            val available = textBudget - (x - startX)
+            val rendered = if (clip) {
+                fitNativeTablePrefix(run.text, available) { textWidth(metrics, it) }
             } else {
-                val buffer = StringBuilder()
-                var offset = 0
-                while (offset < run.text.length) {
-                    val codePoint = run.text.codePointAt(offset)
-                    val glyph = String(Character.toChars(codePoint))
-                    val glyphWidth = textWidth(metrics, glyph)
-                    if (consumed + glyphWidth > textBudget) {
-                        clippedRun = true
-                        break
-                    }
-                    buffer.append(glyph)
-                    consumed += glyphWidth
-                    offset += Character.charCount(codePoint)
-                }
-                buffer.toString()
+                run.text
             }
             if (rendered.isNotEmpty()) {
                 val drawn = textWidth(metrics, rendered)
@@ -818,7 +804,7 @@ internal class NativeTableInlayRenderer(
                 x += drawn
                 remaining -= drawn
             }
-            if (clippedRun) break
+            if (rendered.length < run.text.length) break
         }
         if (clip && remaining >= ellipsisWidth) {
             g2.font = baseFont
@@ -872,4 +858,37 @@ internal class NativeTableInlayRenderer(
     companion object {
         private const val INLINE_CODE_BACKGROUND_ALPHA = 24
     }
+}
+
+private val tableGraphemePattern = Pattern.compile("\\X")
+
+internal fun fitNativeTablePrefix(text: String, budget: Int, measure: (String) -> Int): String {
+    if (budget <= 0 || text.isEmpty()) return ""
+    val graphemes = tableGraphemePattern.matcher(text)
+    val ends = mutableListOf(0)
+    var fit = 0
+    var probe = 1
+    // Find the first measured overflow by scanning only from the visible
+    // prefix outward; do not segment the entire source for a narrow repaint.
+    while (graphemes.find()) {
+        val end = graphemes.end()
+        ends.add(end)
+        if (end < probe && end < text.length) continue
+        if (measure(text.substring(0, end)) > budget) break
+        fit = ends.lastIndex
+        if (end == text.length) return text
+        probe = end + min(end, text.length - end)
+    }
+    // Contextual shaping can produce nonmonotone widths. Keep only a known-fit
+    // prefix and do not split a user-perceived character at a clipping boundary.
+    var overflow = ends.lastIndex
+    while (overflow - fit > 1) {
+        val middle = fit + (overflow - fit) / 2
+        if (measure(text.substring(0, ends[middle])) <= budget) {
+            fit = middle
+        } else {
+            overflow = middle
+        }
+    }
+    return text.substring(0, ends[fit])
 }

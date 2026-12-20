@@ -339,6 +339,106 @@ After
         }
     }
 
+    fun testOverflowingInlineCodePaintsEllipsisWhenIsolatedGlyphAdvancesUndercount() {
+        val text = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen tail"
+        val source = "| left | right |\n| :--- | ---: |\n|" +
+            " first second third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth | `$text` |\n\nAfter"
+        myFixture.configureByText("table-overflow-rounding.md", source)
+        val editor = myFixture.editor
+        val document = editor.document
+        val stamp = document.modificationStamp
+        editor.caretModel.moveToOffset(document.textLength)
+        val model = NativeTableProjectionPlanner.plan(
+            NativeMarkdownProjectionPlanner.plan(ProjectionSnapshot.capture(document, 0L)),
+        ).single()
+        val controller = NativePresentationController(editor = editor, richPresentationEnabled = { true })
+        try {
+            val inlay = editor.inlayModel.getBlockElementsInRange(0, document.textLength)
+                .single { it.renderer is NativeTableInlayRenderer }
+            val font = editor.contentComponent.font
+            val metrics = editor.contentComponent.getFontMetrics(font)
+            val ellipsis = "…"
+            val ellipsisWidth = metrics.stringWidth(ellipsis)
+            // Model the opposite rounding direction from the fitting-run regression.
+            // Drawing and measurement for the whole visible prefix remain real.
+            val measure: (FontMetrics, String) -> Int = { m, run ->
+                val width = m.stringWidth(run)
+                if (run.length == 1 && run != ellipsis) maxOf(0, width - 3) else width
+            }
+            val renderer = NativeTableInlayRenderer(editor, model, measure)
+            val chrome = NativePresentationLayoutPolicy(editor).tableChrome()
+            val height = chrome.gridHeight(2)
+            val attrs = TextAttributes().apply {
+                foregroundColor = Color.BLACK
+                backgroundColor = Color.WHITE
+            }
+            val y = chrome.rowHeight + maxOf(
+                metrics.ascent + chrome.baselineInset,
+                (chrome.rowHeight + metrics.ascent - metrics.descent) / 2,
+            )
+            for (width in listOf(433, 664, 720)) {
+                val cols = renderer.columnWidths(chrome, width)
+                val capacity = chrome.contentWidth(cols[1])
+                assertTrue("fixture must overflow at width $width", metrics.stringWidth(text) > capacity)
+                val prefix = (0..text.length).takeWhile { metrics.stringWidth(text.substring(0, it)) <= capacity - ellipsisWidth }
+                    .last().let { text.substring(0, it) }
+                val x = cols[0] + chrome.cellPadding
+                val actual = BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB)
+                val expected = BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB)
+                val ga = actual.createGraphics()
+                val ge = expected.createGraphics()
+                try {
+                    for (g in listOf(ga, ge)) {
+                        g.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_OFF)
+                    }
+                    ga.clipRect(0, 0, width, height)
+                    renderer.paint(inlay, ga as Graphics, Rectangle(0, 0, width, height), attrs)
+                    ge.color = Color.BLACK
+                    ge.font = font
+                    ge.drawString(prefix, x, y)
+                    ge.drawString(ellipsis, x + metrics.stringWidth(prefix), y)
+                } finally {
+                    ga.dispose()
+                    ge.dispose()
+                }
+                val area = Rectangle(cols[0] + 1, chrome.rowHeight + 1, cols[1] - 1, chrome.rowHeight - 1)
+                val want = blackPixels(expected, area)
+                assertTrue(want.isNotEmpty())
+                assertTrue("Expected a fitted prefix and visible ellipsis at $width px", want == blackPixels(actual, area))
+            }
+            assertEquals(source, document.text)
+            assertEquals(stamp, document.modificationStamp)
+        } finally {
+            controller.dispose()
+        }
+    }
+
+    fun testOverflowPrefixRespectsShapingBudgetAndGraphemeBoundaries() {
+        val text = "A\u0301😀B"
+        val fits = fitNativeTablePrefix(text, 1) { it.codePointCount(0, it.length) }
+        assertEquals("", fits)
+        val measures = mapOf("A\u0301" to 2, "A\u0301😀" to 6, text to 5)
+        val prefix = fitNativeTablePrefix(text, 4) { measures.getValue(it) }
+        assertEquals("A\u0301", prefix)
+        assertTrue(measures.getValue(prefix) <= 4)
+        val emojiBudget = fitNativeTablePrefix("😀Z", 1) { it.codePointCount(0, it.length) }
+        assertEquals("😀", emojiBudget)
+    }
+
+    fun testOverflowPrefixBoundsMeasurementsForVeryLongCells() {
+        val text = "x".repeat(131_072)
+        var measures = 0
+        var measuredCodeUnits = 0
+        val prefix = fitNativeTablePrefix(text, 40) {
+            measures++
+            measuredCodeUnits += it.length
+            it.length
+        }
+        assertEquals("x".repeat(40), prefix)
+        assertTrue("Expected logarithmic width probes, got $measures", measures <= 19)
+        assertTrue("A narrow repaint measured $measuredCodeUnits code units", measuredCodeUnits < 512)
+    }
+
     private fun blackPixels(image: BufferedImage, bounds: Rectangle): Set<Pair<Int, Int>> = buildSet {
         for (y in bounds.y until bounds.y + bounds.height) {
             for (x in bounds.x until bounds.x + bounds.width) {
