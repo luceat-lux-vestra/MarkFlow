@@ -7,8 +7,10 @@ import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import java.awt.BorderLayout
 import java.awt.Color
+import java.awt.Font
 import java.awt.Graphics
 import java.awt.Rectangle
+import java.awt.geom.AffineTransform
 import java.awt.image.BufferedImage
 import javax.swing.JFrame
 
@@ -251,6 +253,99 @@ After
             }
         } finally {
             controller.dispose()
+        }
+    }
+
+    fun testWideTablePaintsFullEscapedPipeRunsWhenRoundedGlyphWidthsOverstateAdvance() {
+        val source = """| left | right |
+| :--- | ---: |
+| escaped \| pipe | `code \| literal` |
+
+After
+"""
+        myFixture.configureByText("table-fractional-glyphs.md", source)
+        val editor = myFixture.editor
+        val component = editor.contentComponent
+        val originalFont = component.font
+        val texts = listOf("escaped | pipe", "code | literal")
+        // Use logical fonts so the comparison works on any supported JBR. A fractional
+        // horizontal scale makes whole-run and separately rounded advances disagree.
+        val font = sequenceOf(Font.MONOSPACED, Font.SANS_SERIF)
+            .flatMap { name -> (80..120).asSequence().map { scale ->
+                Font(name, Font.PLAIN, 14).deriveFont(AffineTransform.getScaleInstance(scale / 100.0, 1.0))
+            } }
+            .first { candidate ->
+                val metrics = component.getFontMetrics(candidate)
+                texts.all { text -> text.sumOf { metrics.stringWidth(it.toString()) } > metrics.stringWidth(text) }
+            }
+        val (document, stamp) = editor.document.let { it to it.modificationStamp }
+        editor.caretModel.moveToOffset(document.textLength)
+        component.font = font
+        val controller = NativePresentationController(editor = editor, richPresentationEnabled = { true })
+        try {
+            val inlay = editor.inlayModel.getBlockElementsInRange(0, document.textLength)
+                .single { it.renderer is NativeTableInlayRenderer }
+            val renderer = inlay.renderer as NativeTableInlayRenderer
+            val chrome = NativePresentationLayoutPolicy(editor).tableChrome()
+            val columns = renderer.columnWidths(chrome, Int.MAX_VALUE)
+            val width = chrome.gridWidth(columns)
+            val height = chrome.gridHeight(2)
+            val actual = BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB)
+            val actualGraphics = actual.createGraphics()
+            val expected = BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB)
+            val expectedGraphics = expected.createGraphics()
+            val attributes = TextAttributes().apply {
+                foregroundColor = Color.BLACK
+                backgroundColor = Color.WHITE
+            }
+            val metrics = component.getFontMetrics(font)
+            val baseline = chrome.rowHeight + maxOf(
+                metrics.ascent + chrome.baselineInset,
+                (chrome.rowHeight + metrics.ascent - metrics.descent) / 2,
+            )
+            try {
+                renderer.paint(inlay, actualGraphics as Graphics, Rectangle(0, 0, width, height), attributes)
+                expectedGraphics.color = Color.BLACK
+                expectedGraphics.font = font
+                var x = 0
+                texts.forEachIndexed { index, text ->
+                    val whole = metrics.stringWidth(text)
+                    val isolated = text.sumOf { metrics.stringWidth(it.toString()) }
+                    val available = chrome.contentWidth(columns[index])
+                    assertTrue("fixture must fit the full run but not its separately rounded glyphs: $text",
+                        whole <= available && isolated > available)
+                    val alignment = if (index == 0) NativeTableAlignment.LEFT else NativeTableAlignment.RIGHT
+                    expectedGraphics.drawString(
+                        text, renderer.alignedTextStartX(x, columns[index], whole, alignment, chrome), baseline,
+                    )
+                    val inkBounds = Rectangle(x + 1, chrome.rowHeight + 1, columns[index] - 1, chrome.rowHeight - 1)
+                    val expectedInk = blackPixels(expected, inkBounds)
+                    val actualInk = blackPixels(actual, inkBounds)
+                    assertTrue("empty reference glyphs for '$text'", expectedInk.isNotEmpty())
+                    assertTrue(
+                        "incomplete '$text': whole=$whole glyphs=$isolated available=$available " +
+                            "expected ink=${expectedInk.size} actual ink=${actualInk.size}",
+                        expectedInk == actualInk,
+                    )
+                    x += columns[index]
+                }
+            } finally {
+                expectedGraphics.dispose()
+                actualGraphics.dispose()
+            }
+            assertEquals(source, document.text)
+            assertEquals(stamp, document.modificationStamp)
+        } finally {
+            controller.dispose()
+            component.font = originalFont
+        }
+    }
+
+    private fun blackPixels(image: BufferedImage, bounds: Rectangle): Set<Pair<Int, Int>> = buildSet {
+        for (y in bounds.y until bounds.y + bounds.height) {
+            for (x in bounds.x until bounds.x + bounds.width) {
+                if (image.getRGB(x, y) == Color.BLACK.rgb) add(x to y)
+            }
         }
     }
 

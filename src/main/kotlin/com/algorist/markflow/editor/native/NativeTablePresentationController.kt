@@ -755,23 +755,29 @@ internal class NativeTableInlayRenderer(
         for (run in runs) {
             val font = styledFont(baseFont, run.style)
             val metrics = editor.contentComponent.getFontMetrics(font)
-            val buffer = StringBuilder()
-            var offset = 0
             var clippedRun = false
-            while (offset < run.text.length) {
-                val codePoint = run.text.codePointAt(offset)
-                val glyph = String(Character.toChars(codePoint))
-                val glyphWidth = metrics.stringWidth(glyph)
-                if (consumed + glyphWidth > textBudget) {
-                    clippedRun = true
-                    break
+            // Preferred/alignment widths use whole-run advances. Separately rounded
+            // glyph advances can overstate the same run and silently drop its suffix.
+            val rendered = if (!clip) {
+                run.text
+            } else {
+                val buffer = StringBuilder()
+                var offset = 0
+                while (offset < run.text.length) {
+                    val codePoint = run.text.codePointAt(offset)
+                    val glyph = String(Character.toChars(codePoint))
+                    val glyphWidth = metrics.stringWidth(glyph)
+                    if (consumed + glyphWidth > textBudget) {
+                        clippedRun = true
+                        break
+                    }
+                    buffer.append(glyph)
+                    consumed += glyphWidth
+                    offset += Character.charCount(codePoint)
                 }
-                buffer.append(glyph)
-                consumed += glyphWidth
-                offset += Character.charCount(codePoint)
+                buffer.toString()
             }
-            if (buffer.isNotEmpty()) {
-                val rendered = buffer.toString()
+            if (rendered.isNotEmpty()) {
                 val drawn = metrics.stringWidth(rendered)
                 val baseForeground = g2.color
                 if (run.style == NativeTableInlineStyle.INLINE_CODE) {
