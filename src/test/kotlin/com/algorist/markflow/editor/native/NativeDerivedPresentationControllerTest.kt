@@ -323,7 +323,7 @@ class NativeDerivedPresentationControllerTest : BasePlatformTestCase() {
         editor.caretModel.moveToOffset(2)
         val viewport = editor.scrollingModel.visibleArea.width
         assertEquals("test must exercise a measured production viewport", 900, viewport)
-        val chromeInset = mermaidChromeInset(NativePresentationLayoutPolicy(editor))
+        val chromeInset = mermaidChromeInset(mermaidLayoutPolicy(editor))
         val expectedWidth = viewport - 24 - 2 * chromeInset
         val runtime = DeferredRuntime()
         val controller = NativeDerivedPresentationController(
@@ -343,12 +343,13 @@ class NativeDerivedPresentationControllerTest : BasePlatformTestCase() {
         )
         assertEquals(source, editor.document.text)
 
-        val originalFont = editor.contentComponent.font
+        val zoomableEditor = editor as com.intellij.openapi.editor.impl.EditorImpl
+        val originalFontSize = editor.colorsScheme.editorFontSize2D
         try {
-            editor.contentComponent.font = originalFont.deriveFont(originalFont.size2D + 12f)
+            zoomableEditor.setFontSize(originalFontSize + 12f)
             assertEquals("font-only change must preserve the measured viewport", viewport,
                 editor.scrollingModel.visibleArea.width)
-            val resizedWidth = viewport - 24 - 2 * mermaidChromeInset(NativePresentationLayoutPolicy(editor))
+            val resizedWidth = viewport - 24 - 2 * mermaidChromeInset(mermaidLayoutPolicy(editor))
             assertTrue("fixture must change the card content width", resizedWidth < expectedWidth)
 
             UIUtil.dispatchAllInvocationEvents()
@@ -363,8 +364,49 @@ class NativeDerivedPresentationControllerTest : BasePlatformTestCase() {
             )
             assertEquals(source, editor.document.text)
         } finally {
-            editor.contentComponent.font = originalFont
+            zoomableEditor.setFontSize(originalFontSize)
         }
+    }
+
+    fun testMermaidDecodeFromOlderWidthGenerationCannotRestoreStaleInlay() {
+        myFixture.configureByText("stale-decode.md", representativeSource())
+        val editor = myFixture.editor
+        editor.caretModel.moveToOffset(editor.document.text.indexOf("Plain body") + 2)
+        val runtime = DeferredRuntime()
+        val decodeTasks = ArrayDeque<() -> Unit>()
+        val controller = NativeDerivedPresentationController(
+            editor = editor,
+            runtime = runtime,
+            settingsProvider = { runtimeSettings() },
+            richPresentationEnabled = { true },
+            presentationWidthProvider = { 731 },
+            executeArtifactDecode = { decodeTasks.addLast(it) },
+        )
+        Disposer.register(testRootDisposable, controller)
+
+        controller.applyPlan(plan(configGeneration = 1L))
+        val first = runtime.rendered.single { it.request.kind.wireName == "mermaid" }
+        first.callback(successWithPng(first.request))
+        assertEquals(1, decodeTasks.size)
+
+        // The superseded width can become current again; equality of widths is not ownership.
+        controller.refreshMermaidPresentationWidth(1043)
+        controller.refreshMermaidPresentationWidth(731)
+        val current = runtime.rendered.last()
+        assertTrue(first.request.requestId != current.request.requestId)
+
+        decodeTasks.removeFirst().invoke()
+        UIUtil.dispatchAllInvocationEvents()
+        val stale = controller.evidenceSnapshot()
+        assertEquals("old decode must not publish into the current width generation", 0, stale.decodedArtifacts)
+        assertEquals(0, stale.ownedInlays)
+        assertEquals(1L, stale.staleResultsRejected)
+
+        current.callback(successWithPng(current.request))
+        decodeTasks.removeFirst().invoke()
+        UIUtil.dispatchAllInvocationEvents()
+        assertEquals(1, controller.evidenceSnapshot().decodedArtifacts)
+        assertEquals(1, controller.evidenceSnapshot().ownedInlays)
     }
 
     fun testMermaidPresentationWidthUsesNativeArtifactSafetyBound() {

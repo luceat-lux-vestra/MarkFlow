@@ -21,6 +21,8 @@ import com.intellij.openapi.editor.event.EditorMouseEventArea
 import com.intellij.openapi.editor.event.EditorMouseListener
 import com.intellij.openapi.editor.event.VisibleAreaEvent
 import com.intellij.openapi.editor.event.VisibleAreaListener
+import com.intellij.openapi.editor.colors.EditorFontType
+import com.intellij.openapi.editor.ex.EditorEx
 import com.intellij.openapi.editor.markup.TextAttributes
 import com.intellij.util.ui.accessibility.ScreenReader
 import java.awt.Color
@@ -46,6 +48,9 @@ private const val DERIVED_VIEWPORT_HORIZONTAL_INSET = 24
 internal fun normalizeMermaidPresentationWidth(width: Int): Int? =
     width.takeIf { it > 0 }?.coerceAtMost(MAX_NATIVE_PRESENTATION_DIMENSION)
 
+internal fun mermaidLayoutPolicy(editor: Editor) =
+    NativePresentationLayoutPolicy(editor) { editor.colorsScheme.getFont(EditorFontType.PLAIN) }
+
 internal fun mermaidChromeInset(layoutPolicy: NativePresentationLayoutPolicy): Int =
     layoutPolicy.compactInset() + layoutPolicy.typographicGutter()
 
@@ -68,7 +73,7 @@ internal fun mermaidPresentationAvailableWidth(
 internal fun mermaidPresentationAvailableWidth(editor: Editor): Int? =
     mermaidPresentationAvailableWidth(
         editor.scrollingModel.visibleArea.width,
-        mermaidChromeInset(NativePresentationLayoutPolicy(editor)),
+        mermaidChromeInset(mermaidLayoutPolicy(editor)),
     )
 
 internal data class NativeDerivedPresentationEvidence(
@@ -109,6 +114,9 @@ internal class NativeDerivedPresentationController(
     private val presentationWidthProvider: () -> Int? = {
         mermaidPresentationAvailableWidth(editor)
     },
+    private val executeArtifactDecode: ((() -> Unit) -> Unit) = { task ->
+        ApplicationManager.getApplication().executeOnPooledThread { task() }
+    },
 ) : Disposable {
     private val gson = Gson()
     private val pending = LinkedHashMap<String, PendingRequest>()
@@ -122,6 +130,7 @@ internal class NativeDerivedPresentationController(
     private var currentDerived = emptyList<NativeDerivedProjection>()
     private var disposed = false
     private var viewportRefreshGeneration = 0L
+    private var mermaidDecodeGeneration = 0L
     private var lastObservedVisibleAreaWidth = editor.scrollingModel.visibleArea.width
     private var lastRequestedPresentationWidth: Int? = null
     private var staleResultsRejected = 0L
@@ -145,6 +154,13 @@ internal class NativeDerivedPresentationController(
 
     private val fontListener = PropertyChangeListener {
         if (disposed || editor.isDisposed) return@PropertyChangeListener
+        updateBlockInlayGeometry()
+    }
+
+    private val editorFontListener = PropertyChangeListener { event ->
+        if (event.propertyName != EditorEx.PROP_FONT_SIZE_2D || disposed || editor.isDisposed) {
+            return@PropertyChangeListener
+        }
         updateBlockInlayGeometry()
         schedulePresentationWidthRefresh()
     }
@@ -180,6 +196,7 @@ internal class NativeDerivedPresentationController(
         editor.addEditorMouseListener(mouseListener)
         editor.scrollingModel.addVisibleAreaListener(visibleAreaListener)
         editor.contentComponent.addPropertyChangeListener("font", fontListener)
+        (editor as? EditorEx)?.addPropertyChangeListener(editorFontListener)
     }
 
     fun applyPlan(plan: NativeProjectionPlan) {
@@ -189,6 +206,7 @@ internal class NativeDerivedPresentationController(
         val nextDerived = NativeDerivedProjectionPlanner.plan(plan)
         val richEnabled = runCatching(richPresentationEnabled).getOrDefault(false)
         val presentationWidth = currentPresentationWidth()
+        if (presentationWidth != lastRequestedPresentationWidth) mermaidDecodeGeneration++
         val hasDecodedMermaid = currentDerived.any { projection ->
             projection.kind == NativeDerivedProjectionKind.MERMAID &&
                 ProjectionKey.of(projection) in decoded
@@ -282,6 +300,8 @@ internal class NativeDerivedPresentationController(
         val mermaid = currentDerived.filter { it.kind == NativeDerivedProjectionKind.MERMAID }
         if (mermaid.isEmpty()) return
 
+        // PNG decoding outlives pending renderer requests. Revoke before releasing their inlays.
+        mermaidDecodeGeneration++
         cancelPending { pendingRequest ->
             pendingRequest.projection.kind == NativeDerivedProjectionKind.MERMAID
         }
@@ -582,11 +602,16 @@ internal class NativeDerivedPresentationController(
         expected: PendingRequest,
         artifact: DerivedRendererPresentationArtifact,
     ) {
-        ApplicationManager.getApplication().executeOnPooledThread {
+        val mermaidGeneration = mermaidDecodeGeneration.takeIf {
+            expected.projection.kind == NativeDerivedProjectionKind.MERMAID
+        }
+        executeArtifactDecode {
             val decodedArtifact = decodeArtifact(artifact)
             ApplicationManager.getApplication().invokeLater {
                 if (disposed || editor.isDisposed) return@invokeLater
-                if (!isCurrent(expected.planIdentity)) {
+                if (!isCurrent(expected.planIdentity) ||
+                    (mermaidGeneration != null && mermaidGeneration != mermaidDecodeGeneration)
+                ) {
                     staleResultsRejected += 1
                     return@invokeLater
                 }
@@ -810,6 +835,7 @@ internal class NativeDerivedPresentationController(
         editor.removeEditorMouseListener(mouseListener)
         editor.scrollingModel.removeVisibleAreaListener(visibleAreaListener)
         editor.contentComponent.removePropertyChangeListener("font", fontListener)
+        (editor as? EditorEx)?.removePropertyChangeListener(editorFontListener)
         cancelPending()
         clearOwnedPresentation()
         clearErrorPresentation()
@@ -1098,6 +1124,7 @@ internal class NativeRasterInlayRenderer(
     private val settingsProvider: () -> MarkFlowRuntimeSettings,
 ) : EditorCustomElementRenderer {
     private val layoutPolicy = NativePresentationLayoutPolicy(editor)
+    private val mermaidLayoutPolicy = mermaidLayoutPolicy(editor)
     private var lastPaintedRasterBounds: Rectangle? = null
 
     override fun calcWidthInPixels(inlay: Inlay<*>): Int = layout().inlayWidth
@@ -1133,8 +1160,8 @@ internal class NativeRasterInlayRenderer(
         graphics2D: Graphics2D?,
         targetRegion: Rectangle,
     ) {
-        val outerMargin = layoutPolicy.compactInset()
-        val arc = layoutPolicy.cornerArc()
+        val outerMargin = mermaidLayoutPolicy.compactInset()
+        val arc = mermaidLayoutPolicy.cornerArc()
         val settings = runCatching(settingsProvider).getOrNull()
         val palette = resolveMermaidSurfacePalette(
             themeSource = settings?.themeSource ?: "LIGHT",
@@ -1172,7 +1199,7 @@ internal class NativeRasterInlayRenderer(
         val settings = runCatching(settingsProvider).getOrNull()
         val compactInset = layoutPolicy.compactInset()
         val chromeInset = if (projection.kind == NativeDerivedProjectionKind.MERMAID) {
-            mermaidChromeInset(layoutPolicy)
+            mermaidChromeInset(mermaidLayoutPolicy)
         } else {
             0
         }
