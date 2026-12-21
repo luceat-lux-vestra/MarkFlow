@@ -139,15 +139,23 @@ export DISPLAY=":$display_number"
 printf 'MARKFLOW_OWNED_NATIVE_ISOLATION mode=%s source=%s workspace=%s display=%s\n' \
   "$mode" "$SOURCE_SHA" "$workspace" "$DISPLAY"
 
+run_owned_ide() {
+  local duration=$1 history_phase=${2-}
+  local -a phase_env=(-u MARKFLOW_OWNED_HISTORY_PHASE)
+  if [[ -n "$history_phase" ]]; then
+    phase_env=("MARKFLOW_OWNED_HISTORY_PHASE=$history_phase")
+  fi
+  env "${phase_env[@]}" timeout --signal=TERM --kill-after=15s "$duration" \
+    ./gradlew --no-daemon "$task" -PplatformVersion="$NATIVE_FLOOR_PLATFORM" --stacktrace
+}
+
 phase=runtime
 expect_process_restart=false
 if [[ "$mode" = jcef-plugin-absent && "$GITHUB_EVENT_NAME" != workflow_dispatch ]]; then
   expect_process_restart=true
-  MARKFLOW_OWNED_HISTORY_PHASE=seed timeout --signal=TERM --kill-after=15s 12m \
-    ./gradlew --no-daemon "$task" -PplatformVersion="$NATIVE_FLOOR_PLATFORM" --stacktrace
+  run_owned_ide 12m seed
 else
-  env -u MARKFLOW_OWNED_HISTORY_PHASE timeout --signal=TERM --kill-after=15s 12m \
-    ./gradlew --no-daemon "$task" -PplatformVersion="$NATIVE_FLOOR_PLATFORM" --stacktrace
+  run_owned_ide 12m
 fi
 phase=evidence
 export EVIDENCE_PATH="$evidence" EXPECT_JCEF="$expect_jcef" EXPECT_PROCESS_RESTART="$expect_process_restart"
@@ -273,8 +281,7 @@ if [[ "$expect_process_restart" = true ]]; then
   restart_evidence="${evidence%/*}/evidence-history-restart.json"
   [[ ! -e "$restart_evidence" && ! -L "$restart_evidence" ]] || fail 'restart report already exists'
   [[ "$(sha256sum build/runtime-package/plugin.zip | cut -d ' ' -f1)" = "$EXPECTED_PACKAGE_SHA256" ]] || fail 'restart ZIP digest mismatch'
-  MARKFLOW_OWNED_HISTORY_PHASE=verify timeout --signal=TERM --kill-after=15s 5m \
-    ./gradlew --no-daemon "$task" -PplatformVersion="$NATIVE_FLOOR_PLATFORM" --stacktrace
+  run_owned_ide 5m verify
   python3 - "$evidence" "$restart_evidence" <<'PY'
 import json
 import re
