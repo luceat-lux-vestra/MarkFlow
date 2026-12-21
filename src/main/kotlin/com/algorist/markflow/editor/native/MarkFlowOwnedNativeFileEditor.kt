@@ -15,10 +15,12 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.UserDataHolderBase
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.pom.Navigatable
+import org.jdom.Element
 import java.beans.PropertyChangeListener
 import java.beans.PropertyChangeSupport
 import java.util.concurrent.atomic.AtomicInteger
 import javax.swing.JComponent
+import kotlin.math.abs
 
 /** #563 production MarkFlow-owned native FileEditor; IntelliJ Document remains sole source authority. */
 class MarkFlowOwnedNativeFileEditorProvider : FileEditorProvider, DumbAware {
@@ -35,9 +37,46 @@ class MarkFlowOwnedNativeFileEditorProvider : FileEditorProvider, DumbAware {
 
     override fun getPolicy(): FileEditorPolicy = FileEditorPolicy.PLACE_BEFORE_DEFAULT_EDITOR
 
+    override fun readState(sourceElement: Element, project: Project, file: Lazy<VirtualFile?>): FileEditorState =
+        readOwnedState(sourceElement)
+
+    @Deprecated("Use the overload accepting a lazy file.")
+    override fun readState(sourceElement: Element, project: Project, file: VirtualFile): FileEditorState =
+        readOwnedState(sourceElement)
+
+    override fun writeState(state: FileEditorState, project: Project, targetElement: Element) {
+        val owned = state as? MarkFlowOwnedNativeFileEditorState ?: return
+        if (!owned.hasValidCoordinates()) return
+        val child = Element(STATE_ELEMENT)
+            .setAttribute("version", STATE_VERSION)
+            .setAttribute("caret-offset", owned.caretOffset.toString())
+            .setAttribute("selection-start", owned.selectionStart.toString())
+            .setAttribute("selection-end", owned.selectionEnd.toString())
+            .setAttribute("vertical-scroll-offset", owned.verticalScrollOffset.toString())
+            .setAttribute("caret-line", owned.caretLine.toString())
+        targetElement.removeChildren(STATE_ELEMENT)
+        targetElement.addContent(child)
+    }
+
+    private fun readOwnedState(sourceElement: Element): FileEditorState {
+        val child = sourceElement.getChildren(STATE_ELEMENT).singleOrNull() ?: return FileEditorState.INSTANCE
+        if (child.getAttributeValue("version") != STATE_VERSION) return FileEditorState.INSTANCE
+        fun coordinate(name: String): Int? = child.getAttributeValue(name)?.toIntOrNull()
+
+        val state = MarkFlowOwnedNativeFileEditorState(
+            caretOffset = coordinate("caret-offset") ?: return FileEditorState.INSTANCE,
+            selectionStart = coordinate("selection-start") ?: return FileEditorState.INSTANCE,
+            selectionEnd = coordinate("selection-end") ?: return FileEditorState.INSTANCE,
+            verticalScrollOffset = coordinate("vertical-scroll-offset") ?: return FileEditorState.INSTANCE,
+            caretLine = coordinate("caret-line") ?: return FileEditorState.INSTANCE,
+        )
+        return if (state.hasValidCoordinates()) state else FileEditorState.INSTANCE
+    }
+
     companion object {
         const val EDITOR_TYPE_ID = "markflow-owned-native"
-
+        private const val STATE_ELEMENT = "markflow-editor-state"
+        private const val STATE_VERSION = "1"
     }
 }
 
@@ -89,6 +128,7 @@ internal class MarkFlowOwnedNativeFileEditor(
             selectionStart = if (caret.hasSelection()) caret.selectionStart else -1,
             selectionEnd = if (caret.hasSelection()) caret.selectionEnd else -1,
             verticalScrollOffset = editor.scrollingModel.verticalScrollOffset,
+            caretLine = caret.logicalPosition.line,
         )
     }
 
@@ -155,7 +195,23 @@ internal data class MarkFlowOwnedNativeFileEditorState(
     val selectionStart: Int,
     val selectionEnd: Int,
     val verticalScrollOffset: Int,
+    val caretLine: Int = -1,
 ) : FileEditorState {
-    override fun canBeMergedWith(otherState: FileEditorState, level: FileEditorStateLevel): Boolean =
-        otherState is MarkFlowOwnedNativeFileEditorState
+    internal fun hasValidCoordinates(): Boolean =
+        caretOffset >= 0 && verticalScrollOffset >= 0 && caretLine >= -1 &&
+            ((selectionStart == -1 && selectionEnd == -1) || (selectionStart >= 0 && selectionStart < selectionEnd))
+
+    override fun canBeMergedWith(otherState: FileEditorState, level: FileEditorStateLevel): Boolean {
+        if (level != FileEditorStateLevel.NAVIGATION || otherState !is MarkFlowOwnedNativeFileEditorState) return false
+        if (caretLine < 0 || otherState.caretLine < 0 || caretOffset < 0 || otherState.caretOffset < 0) return false
+
+        // IntelliJ first compares the files; mirror its logical-line window, with a cap for long Markdown lines.
+        return abs(caretLine.toLong() - otherState.caretLine) <= MAX_NAVIGATION_LINE_DELTA &&
+            abs(caretOffset.toLong() - otherState.caretOffset) <= MAX_NAVIGATION_OFFSET_DELTA
+    }
+
+    private companion object {
+        const val MAX_NAVIGATION_LINE_DELTA = 3
+        const val MAX_NAVIGATION_OFFSET_DELTA = 256
+    }
 }
