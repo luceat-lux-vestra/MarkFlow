@@ -62,8 +62,9 @@ internal data class NativeTableCellModel(
     val sourceText: String,
     val displayRuns: List<NativeTableTextRun>,
 ) {
-    val displayText: String
-        get() = displayRuns.joinToString(separator = "") { it.text }
+    val displayText: String by lazy {
+        if (displayRuns.size == 1) displayRuns.single().text else displayRuns.joinToString(separator = "") { it.text }
+    }
 }
 
 internal data class NativeTableRowModel(
@@ -659,7 +660,8 @@ internal class NativeTableInlayRenderer(
                 val cellMetrics = if (row.header) boldMetrics else metrics
                 val baseline = y + max(cellMetrics.ascent + chrome.baselineInset, (rowHeight + cellMetrics.ascent - cellMetrics.descent) / 2)
                 val contentWidth = chrome.contentWidth(width)
-                val visibleTextWidth = min(runsWidth(cell.displayRuns, baseFont), contentWidth)
+                val fullWidth = runsWidth(cell.displayRuns, baseFont)
+                val visibleTextWidth = min(fullWidth, contentWidth)
                 val startX = alignedTextStartX(
                     cellX = x,
                     cellWidth = width,
@@ -669,7 +671,8 @@ internal class NativeTableInlayRenderer(
                 )
                 drawRunsClipped(
                     g2 = g2,
-                    runs = cell.displayRuns,
+                    cell = cell,
+                    fullWidth = fullWidth,
                     startX = startX,
                     baseline = baseline,
                     maxWidth = contentWidth,
@@ -738,32 +741,38 @@ internal class NativeTableInlayRenderer(
 
     private fun drawRunsClipped(
         g2: Graphics2D,
-        runs: List<NativeTableTextRun>,
+        cell: NativeTableCellModel,
+        fullWidth: Int,
         startX: Int,
         baseline: Int,
         maxWidth: Int,
         baseFont: Font,
     ) {
+        val runs = cell.displayRuns
         if (runs.isEmpty() || maxWidth <= 0) return
         var x = startX
         var remaining = maxWidth
-        val fullWidth = runsWidth(runs, baseFont)
         val ellipsis = "…"
         val ellipsisWidth = textWidth(editor.contentComponent.getFontMetrics(baseFont), ellipsis)
         val clip = fullWidth > maxWidth
         val textBudget = if (clip) max(0, maxWidth - ellipsisWidth) else maxWidth
 
+        var keptLength = if (clip) {
+            // Graphemes can straddle Markdown style runs, but their advance
+            // must be measured as the same styled slices we actually paint.
+            fitNativeTableRuns(cell, textBudget) { run, text ->
+                val font = styledFont(baseFont, run.style)
+                textWidth(editor.contentComponent.getFontMetrics(font), text)
+            }
+        } else {
+            runs.sumOf { it.text.length }
+        }
         for (run in runs) {
+            if (keptLength == 0) break
             val font = styledFont(baseFont, run.style)
             val metrics = editor.contentComponent.getFontMetrics(font)
-            // Reserve the ellipsis with the same whole-prefix advance used to
-            // paint it. Separately rounded glyph advances can undercount too.
-            val available = textBudget - (x - startX)
-            val rendered = if (clip) {
-                fitNativeTablePrefix(run.text, available) { textWidth(metrics, it) }
-            } else {
-                run.text
-            }
+            val rendered = run.text.take(keptLength)
+            keptLength -= rendered.length
             if (rendered.isNotEmpty()) {
                 val drawn = textWidth(metrics, rendered)
                 val baseForeground = g2.color
@@ -804,7 +813,6 @@ internal class NativeTableInlayRenderer(
                 x += drawn
                 remaining -= drawn
             }
-            if (rendered.length < run.text.length) break
         }
         if (clip && remaining >= ellipsisWidth) {
             g2.font = baseFont
@@ -860,6 +868,30 @@ internal class NativeTableInlayRenderer(
     }
 }
 
+internal fun fitNativeTableRuns(
+    cell: NativeTableCellModel,
+    budget: Int,
+    measure: (NativeTableTextRun, String) -> Int,
+): Int {
+    val runs = cell.displayRuns
+    if (runs.isEmpty() || budget <= 0) return 0
+    if (runs.size == 1) {
+        val run = runs.single()
+        return fitNativeTablePrefix(run.text, budget) { measure(run, it) }.length
+    }
+    return fitNativeTablePrefix(cell.displayText, budget) { prefix ->
+        var remaining = prefix.length
+        var width = 0
+        for (run in runs) {
+            if (remaining == 0) break
+            val slice = run.text.take(remaining)
+            width += measure(run, slice)
+            remaining -= slice.length
+        }
+        width
+    }.length
+}
+
 private val tableGraphemePattern = Pattern.compile("\\X")
 
 internal fun fitNativeTablePrefix(text: String, budget: Int, measure: (String) -> Int): String {
@@ -881,6 +913,7 @@ internal fun fitNativeTablePrefix(text: String, budget: Int, measure: (String) -
     }
     // Contextual shaping can produce nonmonotone widths. Keep only a known-fit
     // prefix and do not split a user-perceived character at a clipping boundary.
+    // Do not scan distant suffixes for a potentially wider fitting prefix.
     var overflow = ends.lastIndex
     while (overflow - fit > 1) {
         val middle = fit + (overflow - fit) / 2

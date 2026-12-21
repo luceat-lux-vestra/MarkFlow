@@ -439,6 +439,38 @@ After
         assertTrue("A narrow repaint measured $measuredCodeUnits code units", measuredCodeUnits < 512)
     }
 
+    fun testOverflowDoesNotSplitGraphemeAcrossMarkdownStyleRuns() {
+        val source = "| label |\n| --- |\n| A*👩*‍💻ZZ |"
+        val plan = NativeMarkdownProjectionPlanner.plan(
+            ProjectionSnapshot(ProjectionSourceIdentity(1L, source, 0L)),
+        )
+        val cell = NativeTableProjectionPlanner.plan(plan).single().rows[1].cells.single()
+        val runs = cell.displayRuns
+        assertEquals(listOf("A", "👩", "‍💻ZZ"), runs.map { it.text })
+        assertEquals(NativeTableInlineStyle.EMPHASIS, runs[1].style)
+        val text = runs.joinToString("") { it.text }
+        val width: (NativeTableTextRun, String) -> Int = { _, part -> part.codePointCount(0, part.length) }
+        assertEquals("A", text.take(fitNativeTableRuns(cell, 2, width)))
+        assertEquals("A👩‍💻", text.take(fitNativeTableRuns(cell, 4, width)))
+    }
+
+    fun testOverflowAcrossManyRunsMeasuresOnlyTheVisibleBracket() {
+        val runs = List(4096) { index ->
+            NativeTableTextRun("abcdefgh", if (index % 2 == 0) NativeTableInlineStyle.PLAIN else NativeTableInlineStyle.EMPHASIS)
+        }
+        val cell = NativeTableCellModel(ProjectionRange(0, 32768), "", runs)
+        val display = cell.displayText
+        var measured = 0
+        repeat(5) {
+            assertEquals(40, fitNativeTableRuns(cell, 40) { _, slice ->
+                measured += slice.length
+                slice.length
+            })
+            assertSame(display, cell.displayText)
+        }
+        assertTrue("Measured outside the clipping bracket: $measured", measured < 5 * 512)
+    }
+
     private fun blackPixels(image: BufferedImage, bounds: Rectangle): Set<Pair<Int, Int>> = buildSet {
         for (y in bounds.y until bounds.y + bounds.height) {
             for (x in bounds.x until bounds.x + bounds.width) {
