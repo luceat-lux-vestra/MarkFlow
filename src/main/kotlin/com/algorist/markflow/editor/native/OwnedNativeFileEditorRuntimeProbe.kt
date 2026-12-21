@@ -18,9 +18,11 @@ import com.intellij.openapi.fileEditor.FileEditorProvider
 import com.intellij.openapi.fileEditor.FileEditorStateLevel
 import com.intellij.openapi.fileEditor.TextEditor
 import com.intellij.openapi.fileEditor.ex.FileEditorProviderManager
+import com.intellij.openapi.fileEditor.impl.EditorHistoryManager
 import com.intellij.openapi.keymap.KeymapManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.startup.ProjectActivity
+import com.intellij.openapi.util.JDOMUtil
 import com.intellij.openapi.actionSystem.IdeActions
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VirtualFile
@@ -381,6 +383,76 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                     check(Files.readString(fixture.path, StandardCharsets.UTF_8) == expected)
                     closeFile(fixture.file)
                     "sameDocumentAfterReopen=true sourceStable=true save=true"
+                }
+
+                case("history-state-reopen") {
+                    val source = plainSource()
+                    val fixture = createFixture("owned-runtime-history-state.md", source)
+                    val first = openFile(fixture.file)
+                        .filterIsInstance<MarkFlowOwnedNativeFileEditor>().single()
+                    val expected = onEdt {
+                        val manager = project.getService(FileEditorManager::class.java)
+                        manager.setSelectedEditor(fixture.file, MarkFlowOwnedNativeFileEditorProvider.EDITOR_TYPE_ID)
+                        check(manager.getSelectedEditor(fixture.file) === first)
+                        val editor = first.editor
+                        val target = editor.document.getLineStartOffset(editor.document.lineCount / 2) + 4
+                        val targetLine = editor.offsetToVisualPosition(target).line
+                        editor.caretModel.moveToOffset(target)
+                        editor.selectionModel.setSelection(target - 4, target)
+                        editor.scrollingModel.disableAnimation()
+                        try {
+                            editor.scrollingModel.scrollVertically(editor.visualLineToY(targetLine))
+                        } finally {
+                            editor.scrollingModel.enableAnimation()
+                        }
+                        val scroll = editor.scrollingModel.verticalScrollOffset
+                        check(scroll > 0) { "history fixture must have a non-default viewport" }
+                        MarkFlowOwnedNativeFileEditorState(
+                            caretOffset = target,
+                            selectionStart = target - 4,
+                            selectionEnd = target,
+                            verticalScrollOffset = scroll,
+                            caretLine = editor.offsetToLogicalPosition(target).line,
+                        )
+                    }
+                    closeFile(fixture.file)
+                    check(onEdt { first.editor.isDisposed }) { "history fixture editor was not disposed" }
+
+                    onEdt {
+                        // Use the platform's saver, not a hand-built provider element. This also
+                        // rejects old builds whose close/reopen history worked only in memory.
+                        val history = EditorHistoryManager.getInstance(project).state
+                        val serialized = JDOMUtil.load(JDOMUtil.writeElement(history))
+                        val providerState = serialized.getChildren("entry")
+                            .single { it.getAttributeValue("file") == fixture.file.url }
+                            .getChildren("provider")
+                            .single {
+                                it.getAttributeValue("editor-type-id") ==
+                                    MarkFlowOwnedNativeFileEditorProvider.EDITOR_TYPE_ID
+                            }
+                            .getChild("state") ?: error("IntelliJ did not serialize MarkFlow's history state")
+                        val provider = FileEditorProviderManager.getInstance().getProvider(
+                            MarkFlowOwnedNativeFileEditorProvider.EDITOR_TYPE_ID,
+                        ) ?: error("MarkFlow's provider was not registered")
+                        check(provider.readState(providerState, project, lazy { fixture.file }) == expected) {
+                            "persisted editor history dropped the caret, selection, or scroll"
+                        }
+                    }
+
+                    val reopened = openFile(fixture.file)
+                        .filterIsInstance<MarkFlowOwnedNativeFileEditor>().single()
+                    onEdt {
+                        check(reopened.editor !== first.editor)
+                        check(reopened.editor.document === fixture.document)
+                        val caret = reopened.editor.caretModel.primaryCaret
+                        check(caret.offset == expected.caretOffset && caret.hasSelection())
+                        check(caret.selectionStart == expected.selectionStart)
+                        check(caret.selectionEnd == expected.selectionEnd)
+                    }
+                    check(Files.readString(fixture.path, StandardCharsets.UTF_8) == source)
+                    check(fixture.document.text == source)
+                    closeFile(fixture.file)
+                    "platformHistoryXml=true caretSelectionRestored=true persistedScroll=true sourceStable=true"
                 }
 
                 case("provider-selection-persistence-finding") {

@@ -191,6 +191,7 @@ required = {
     'file-editor-state',
     'ime-undo-redo-save',
     'save-close-reopen',
+    'history-state-reopen',
     'provider-selection-persistence-finding',
     'lazy-derived-runtime-boundary',
     'resource-sweep-1-5-20',
@@ -216,6 +217,11 @@ if 'ownedControllers=1' not in isolation or 'leakedControllers=0' not in isolati
 bidirectional = str(by_id['bidirectional-native-editing'].get('detail', ''))
 if 'customSyncProtocol=false' not in bidirectional:
     raise SystemExit(f'owned FileEditor source-authority evidence incomplete: {bidirectional}')
+history = str(by_id['history-state-reopen'].get('detail', ''))
+if not all(marker in history for marker in (
+    'platformHistoryXml=true', 'caretSelectionRestored=true', 'persistedScroll=true', 'sourceStable=true',
+)):
+    raise SystemExit(f'owned FileEditor persistent history evidence incomplete: {history}')
 derived = str(by_id['lazy-derived-runtime-boundary'].get('detail', ''))
 if expected_jcef:
     if 'renderRequests=0' in derived:
