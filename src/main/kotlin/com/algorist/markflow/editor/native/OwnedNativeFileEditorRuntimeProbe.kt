@@ -665,7 +665,7 @@ internal object OwnedNativeFileEditorRuntimeProbe {
             Files.writeString(path, source, StandardCharsets.UTF_8, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
             val file = checkNotNull(LocalFileSystem.getInstance().refreshAndFindFileByNioFile(path))
             val expected = onEdt {
-                val manager = FileEditorManager.getInstance(project)
+                val manager = project.getService(FileEditorManager::class.java)
                 // Deliberately not tracked for close/cleanup: the normal IDE exit must save this selected tab.
                 manager.openFile(file, true)
                 manager.setSelectedEditor(file, MarkFlowOwnedNativeFileEditorProvider.EDITOR_TYPE_ID)
@@ -736,7 +736,7 @@ internal object OwnedNativeFileEditorRuntimeProbe {
             // Do not open or select the file, set state, or reload history here: startup must do it.
             while (System.nanoTime() < deadline) {
                 val restored = onEdt {
-                    val manager = FileEditorManager.getInstance(project)
+                    val manager = project.getService(FileEditorManager::class.java)
                     val opened = manager.getSelectedEditor(file) as? MarkFlowOwnedNativeFileEditor
                     if (manager.selectedFiles.firstOrNull() != file || opened == null) return@onEdt false
                     val editor = opened.editor
