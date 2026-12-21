@@ -421,20 +421,23 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                     onEdt {
                         // Use the platform's saver, not a hand-built provider element. This also
                         // rejects old builds whose close/reopen history worked only in memory.
-                        val history = EditorHistoryManager.getInstance(project).state
-                        val serialized = JDOMUtil.load(JDOMUtil.writeElement(history))
-                        val providerState = serialized.getChildren("entry")
+                        val history = EditorHistoryManager.getInstance(project)
+                        val serialized = JDOMUtil.load(JDOMUtil.writeElement(history.state))
+                        val entry = serialized.getChildren("entry")
                             .single { it.getAttributeValue("file") == fixture.file.url }
                             .getChildren("provider")
                             .single {
                                 it.getAttributeValue("editor-type-id") ==
                                     MarkFlowOwnedNativeFileEditorProvider.EDITOR_TYPE_ID
                             }
-                            .getChild("state") ?: error("IntelliJ did not serialize MarkFlow's history state")
+                        check(entry.getChild("state") != null) { "IntelliJ did not serialize MarkFlow's history state" }
                         val provider = FileEditorProviderManager.getInstance().getProvider(
                             MarkFlowOwnedNativeFileEditorProvider.EDITOR_TYPE_ID,
                         ) ?: error("MarkFlow's provider was not registered")
-                        check(provider.readState(providerState, project, lazy { fixture.file }) == expected) {
+                        // Reload the isolated probe project's history to exercise the IDE's real
+                        // deserialization callback instead of selecting one overload ourselves.
+                        history.loadState(serialized)
+                        check(history.getState(fixture.file, provider) == expected) {
                             "persisted editor history dropped the caret, selection, or scroll"
                         }
                     }

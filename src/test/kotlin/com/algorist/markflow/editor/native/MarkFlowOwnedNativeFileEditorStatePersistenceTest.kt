@@ -14,14 +14,15 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.lang.reflect.Proxy
 
+@Suppress("DEPRECATION") // This overload is shared by 262 and 263; the native probe exercises the IDE's own caller.
 class MarkFlowOwnedNativeFileEditorStatePersistenceTest {
+    private val file = LightVirtualFile("owned.md")
     private val project = Proxy.newProxyInstance(
         Project::class.java.classLoader,
         arrayOf(Project::class.java),
     ) { _, method, _ -> error("State serialization must not call Project.${method.name}") } as Project
 
     @Test
-    @Suppress("DEPRECATION") // Also exercise callers of FileEditorProvider's original overload.
     fun writesAndReadsExactCoordinatesAcrossFreshProviderInstances() {
         val expected = MarkFlowOwnedNativeFileEditorState(75_242, 75_201, 75_242, 43_500, 1_048)
         val target = Element("state")
@@ -34,8 +35,7 @@ class MarkFlowOwnedNativeFileEditorStatePersistenceTest {
 
         val parsed = JDOMUtil.load(JDOMUtil.writeElement(target))
         val reader: FileEditorProvider = MarkFlowOwnedNativeFileEditorProvider()
-        assertEquals(expected, reader.readState(parsed, project, lazy { error("Must not resolve the file") }))
-        assertEquals(expected, reader.readState(parsed, project, LightVirtualFile("owned.md")))
+        assertEquals(expected, reader.readState(parsed, project, file))
         assertEquals("preserve", parsed.getAttributeValue("ide-owned"))
         assertEquals(listOf("other-provider-data", "markflow-editor-state"), parsed.children.map { it.name })
     }
@@ -51,14 +51,14 @@ class MarkFlowOwnedNativeFileEditorStatePersistenceTest {
 
         val reader: FileEditorProvider = MarkFlowOwnedNativeFileEditorProvider()
         val parsed = JDOMUtil.load(JDOMUtil.writeElement(target))
-        assertEquals(expected, reader.readState(parsed, project, lazy { error("Must not resolve the file") }))
+        assertEquals(expected, reader.readState(parsed, project, file))
     }
 
     @Test
-    fun oldOrInvalidXmlReturnsDefaultStateWithoutResolvingAFile() {
+    fun oldOrInvalidXmlReturnsDefaultState() {
         val provider: FileEditorProvider = MarkFlowOwnedNativeFileEditorProvider()
         fun assertDefaults(source: Element) {
-            assertSame(FileEditorState.INSTANCE, provider.readState(source, project, lazy { error("Must not resolve the file") }))
+            assertSame(FileEditorState.INSTANCE, provider.readState(source, project, file))
         }
 
         assertDefaults(Element("state"))

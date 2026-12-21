@@ -37,10 +37,8 @@ class MarkFlowOwnedNativeFileEditorProvider : FileEditorProvider, DumbAware {
 
     override fun getPolicy(): FileEditorPolicy = FileEditorPolicy.PLACE_BEFORE_DEFAULT_EDITOR
 
-    override fun readState(sourceElement: Element, project: Project, file: Lazy<VirtualFile?>): FileEditorState =
-        readOwnedState(sourceElement)
-
-    @Deprecated("Use the overload accepting a lazy file.")
+    // 262 calls this overload directly; 263's lazy overload delegates here for an existing file.
+    @Suppress("OVERRIDE_DEPRECATION")
     override fun readState(sourceElement: Element, project: Project, file: VirtualFile): FileEditorState =
         readOwnedState(sourceElement)
 
