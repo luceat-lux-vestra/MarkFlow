@@ -31,7 +31,7 @@ import com.intellij.util.Producer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import java.awt.Image
 import java.awt.datatransfer.DataFlavor
 import java.awt.datatransfer.StringSelection
@@ -234,7 +234,7 @@ internal object NativeImageImportProbe {
                     ))
                 }
             }
-            withFixture("before\nREPLACE\nafter\n") { fixture ->
+            withFixture("before\nREPLACE\nafter\n\n") { fixture ->
                 val image = BufferedImage(7, 6, BufferedImage.TYPE_INT_ARGB)
                 val pixel = 0x804BA6E7.toInt()
                 image.setRGB(1, 2, pixel)
@@ -263,17 +263,26 @@ internal object NativeImageImportProbe {
                     editor.selectionModel.setSelection(insert, insert + "REPLACE".length)
                     check(provider.isPasteEnabled(context))
                     executeEditorPaste(fixture, editor, transferable)
-                    check(fixture.document.text == "before\n![image](assets/image.png)\nafter\n")
+                    check(fixture.document.text == "before\n![image](assets/image.png)\nafter\n\n")
                     val secondImage = BufferedImage(7, 6, BufferedImage.TYPE_INT_ARGB)
                     secondImage.setRGB(1, 2, pixel xor 0x00FFFFFF)
-                    editor.caretModel.moveToOffset(fixture.document.textLength)
+                    // Paste into the last blank line before its separator, not after EOF.
+                    // The fixture inherits insert_final_newline from the project on normal Save.
+                    editor.caretModel.moveToOffset(fixture.document.textLength - 1)
                     executeEditorPaste(fixture, editor, ImageTransferable(secondImage))
                     check(fixture.document.text ==
-                        "before\n![image](assets/image.png)\nafter\n![image](assets/image-2.png)")
+                        "before\n![image](assets/image.png)\nafter\n![image](assets/image-2.png)\n")
                 }
 
                 val expected = fixture.document.text
-                FileDocumentManager.getInstance().saveDocument(fixture.document)
+                val documentManager = FileDocumentManager.getInstance()
+                documentManager.saveDocument(fixture.document)
+                check(!documentManager.isDocumentUnsaved(fixture.document)) {
+                    "clipboard fixture remained dirty after Save"
+                }
+                check(fixture.document.text == expected) {
+                    "normal Save changed clipboard fixture source before disk verification"
+                }
                 val primary = fixture.file.parent.findChild("assets")?.findChild("image.png")
                     ?: error("first clipboard PNG is absent from VFS")
                 val secondary = fixture.file.parent.findChild("assets")?.findChild("image-2.png")
@@ -312,10 +321,17 @@ internal object NativeImageImportProbe {
             // IntelliJ may defer VFS writes. Check an independent filesystem reader after the
             // normal Save action; do not use a test-only flush or treat cached VFS bytes as disk proof.
             withContext(Dispatchers.IO) {
-                withTimeout(5_000) {
-                    while (expected.any { (path, bytes) -> !diskMatches(path, bytes) }) {
+                var pending = expected.entries.filterNot { (path, bytes) -> diskMatches(path, bytes) }
+                val matched = withTimeoutOrNull(5_000) {
+                    while (pending.isNotEmpty()) {
                         delay(25)
+                        pending = expected.entries.filterNot { (path, bytes) -> diskMatches(path, bytes) }
                     }
+                    true
+                }
+                check(matched == true) {
+                    "disk content did not match after Save: " +
+                        pending.joinToString { entry -> entry.key.fileName.toString() }
                 }
             }
         }
