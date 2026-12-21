@@ -224,7 +224,8 @@ internal object NativeImageImportProbe {
             val second = external.resolve("clip-b.jpg").also { writeImage(it, "jpg", 5, 4) }
             val provider = NativeImageImportPasteProvider()
             withFixture("files:\n") { fixture ->
-                withMarkFlowEditor(fixture) { editor ->
+                withMarkFlowEditor(fixture) { owned ->
+                    val editor = owned.editor
                     val transferable = FileListTransferable(listOf(first.toFile(), second.toFile()))
                     check(provider.isPasteEnabled(pasteContext(fixture, editor, transferable)))
                     editor.caretModel.moveToOffset(fixture.document.textLength)
@@ -244,7 +245,9 @@ internal object NativeImageImportProbe {
                 // Both production providers are live for the exact same Document. The ordinary
                 // editor must not be claimed even when a caller skips the action update.
                 val regularContext = pasteContext(fixture, fixture.editor, transferable)
-                withMarkFlowEditor(fixture) { editor ->
+                val expectedAfterSave = "before\n![image](assets/image.png)\nafter\n\n![image](assets/image-2.png)\n"
+                withMarkFlowEditor(fixture) { owned ->
+                    val editor = owned.editor
                     check(!provider.isPasteEnabled(regularContext))
                     check(!provider.isPastePossible(regularContext))
                     provider.performPaste(regularContext)
@@ -263,25 +266,36 @@ internal object NativeImageImportProbe {
                     editor.selectionModel.setSelection(insert, insert + "REPLACE".length)
                     check(provider.isPasteEnabled(context))
                     executeEditorPaste(fixture, editor, transferable)
-                    check(fixture.document.text == "before\n![image](assets/image.png)\nafter\n\n")
+                    val afterFirstPaste = "before\n![image](assets/image.png)\nafter\n\n"
+                    check(fixture.document.text == afterFirstPaste)
+                    val firstAsset = checkNotNull(fixture.file.parent.findChild("assets")?.findChild("image.png"))
+                    val undo = UndoManager.getInstance(project)
+                    check(undo.isUndoAvailable(owned))
+                    undo.undo(owned)
+                    check(fixture.document.text == before && firstAsset.isValid)
+                    check(undo.isRedoAvailable(owned))
+                    undo.redo(owned)
+                    check(fixture.document.text == afterFirstPaste && firstAsset.isValid)
+                    check(firstAsset.parent.children.map { it.name } == listOf("image.png"))
+
                     val secondImage = BufferedImage(7, 6, BufferedImage.TYPE_INT_ARGB)
                     secondImage.setRGB(1, 2, pixel xor 0x00FFFFFF)
-                    // Paste into the last blank line before its separator, not after EOF.
-                    // The fixture inherits insert_final_newline from the project on normal Save.
-                    editor.caretModel.moveToOffset(fixture.document.textLength - 1)
+                    editor.selectionModel.removeSelection()
+                    editor.caretModel.moveToOffset(fixture.document.textLength)
                     executeEditorPaste(fixture, editor, ImageTransferable(secondImage))
-                    check(fixture.document.text ==
-                        "before\n![image](assets/image.png)\nafter\n![image](assets/image-2.png)\n")
+                    check(fixture.document.text == expectedAfterSave.dropLast(1)) {
+                        "EOF paste must not introduce its own separator"
+                    }
                 }
 
-                val expected = fixture.document.text
+                // Normal Save adds the final separator required by the project EditorConfig.
                 val documentManager = FileDocumentManager.getInstance()
                 documentManager.saveDocument(fixture.document)
                 check(!documentManager.isDocumentUnsaved(fixture.document)) {
                     "clipboard fixture remained dirty after Save"
                 }
-                check(fixture.document.text == expected) {
-                    "normal Save changed clipboard fixture source before disk verification"
+                check(fixture.document.text == expectedAfterSave) {
+                    "normal Save did not preserve clipboard source plus the required final newline"
                 }
                 val primary = fixture.file.parent.findChild("assets")?.findChild("image.png")
                     ?: error("first clipboard PNG is absent from VFS")
@@ -294,7 +308,7 @@ internal object NativeImageImportProbe {
                 val secondaryPath = secondary.toNioPath()
                 verifyClipboardFilesOnDisk(
                     mapOf(
-                        fixture.path to expected.toByteArray(StandardCharsets.UTF_8),
+                        fixture.path to expectedAfterSave.toByteArray(StandardCharsets.UTF_8),
                         primaryPath to primary.contentsToByteArray(),
                         secondaryPath to secondary.contentsToByteArray(),
                     ),
@@ -306,7 +320,7 @@ internal object NativeImageImportProbe {
                     }
                 }
                 fixture.reopen()
-                check(fixture.document.text == expected)
+                check(fixture.document.text == expectedAfterSave)
                 check(NativeLocalImageResolver.resolve(fixture.path, "assets/image.png") is NativeLocalImageResult.Success)
                 check(NativeLocalImageResolver.resolve(fixture.path, "assets/image-2.png") is NativeLocalImageResult.Success)
             }
@@ -314,6 +328,7 @@ internal object NativeImageImportProbe {
             return "activeFileTransferable=true activeImageTransferable=true imageMaterializedPng=true " +
                 "plainTextAuthority=false sameDocumentOtherEditorDelegates=true editorPasteAction=true " +
                 "multicaretCreatesNothing=true selectionReplaced=true collisionNoOverwrite=true " +
+                "rasterEofPaste=true clipboardUndoRedoPreservesAsset=true " +
                 "savedSourceAndPngPixelsVerified=true plainEditorReopenedExact=true"
         }
 
@@ -342,7 +357,7 @@ internal object NativeImageImportProbe {
             false
         }
 
-        private inline fun <T> withMarkFlowEditor(fixture: Fixture, block: (Editor) -> T): T {
+        private inline fun <T> withMarkFlowEditor(fixture: Fixture, block: (MarkFlowOwnedNativeFileEditor) -> T): T {
             val provider = FileEditorProviderManager.getInstance()
                 .getProvider(MarkFlowOwnedNativeFileEditorProvider.EDITOR_TYPE_ID)
                 ?: error("MarkFlow production editor provider unavailable")
@@ -350,7 +365,7 @@ internal object NativeImageImportProbe {
             try {
                 check(editor is MarkFlowOwnedNativeFileEditor)
                 check(editor.editor !== fixture.editor && editor.editor.document === fixture.document)
-                return block(editor.editor)
+                return block(editor)
             } finally {
                 provider.disposeEditor(editor)
             }
