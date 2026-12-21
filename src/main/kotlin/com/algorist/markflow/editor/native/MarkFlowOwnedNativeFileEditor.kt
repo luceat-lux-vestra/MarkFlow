@@ -121,10 +121,14 @@ internal class MarkFlowOwnedNativeFileEditor(
 
     override fun getState(level: FileEditorStateLevel): FileEditorState {
         val caret = editor.caretModel.primaryCaret
+        // A column-mode selection can span virtual columns without selecting any document text.
+        // State v1 stores document offsets only; keep the caret and scroll, not a zero-length range.
+        val start = if (caret.hasSelection()) caret.selectionStart else -1
+        val end = if (start >= 0) caret.selectionEnd else -1
         return MarkFlowOwnedNativeFileEditorState(
             caretOffset = caret.offset,
-            selectionStart = if (caret.hasSelection()) caret.selectionStart else -1,
-            selectionEnd = if (caret.hasSelection()) caret.selectionEnd else -1,
+            selectionStart = if (start < end) start else -1,
+            selectionEnd = if (start < end) end else -1,
             verticalScrollOffset = editor.scrollingModel.verticalScrollOffset,
             caretLine = caret.logicalPosition.line,
         )

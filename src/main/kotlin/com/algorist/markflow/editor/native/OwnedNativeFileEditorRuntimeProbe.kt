@@ -10,6 +10,8 @@ import com.intellij.openapi.command.undo.UndoManager
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.actionSystem.EditorActionManager
 import com.intellij.openapi.editor.EditorFactory
+import com.intellij.openapi.editor.VisualPosition
+import com.intellij.openapi.editor.ex.EditorEx
 import com.intellij.openapi.editor.actionSystem.TypedAction
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.fileEditor.FileEditor
@@ -27,6 +29,7 @@ import com.intellij.openapi.actionSystem.IdeActions
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.util.concurrency.AppExecutorUtil
+import org.jdom.Element
 import java.awt.event.InputMethodEvent
 import java.awt.font.TextHitInfo
 import java.nio.charset.StandardCharsets
@@ -34,6 +37,8 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
 import java.text.AttributedString
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -301,7 +306,47 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                         check(owned.editor.selectionModel.selectionStart == target - 1)
                         check(owned.editor.selectionModel.selectionEnd == target)
                     }
-                    "caret=$target selection=${target - 1}..$target stateRoundTrip=true"
+                    onEdt {
+                        val editor = owned.editor as EditorEx
+                        val originalColumnMode = editor.isColumnMode
+                        editor.isColumnMode = true
+                        try {
+                            val line = editor.document.lineCount / 2
+                            val end = editor.document.getLineEndOffset(line)
+                            val visualEnd = editor.offsetToVisualPosition(end)
+                            val caret = editor.caretModel.primaryCaret
+                            caret.moveToOffset(end)
+                            caret.setSelection(
+                                VisualPosition(visualEnd.line, visualEnd.column + 1), end,
+                                VisualPosition(visualEnd.line, visualEnd.column + 3), end,
+                            )
+                            check(caret.hasSelection() && caret.selectionStart == end && caret.selectionEnd == end) {
+                                "the native column-mode fixture must have a purely virtual selection"
+                            }
+                            editor.scrollingModel.disableAnimation()
+                            try {
+                                editor.scrollingModel.scrollVertically(editor.visualLineToY(visualEnd.line))
+                            } finally {
+                                editor.scrollingModel.enableAnimation()
+                            }
+                            val scroll = editor.scrollingModel.verticalScrollOffset
+                            check(scroll > 0) { "the virtual-selection fixture must have a non-default viewport" }
+                            val provider = checkNotNull(FileEditorProviderManager.getInstance().getProvider(
+                                MarkFlowOwnedNativeFileEditorProvider.EDITOR_TYPE_ID,
+                            ))
+                            val xml = Element("state")
+                            provider.writeState(owned.getState(FileEditorStateLevel.FULL), project, xml)
+                            @Suppress("DEPRECATION")
+                            val restored = provider.readState(JDOMUtil.load(JDOMUtil.writeElement(xml)), project, plain.file)
+                            check(restored == MarkFlowOwnedNativeFileEditorState(end, -1, -1, scroll, line)) {
+                                "an offset-empty virtual selection must not erase caret and viewport history"
+                            }
+                        } finally {
+                            editor.selectionModel.removeSelection()
+                            editor.isColumnMode = originalColumnMode
+                        }
+                    }
+                    "caret=$target selection=${target - 1}..$target stateRoundTrip=true virtualSelectionKeepsCaretAndScroll=true"
                 }
 
                 case("ime-undo-redo-save") {
@@ -444,6 +489,13 @@ internal object OwnedNativeFileEditorRuntimeProbe {
 
                     val reopened = openFile(fixture.file)
                         .filterIsInstance<MarkFlowOwnedNativeFileEditor>().single()
+                    val scrollingFinished = CountDownLatch(1)
+                    onEdt {
+                        reopened.editor.scrollingModel.runActionOnScrollingFinished { scrollingFinished.countDown() }
+                    }
+                    check(scrollingFinished.await(10, TimeUnit.SECONDS)) {
+                        "timed out waiting for the reopened editor's viewport"
+                    }
                     onEdt {
                         check(reopened.editor !== first.editor)
                         check(reopened.editor.document === fixture.document)
@@ -451,6 +503,10 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                         check(caret.offset == expected.caretOffset && caret.hasSelection())
                         check(caret.selectionStart == expected.selectionStart)
                         check(caret.selectionEnd == expected.selectionEnd)
+                        val actualScroll = reopened.editor.scrollingModel.verticalScrollOffset
+                        check(actualScroll == expected.verticalScrollOffset) {
+                            "reopened viewport: expected=${expected.verticalScrollOffset} actual=$actualScroll"
+                        }
                     }
                     check(Files.readString(fixture.path, StandardCharsets.UTF_8) == source)
                     check(fixture.document.text == source)
