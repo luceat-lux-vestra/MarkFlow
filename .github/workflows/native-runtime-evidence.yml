@@ -943,8 +943,9 @@ jobs:
     env:
       JAVA_LTS_MAJOR: ${{ inputs.java_lts }}
     runs-on: ubuntu-26.04-arm
-    # Two independent 12-minute probe timeouts plus shared setup and uploads.
-    timeout-minutes: 30
+    # Two independent 12-minute probes, an additional 5-minute cold restart,
+    # and shared setup and uploads.
+    timeout-minutes: 36
     steps:
       - name: Fetch Sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -1078,6 +1079,7 @@ jobs:
             ${{ runner.temp }}/markflow-owned-native/jcef-plugin-absent/build/runtime-package/manifest.json
             ${{ runner.temp }}/markflow-owned-native/jcef-plugin-absent/build/runtime-package/installed-manifest.txt
             ${{ runner.temp }}/markflow-owned-native/jcef-plugin-absent/build/owned-native-file-editor-runtime/evidence-no-jcef.json
+            ${{ runner.temp }}/markflow-owned-native/jcef-plugin-absent/build/owned-native-file-editor-runtime/evidence-history-restart.json
             ${{ runner.temp }}/markflow-owned-native/jcef-plugin-absent/.intellijPlatform/sandbox/**/idea.log
             ${{ runner.temp }}/markflow-owned-native/jcef-plugin-absent/markflow-owned-native-file-editor-runtime-xvfb.log
           if-no-files-found: warn

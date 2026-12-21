@@ -5,6 +5,7 @@ import com.google.gson.GsonBuilder
 import com.intellij.openapi.actionSystem.DataContext
 import com.intellij.openapi.application.ApplicationInfo
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.command.CommandProcessor
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.command.undo.UndoManager
 import com.intellij.openapi.editor.Editor
@@ -20,6 +21,7 @@ import com.intellij.openapi.fileEditor.FileEditorProvider
 import com.intellij.openapi.fileEditor.FileEditorStateLevel
 import com.intellij.openapi.fileEditor.TextEditor
 import com.intellij.openapi.fileEditor.ex.FileEditorProviderManager
+import com.intellij.openapi.fileEditor.ex.IdeDocumentHistory
 import com.intellij.openapi.fileEditor.impl.EditorHistoryManager
 import com.intellij.openapi.keymap.KeymapManager
 import com.intellij.openapi.project.Project
@@ -36,6 +38,7 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
+import java.nio.file.StandardOpenOption
 import java.text.AttributedString
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -51,17 +54,22 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal object OwnedNativeFileEditorRuntimeProbe {
     const val OUTPUT_PROPERTY = "markflow.ownedNativeFileEditorRuntimeProbe.output"
     const val EXPECT_JCEF_PROPERTY = "markflow.ownedNativeFileEditorRuntimeProbe.expectJcef"
+    private const val HISTORY_PHASE_ENV = "MARKFLOW_OWNED_HISTORY_PHASE"
+    private const val HISTORY_FIXTURE = "markflow-restart-fixture.md"
 
     private val started = AtomicBoolean(false)
 
     fun startIfRequested(project: Project): Boolean {
         val output = System.getProperty(OUTPUT_PROPERTY)?.takeIf(String::isNotBlank) ?: return false
         if (!started.compareAndSet(false, true)) return true
+        val historyPhase = System.getenv(HISTORY_PHASE_ENV)
+        val outputPath = Paths.get(output)
         AppExecutorUtil.getAppExecutorService().execute {
             Runner(
-                output = Paths.get(output),
+                output = if (historyPhase == "verify") outputPath.resolveSibling("evidence-history-restart.json") else outputPath,
                 project = project,
                 expectJcef = System.getProperty(EXPECT_JCEF_PROPERTY) == "true",
+                historyPhase = historyPhase,
             ).run()
         }
         return true
@@ -71,6 +79,7 @@ internal object OwnedNativeFileEditorRuntimeProbe {
         private val output: Path,
         private val project: Project,
         private val expectJcef: Boolean,
+        private val historyPhase: String?,
     ) {
         private val gson = GsonBuilder().setPrettyPrinting().create()
         private val cases = mutableListOf<CaseResult>()
@@ -83,6 +92,14 @@ internal object OwnedNativeFileEditorRuntimeProbe {
             try {
                 check(!project.isDefault) { "owned FileEditor runtime evidence requires a real opened project" }
                 check(!project.isDisposed) { "owned FileEditor runtime evidence project is disposed" }
+                check(historyPhase == null || !expectJcef && historyPhase in setOf("seed", "verify")) {
+                    "unexpected owned FileEditor history phase"
+                }
+                if (historyPhase == "verify") {
+                    case("history-process-restart") { verifyRestartedEditor() }
+                    finish("PASS")
+                    return
+                }
 
                 case("runtime-boundary") {
                     val state = OptionalJcefProbeSupport.read()
@@ -617,6 +634,9 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                     "ownedEditors=0 ownedPresentationOwners=0 leakedEvidenceEditors=0"
                 }
 
+                if (historyPhase == "seed") {
+                    case("history-platform-navigation-and-restart-seed") { seedRestartedEditor() }
+                }
                 finish("PASS")
             } catch (failure: Throwable) {
                 if (cases.none { it.id == "probe-internal-failure" }) {
@@ -624,6 +644,117 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                 }
                 finish("INCOMPLETE")
             }
+        }
+
+        private fun historyFixturePath(): Path =
+            Paths.get(checkNotNull(project.basePath)).resolve(HISTORY_FIXTURE)
+
+        private fun historyExpectedPath(): Path = output.resolveSibling("history-restart-expected.json")
+
+        private fun historyFixtureSource(): String = buildString {
+            repeat(220) { line ->
+                if (line == 55) append("markdown ".repeat(180)) else append("line #$line native source")
+                append('\n')
+            }
+        }
+
+        @Suppress("DEPRECATION")
+        private fun seedRestartedEditor(): String {
+            val path = historyFixturePath()
+            val source = historyFixtureSource()
+            Files.writeString(path, source, StandardCharsets.UTF_8, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
+            val file = checkNotNull(LocalFileSystem.getInstance().refreshAndFindFileByNioFile(path))
+            val expected = onEdt {
+                val manager = FileEditorManager.getInstance(project)
+                // Deliberately not tracked for close/cleanup: the normal IDE exit must save this selected tab.
+                manager.openFile(file, true)
+                manager.setSelectedEditor(file, MarkFlowOwnedNativeFileEditorProvider.EDITOR_TYPE_ID)
+                val owned = manager.getSelectedEditor(file) as? MarkFlowOwnedNativeFileEditor
+                    ?: error("restart fixture did not select the owned provider")
+                check(manager.selectedFiles.firstOrNull() == file)
+                val editor = owned.editor
+                check(editor.document === FileDocumentManager.getInstance().getDocument(file))
+                val caret = editor.caretModel.primaryCaret
+                val history = IdeDocumentHistory.getInstance(project)
+                val lineStart = editor.document.getLineStartOffset(55)
+                val first = lineStart + 3
+                val near = lineStart + 8
+                val farOnSameLine = lineStart + 600
+                val distant = editor.document.getLineStartOffset(150) + 4
+                check(editor.document.getLineNumber(first) == editor.document.getLineNumber(farOnSameLine))
+                fun jump(offset: Int) {
+                    CommandProcessor.getInstance().executeCommand(project, {
+                        history.includeCurrentCommandAsNavigation()
+                        caret.moveToOffset(offset)
+                        history.setCurrentCommandHasMoves()
+                    }, "MarkFlow probe navigation", Any())
+                    check(caret.offset == offset)
+                }
+                caret.moveToOffset(first)
+                history.clearHistory()
+                jump(near)
+                jump(farOnSameLine)
+                jump(distant)
+                history.back()
+                check(caret.offset == farOnSameLine) { "first Back lost the distant same-line jump" }
+                history.back()
+                check(caret.offset == near && !history.isBackAvailable) { "nearby history did not coalesce" }
+                history.forward()
+                check(caret.offset == farOnSameLine) { "first Forward lost the distant same-line jump" }
+                history.forward()
+                check(caret.offset == distant && !history.isForwardAvailable) { "second Forward lost the distant line" }
+
+                val anchor = distant + 4
+                caret.setSelection(distant, anchor)
+                check(caret.offset == distant && caret.leadSelectionOffset == anchor)
+                editor.scrollingModel.disableAnimation()
+                try {
+                    editor.scrollingModel.scrollVertically(editor.visualLineToY(editor.offsetToVisualPosition(distant).line))
+                } finally {
+                    editor.scrollingModel.enableAnimation()
+                }
+                val scroll = editor.scrollingModel.verticalScrollOffset
+                check(scroll > 0 && editor.document.text == source)
+                HistoryRestartExpected(ProcessHandle.current().pid(), distant, anchor, scroll)
+            }
+            check(Files.readString(path, StandardCharsets.UTF_8) == source)
+            Files.writeString(historyExpectedPath(), gson.toJson(expected), StandardCharsets.UTF_8, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
+            return "seedPid=${expected.pid} platformBackForward=true nearbyCoalesced=true sourceStable=true"
+        }
+
+        private fun verifyRestartedEditor(): String {
+            val path = historyFixturePath()
+            val expected = Files.newBufferedReader(historyExpectedPath()).use {
+                gson.fromJson(it, HistoryRestartExpected::class.java)
+            }
+            val pid = ProcessHandle.current().pid()
+            check(pid != expected.pid && expected.pid > 0) { "history did not cross IDE processes" }
+            val source = historyFixtureSource()
+            check(Files.readString(path, StandardCharsets.UTF_8) == source)
+            val file = checkNotNull(LocalFileSystem.getInstance().refreshAndFindFileByNioFile(path))
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(45)
+            // Do not open or select the file, set state, or reload history here: startup must do it.
+            while (System.nanoTime() < deadline) {
+                val restored = onEdt {
+                    val manager = FileEditorManager.getInstance(project)
+                    val opened = manager.getSelectedEditor(file) as? MarkFlowOwnedNativeFileEditor
+                    if (manager.selectedFiles.firstOrNull() != file || opened == null) return@onEdt false
+                    val editor = opened.editor
+                    val caret = editor.caretModel.primaryCaret
+                    editor.document === FileDocumentManager.getInstance().getDocument(file) &&
+                        editor.document.text == source && caret.offset == expected.caret &&
+                        caret.hasSelection() && caret.selectionStart == expected.caret &&
+                        caret.selectionEnd == expected.anchor && caret.leadSelectionOffset == expected.anchor &&
+                        editor.scrollingModel.verticalScrollOffset == expected.scroll
+                }
+                if (restored) {
+                    check(Files.readString(path, StandardCharsets.UTF_8) == source)
+                    return "seedPid=${expected.pid} restoredPid=$pid selectedTab=true caretSelectionRestored=true " +
+                        "persistedScroll=true sourceStable=true"
+                }
+                Thread.sleep(100)
+            }
+            error("IDE startup did not restore the selected owned tab, reverse selection, and viewport")
         }
 
         private fun createFixture(name: String, source: String): Fixture {
@@ -837,6 +968,13 @@ internal object OwnedNativeFileEditorRuntimeProbe {
         val path: Path,
         val file: VirtualFile,
         val document: com.intellij.openapi.editor.Document,
+    )
+
+    private data class HistoryRestartExpected(
+        val pid: Long,
+        val caret: Int,
+        val anchor: Int,
+        val scroll: Int,
     )
 
     private data class ProviderEvidence(

@@ -140,10 +140,17 @@ printf 'MARKFLOW_OWNED_NATIVE_ISOLATION mode=%s source=%s workspace=%s display=%
   "$mode" "$SOURCE_SHA" "$workspace" "$DISPLAY"
 
 phase=runtime
-timeout --signal=TERM --kill-after=15s 12m \
-  ./gradlew --no-daemon "$task" -PplatformVersion="$NATIVE_FLOOR_PLATFORM" --stacktrace
+expect_process_restart=false
+if [[ "$mode" = jcef-plugin-absent && "$GITHUB_EVENT_NAME" != workflow_dispatch ]]; then
+  expect_process_restart=true
+  MARKFLOW_OWNED_HISTORY_PHASE=seed timeout --signal=TERM --kill-after=15s 12m \
+    ./gradlew --no-daemon "$task" -PplatformVersion="$NATIVE_FLOOR_PLATFORM" --stacktrace
+else
+  env -u MARKFLOW_OWNED_HISTORY_PHASE timeout --signal=TERM --kill-after=15s 12m \
+    ./gradlew --no-daemon "$task" -PplatformVersion="$NATIVE_FLOOR_PLATFORM" --stacktrace
+fi
 phase=evidence
-export EVIDENCE_PATH="$evidence" EXPECT_JCEF="$expect_jcef"
+export EVIDENCE_PATH="$evidence" EXPECT_JCEF="$expect_jcef" EXPECT_PROCESS_RESTART="$expect_process_restart"
 python3 - <<'PY'
 import json
 import os
@@ -154,6 +161,7 @@ if not path.is_file():
     raise SystemExit(f'owned FileEditor runtime evidence did not produce {path}')
 evidence = json.loads(path.read_text(encoding='utf-8'))
 expected_jcef = os.environ['EXPECT_JCEF'] == 'true'
+expect_process_restart = os.environ['EXPECT_PROCESS_RESTART'] == 'true'
 
 # Always emit the raw proof ledger before enforcing PASS so an INCOMPLETE/FAIL
 # remains diagnosable from the Actions log without downloading the artifact.
@@ -197,6 +205,8 @@ required = {
     'resource-sweep-1-5-20',
     'final-lifecycle',
 }
+if expect_process_restart:
+    required.add('history-platform-navigation-and-restart-seed')
 cases = evidence.get('cases') or []
 by_id = {case.get('id'): case for case in cases}
 if set(by_id) != required:
@@ -255,3 +265,42 @@ for case_id in sorted(required):
 for snapshot in snapshots:
     print('resource:', snapshot)
 PY
+
+if [[ "$expect_process_restart" = true ]]; then
+  phase=history-process-restart
+  # The first run exited normally after writing the isolated workspace. Reuse
+  # only this mode's sandbox/project and immutable plugin in a fresh IDE JVM.
+  restart_evidence="${evidence%/*}/evidence-history-restart.json"
+  [[ ! -e "$restart_evidence" && ! -L "$restart_evidence" ]] || fail 'restart report already exists'
+  [[ "$(sha256sum build/runtime-package/plugin.zip | cut -d ' ' -f1)" = "$EXPECTED_PACKAGE_SHA256" ]] || fail 'restart ZIP digest mismatch'
+  MARKFLOW_OWNED_HISTORY_PHASE=verify timeout --signal=TERM --kill-after=15s 5m \
+    ./gradlew --no-daemon "$task" -PplatformVersion="$NATIVE_FLOOR_PLATFORM" --stacktrace
+  python3 - "$evidence" "$restart_evidence" <<'PY'
+import json
+import re
+import sys
+from pathlib import Path
+
+seed, restart = (json.loads(Path(path).read_text(encoding='utf-8')) for path in sys.argv[1:])
+seed_case, = (case for case in seed['cases'] if case['id'] == 'history-platform-navigation-and-restart-seed')
+restart_case, = restart['cases']
+seed_info = re.fullmatch(
+    r'seedPid=([1-9][0-9]*) platformBackForward=true nearbyCoalesced=true sourceStable=true', seed_case['detail']
+)
+restart_info = re.fullmatch(
+    r'seedPid=([1-9][0-9]*) restoredPid=([1-9][0-9]*) selectedTab=true caretSelectionRestored=true '
+    r'persistedScroll=true sourceStable=true', restart_case['detail']
+)
+if not (
+    seed_case['outcome'] == 'PASS' and restart_case['id'] == 'history-process-restart'
+    and restart_case['outcome'] == 'PASS' and restart['verdict'] == 'PASS'
+    and restart['schemaVersion'] == seed['schemaVersion']
+    and restart['selectedShell'] == seed['selectedShell']
+    and restart['ideBuild'] == seed['ideBuild'] and restart['expectJcef'] is False
+    and seed_info and restart_info
+    and seed_info[1] == restart_info[1] and restart_info[1] != restart_info[2]
+):
+    raise SystemExit(f'owned FileEditor distinct-process history evidence incomplete: {restart}')
+print(f"owned FileEditor cold restart: {restart_case['detail']}")
+PY
+fi
