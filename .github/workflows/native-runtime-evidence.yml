@@ -1446,7 +1446,7 @@ jobs:
               'chooser-single-multi-raster-matrix-and-order': ('chooserSingle=true', 'chooserMulti=4', 'formats=PNG,JPEG,GIF,BMP', 'lexicalOutsideRegion=true'),
               'contained-link-and-unrepresentable-copy': ('containedLinked=true', 'copiedWhenDecoderRejects=true', 'finalTargetRoundTrip=true'),
               'collision-no-overwrite': ('overwrite=false', 'preexistingBytesStable=true'),
-              'clipboard-file-and-image-transferables': ('activeFileTransferable=true', 'activeImageTransferable=true', 'plainTextAuthority=false'),
+              'clipboard-file-and-image-transferables': ('activeFileTransferable=true', 'activeImageTransferable=true', 'plainTextAuthority=false', 'sameDocumentOtherEditorDelegates=true', 'editorPasteAction=true', 'multicaretCreatesNothing=true', 'selectionReplaced=true', 'collisionNoOverwrite=true', 'savedSourceAndPngPixelsVerified=true', 'plainEditorReopenedExact=true'),
               'file-drop-platform-caret-position': ('insertedAtResolvedCaret=true',),
               'validation-failures-source-stable': ('unsupported=true', 'mismatch=true', 'oversize=true', 'dimensionBomb=true', 'pixelBomb=true', 'filesCreated=0'),
               'context-rejections-and-multicaret': ('readOnlyRejected=true', 'unsavedRejected=true', 'nonLocalRejected=true', 'multicaretRejected=true'),

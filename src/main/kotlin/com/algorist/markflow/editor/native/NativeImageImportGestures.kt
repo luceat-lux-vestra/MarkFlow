@@ -18,6 +18,7 @@ import com.intellij.openapi.editor.actions.PasteAction
 import com.intellij.openapi.fileChooser.FileChooser
 import com.intellij.openapi.fileChooser.FileChooserDescriptor
 import com.intellij.openapi.fileEditor.FileDocumentManager
+import com.intellij.openapi.util.Key
 import com.intellij.openapi.vfs.VirtualFile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -26,10 +27,25 @@ import java.awt.datatransfer.DataFlavor
 import java.awt.datatransfer.Transferable
 import java.io.File
 
+/**
+ * Clipboard ownership belongs to the MarkFlow shell's exact Editor, even when presentation could
+ * not attach. A sibling provider can share the same Markdown Document without sharing this marker.
+ */
+internal object NativeImagePasteOwner {
+    private val key = Key.create<Boolean>("com.algorist.markflow.native.image.paste.owner")
+
+    fun register(editor: Editor) = editor.putUserData(key, true)
+
+    fun unregister(editor: Editor) = editor.putUserData(key, null)
+
+    fun owns(editor: Editor): Boolean = !editor.isDisposed && editor.getUserData(key) == true
+}
+
 /** Exact-active-transferable clipboard adapter for #151. Plain text never grants file authority. */
 class NativeImageImportPasteProvider : PasteProvider {
     override fun performPaste(dataContext: DataContext) {
         val editor = dataContext.getData(CommonDataKeys.EDITOR) ?: return
+        if (!canPasteInto(editor)) return
         val producer = dataContext.getData(PasteAction.TRANSFERABLE_PROVIDER) ?: return
         val transferable = runCatching { producer.produce() }.getOrNull() ?: return
         val inputs = NativeImageImportTransferable.inputsOrNull(transferable) ?: return
@@ -38,8 +54,7 @@ class NativeImageImportPasteProvider : PasteProvider {
 
     override fun isPasteEnabled(dataContext: DataContext): Boolean {
         val editor = dataContext.getData(CommonDataKeys.EDITOR) ?: return false
-        if (!isSupportedEditor(editor)) return false
-        if (editor.caretModel.caretCount != 1) return false
+        if (!canPasteInto(editor)) return false
         val producer = dataContext.getData(PasteAction.TRANSFERABLE_PROVIDER) ?: return false
         val transferable = runCatching { producer.produce() }.getOrNull() ?: return false
         return NativeImageImportTransferable.isImageImportPayload(transferable)
@@ -48,6 +63,11 @@ class NativeImageImportPasteProvider : PasteProvider {
     override fun isPastePossible(dataContext: DataContext): Boolean = isPasteEnabled(dataContext)
 
     override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
+
+    private fun canPasteInto(editor: Editor): Boolean =
+        NativeImagePasteOwner.owns(editor) &&
+            !editor.isViewer && !editor.isColumnMode &&
+            editor.caretModel.caretCount == 1 && isSupportedEditor(editor)
 }
 
 /** Maintained IntelliJ 2026.2 file-drop extension. The platform's current caret is the drop offset. */

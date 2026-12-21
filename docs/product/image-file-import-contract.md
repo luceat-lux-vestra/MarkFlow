@@ -41,6 +41,10 @@ The target supports these explicit user gestures:
 Plain text that merely looks like a filesystem path is never interpreted as file
 authority. Ordinary text/Markdown paste remains governed by #146/#152.
 
+MarkFlow's clipboard image import applies only in the MarkFlow editor tab. The
+bundled Markdown and other editor tabs keep their own paste behavior, even if
+they display the same underlying Markdown document.
+
 Image import is single-caret/single-drop-position behavior. Multiple source
 carets do not multiply one import gesture; the operation is rejected/delegated
 without file creation until a separate product decision explicitly defines that

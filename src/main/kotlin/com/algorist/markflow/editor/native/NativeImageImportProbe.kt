@@ -4,28 +4,34 @@ import com.algorist.markflow.trust.NativeLocalImageResolver
 import com.algorist.markflow.trust.NativeLocalImageResult
 import com.google.gson.GsonBuilder
 import com.intellij.openapi.actionSystem.CommonDataKeys
+import com.intellij.openapi.actionSystem.IdeActions
 import com.intellij.openapi.actionSystem.impl.SimpleDataContext
 import com.intellij.openapi.application.ApplicationInfo
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.EDT
 import com.intellij.openapi.application.ReadAction
+import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.command.undo.UndoManager
 import com.intellij.openapi.editor.Document
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.EditorFactory
 import com.intellij.openapi.editor.FileDropEvent
+import com.intellij.openapi.editor.actionSystem.EditorActionManager
 import com.intellij.openapi.editor.actions.PasteAction
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.fileEditor.FileEditorProvider
 import com.intellij.openapi.fileEditor.TextEditor
 import com.intellij.openapi.fileEditor.ex.FileEditorProviderManager
+import com.intellij.openapi.ide.CopyPasteManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.testFramework.LightVirtualFile
 import com.intellij.util.Producer
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import java.awt.Image
 import java.awt.datatransfer.DataFlavor
 import java.awt.datatransfer.StringSelection
@@ -216,30 +222,133 @@ internal object NativeImageImportProbe {
             val external = newRoot("clipboard-source-")
             val first = external.resolve("clip-a.png").also { writeImage(it, "png", 4, 3) }
             val second = external.resolve("clip-b.jpg").also { writeImage(it, "jpg", 5, 4) }
+            val provider = NativeImageImportPasteProvider()
             withFixture("files:\n") { fixture ->
-                val transferable = FileListTransferable(listOf(first.toFile(), second.toFile()))
-                val context = pasteContext(fixture, transferable)
-                val provider = NativeImageImportPasteProvider()
-                check(provider.isPasteEnabled(context))
-                fixture.editor.caretModel.moveToOffset(fixture.document.textLength)
-                provider.performPaste(context)
-                check(fixture.document.text.endsWith(
-                    "![clip-a](assets/clip-a.png)\n![clip-b](assets/clip-b.jpg)",
-                ))
+                withMarkFlowEditor(fixture) { editor ->
+                    val transferable = FileListTransferable(listOf(first.toFile(), second.toFile()))
+                    check(provider.isPasteEnabled(pasteContext(fixture, editor, transferable)))
+                    editor.caretModel.moveToOffset(fixture.document.textLength)
+                    executeEditorPaste(fixture, editor, transferable)
+                    check(fixture.document.text.endsWith(
+                        "![clip-a](assets/clip-a.png)\n![clip-b](assets/clip-b.jpg)",
+                    ))
+                }
             }
-            withFixture("image:\n") { fixture ->
+            withFixture("before\nREPLACE\nafter\n") { fixture ->
                 val image = BufferedImage(7, 6, BufferedImage.TYPE_INT_ARGB)
+                val pixel = 0x804BA6E7.toInt()
+                image.setRGB(1, 2, pixel)
                 val transferable = ImageTransferable(image)
-                val context = pasteContext(fixture, transferable)
-                val provider = NativeImageImportPasteProvider()
-                check(provider.isPasteEnabled(context))
-                fixture.editor.caretModel.moveToOffset(fixture.document.textLength)
-                provider.performPaste(context)
-                check(fixture.document.text.endsWith("![image](assets/image.png)"))
+                val before = fixture.document.text
+
+                // Both production providers are live for the exact same Document. The ordinary
+                // editor must not be claimed even when a caller skips the action update.
+                val regularContext = pasteContext(fixture, fixture.editor, transferable)
+                withMarkFlowEditor(fixture) { editor ->
+                    check(!provider.isPasteEnabled(regularContext))
+                    check(!provider.isPastePossible(regularContext))
+                    provider.performPaste(regularContext)
+                    check(fixture.document.text == before)
+                    check(fixture.file.parent.findChild("assets") == null)
+
+                    val context = pasteContext(fixture, editor, transferable)
+                    checkNotNull(editor.caretModel.addCaret(editor.offsetToVisualPosition(1)))
+                    check(!provider.isPasteEnabled(context))
+                    provider.performPaste(context)
+                    check(fixture.document.text == before)
+                    check(fixture.file.parent.findChild("assets") == null)
+                    editor.caretModel.removeSecondaryCarets()
+
+                    val insert = before.indexOf("REPLACE")
+                    editor.selectionModel.setSelection(insert, insert + "REPLACE".length)
+                    check(provider.isPasteEnabled(context))
+                    executeEditorPaste(fixture, editor, transferable)
+                    check(fixture.document.text == "before\n![image](assets/image.png)\nafter\n")
+                    val secondImage = BufferedImage(7, 6, BufferedImage.TYPE_INT_ARGB)
+                    secondImage.setRGB(1, 2, pixel xor 0x00FFFFFF)
+                    editor.caretModel.moveToOffset(fixture.document.textLength)
+                    executeEditorPaste(fixture, editor, ImageTransferable(secondImage))
+                    check(fixture.document.text ==
+                        "before\n![image](assets/image.png)\nafter\n![image](assets/image-2.png)")
+                }
+
+                val expected = fixture.document.text
+                FileDocumentManager.getInstance().saveDocument(fixture.document)
+                val primary = fixture.file.parent.findChild("assets")?.findChild("image.png")
+                    ?: error("first clipboard PNG is absent from VFS")
+                val secondary = fixture.file.parent.findChild("assets")?.findChild("image-2.png")
+                    ?: error("second clipboard PNG is absent from VFS")
+                primary.inputStream.use { stream ->
+                    check(ImageIO.read(stream).getRGB(1, 2) == pixel)
+                }
+                val primaryPath = primary.toNioPath()
+                val secondaryPath = secondary.toNioPath()
+                verifyClipboardFilesOnDisk(
+                    mapOf(
+                        fixture.path to expected.toByteArray(StandardCharsets.UTF_8),
+                        primaryPath to primary.contentsToByteArray(),
+                        secondaryPath to secondary.contentsToByteArray(),
+                    ),
+                )
+                withContext(Dispatchers.IO) {
+                    listOf(primaryPath to pixel, secondaryPath to (pixel xor 0x00FFFFFF)).forEach { (path, color) ->
+                        val png = ImageIO.read(path.toFile())
+                        check(png.width == 7 && png.height == 6 && png.getRGB(1, 2) == color)
+                    }
+                }
+                fixture.reopen()
+                check(fixture.document.text == expected)
                 check(NativeLocalImageResolver.resolve(fixture.path, "assets/image.png") is NativeLocalImageResult.Success)
+                check(NativeLocalImageResolver.resolve(fixture.path, "assets/image-2.png") is NativeLocalImageResult.Success)
             }
             check(!NativeImageImportTransferable.isImageImportPayload(StringSelection("/tmp/looks-like-image.png")))
-            return "activeFileTransferable=true activeImageTransferable=true imageMaterializedPng=true plainTextAuthority=false"
+            return "activeFileTransferable=true activeImageTransferable=true imageMaterializedPng=true " +
+                "plainTextAuthority=false sameDocumentOtherEditorDelegates=true editorPasteAction=true " +
+                "multicaretCreatesNothing=true selectionReplaced=true collisionNoOverwrite=true " +
+                "savedSourceAndPngPixelsVerified=true plainEditorReopenedExact=true"
+        }
+
+        private suspend fun verifyClipboardFilesOnDisk(expected: Map<Path, ByteArray>) {
+            // IntelliJ may defer VFS writes. Check an independent filesystem reader after the
+            // normal Save action; do not use a test-only flush or treat cached VFS bytes as disk proof.
+            withContext(Dispatchers.IO) {
+                withTimeout(5_000) {
+                    while (expected.any { (path, bytes) -> !diskMatches(path, bytes) }) {
+                        delay(25)
+                    }
+                }
+            }
+        }
+
+        private fun diskMatches(path: Path, bytes: ByteArray): Boolean = try {
+            Files.readAllBytes(path).contentEquals(bytes)
+        } catch (_: IOException) {
+            false
+        }
+
+        private inline fun <T> withMarkFlowEditor(fixture: Fixture, block: (Editor) -> T): T {
+            val provider = FileEditorProviderManager.getInstance()
+                .getProvider(MarkFlowOwnedNativeFileEditorProvider.EDITOR_TYPE_ID)
+                ?: error("MarkFlow production editor provider unavailable")
+            val editor = provider.createEditor(project, fixture.file)
+            try {
+                check(editor is MarkFlowOwnedNativeFileEditor)
+                check(editor.editor !== fixture.editor && editor.editor.document === fixture.document)
+                return block(editor.editor)
+            } finally {
+                provider.disposeEditor(editor)
+            }
+        }
+
+        private fun executeEditorPaste(fixture: Fixture, editor: Editor, transferable: Transferable) {
+            CopyPasteManager.getInstance().setContents(transferable)
+            WriteCommandAction.writeCommandAction(project)
+                .withName("Paste Image")
+                .run<RuntimeException> {
+                    EditorActionManager.getInstance()
+                        .getActionHandler(IdeActions.ACTION_EDITOR_PASTE)
+                        .execute(editor, null, pasteContext(fixture, editor, transferable))
+                }
         }
 
         private suspend fun fileDropCase(): String {
@@ -517,10 +626,10 @@ internal object NativeImageImportProbe {
             }
         }
 
-        private fun pasteContext(fixture: Fixture, transferable: Transferable) =
+        private fun pasteContext(fixture: Fixture, editor: Editor, transferable: Transferable) =
             SimpleDataContext.builder()
                 .add(CommonDataKeys.PROJECT, project)
-                .add(CommonDataKeys.EDITOR, fixture.editor)
+                .add(CommonDataKeys.EDITOR, editor)
                 .add(CommonDataKeys.VIRTUAL_FILE, fixture.file)
                 .add(PasteAction.TRANSFERABLE_PROVIDER, Producer { transferable })
                 .build()

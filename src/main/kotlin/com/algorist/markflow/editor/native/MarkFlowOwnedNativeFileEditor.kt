@@ -65,6 +65,7 @@ internal class MarkFlowOwnedNativeFileEditor(
         liveEditors.incrementAndGet()
         try {
             presentationAttached = NativeMarkFlowProductionLifecycle.attachOwned(editor)
+            NativeImagePasteOwner.register(editor)
         } catch (failure: Throwable) {
             if (!editor.isDisposed) EditorFactory.getInstance().releaseEditor(editor)
             liveEditors.decrementAndGet()
@@ -128,6 +129,7 @@ internal class MarkFlowOwnedNativeFileEditor(
         if (disposed) return
         ApplicationManager.getApplication().assertIsDispatchThread()
         disposed = true
+        NativeImagePasteOwner.unregister(editor)
         try {
             if (presentationAttached) {
                 NativeMarkFlowProductionLifecycle.releaseOwned(editor)
