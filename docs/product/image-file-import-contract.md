@@ -45,10 +45,33 @@ MarkFlow's clipboard image import applies only in the MarkFlow editor tab. The
 bundled Markdown and other editor tabs keep their own paste behavior, even if
 they display the same underlying Markdown document.
 
+The active clipboard raster is captured as bounded PNG data at the paste gesture.
+Local file-list inputs retain their selected order and ordinary filesystem
+identity (resolved path, available file key, size and modification/creation
+times), not an immutable byte snapshot of local files. The actual import
+revalidates the source format and containment, and clipboard file copying is
+bounded by the captured size and the existing media limit. If the registered
+editor paste already owns a document command, MarkFlow defers the asset
+transaction until that command has finished. A queued paste does not move to
+a different editor, selection, document or source version: it fails without
+creating assets if that captured intent or file identity is no longer valid.
+A modification followed by Undo still invalidates a captured paste; ordinary
+metadata revalidation is not a cryptographic guarantee against arbitrary
+concurrent replacement of filesystem contents. Two pending gestures captured
+against the same source do not silently replay the second at a stale caret
+after the first has changed it.
+
 Image import is single-caret/single-drop-position behavior. Multiple source
 carets do not multiply one import gesture; the operation is rejected/delegated
 without file creation until a separate product decision explicitly defines that
 semantics.
+
+The platform's guarded fragments are respected for image insertion and
+selection replacement, including guards introduced after a clipboard gesture
+is queued. The source command checks guarded fragments even when the original
+paste handler has already returned; a failure after VFS asset creation
+rolls back only that import's new assets. Non-greedy unguarded boundaries
+retain the platform's normal insertion semantics.
 
 ## Accepted media and resource bounds
 
@@ -185,6 +208,11 @@ copied files is not accepted.
 
 After the source command succeeds, newly created assets become ordinary project
 files and **are not deleted by editor Undo**.
+
+For the registered clipboard paste, asset VFS creation must occur outside its
+enclosing editor command, and the one later source command owns only the
+Markdown edit. The operation must not suppress a global Undo confirmation to
+mask file Undo ownership.
 
 Undo/redo applies only to the Markdown `Document` edit:
 

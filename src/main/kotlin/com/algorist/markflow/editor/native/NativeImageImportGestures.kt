@@ -49,7 +49,9 @@ class NativeImageImportPasteProvider : PasteProvider {
         val producer = dataContext.getData(PasteAction.TRANSFERABLE_PROVIDER) ?: return
         val transferable = runCatching { producer.produce() }.getOrNull() ?: return
         val inputs = NativeImageImportTransferable.inputsOrNull(transferable) ?: return
-        showFailure(editor, NativeImageImportService.import(editor, inputs))
+        NativeImageImportService.importClipboard(editor, inputs) { result ->
+            if (!editor.isDisposed && editor.contentComponent.isShowing) showFailure(editor, result)
+        }
     }
 
     override fun isPasteEnabled(dataContext: DataContext): Boolean {
