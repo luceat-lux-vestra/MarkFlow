@@ -10,6 +10,7 @@ import com.intellij.openapi.actionSystem.impl.SimpleDataContext
 import com.intellij.openapi.application.ApplicationInfo
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.EDT
+import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.application.ReadAction
 import com.intellij.openapi.command.undo.UndoManager
 import com.intellij.openapi.editor.Document
@@ -32,7 +33,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.awt.Dialog
 import java.awt.Image
+import java.awt.Window
 import java.awt.datatransfer.DataFlavor
 import java.awt.datatransfer.StringSelection
 import java.awt.datatransfer.Transferable
@@ -49,6 +52,8 @@ import java.nio.file.Path
 import java.nio.file.Paths
 import java.nio.file.StandardOpenOption
 import java.time.Instant
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.CRC32
 import javax.imageio.ImageIO
@@ -316,7 +321,7 @@ internal object NativeImageImportProbe {
                     val undo = UndoManager.getInstance(project)
                     check(undo.isUndoAvailable(owned)) { "owned clipboard command has no editor undo" }
                     milestone("owned-raster-selection Undo START")
-                    undo.undo(owned)
+                    watchOwnedClipboardUndo(undo, owned)
                     milestone("owned-raster-selection Undo END")
                     check(fixture.document.text == before && firstAsset.isValid) { "owned clipboard undo changed the asset or wrong source" }
                     check(undo.isRedoAvailable(owned)) { "owned clipboard command has no editor redo" }
@@ -392,6 +397,46 @@ internal object NativeImageImportProbe {
                 "multicaretCreatesNothing=true selectionReplaced=true collisionNoOverwrite=true " +
                 "rasterEofPaste=true clipboardUndoRedoPreservesAsset=true " +
                 "savedSourceAndPngPixelsVerified=true plainEditorReopenedExact=true"
+        }
+
+        // The actual Undo remains on EDT. If it has not returned after 10 seconds, inspect
+        // only that thread and the classes of visible modal dialogs, without interacting with
+        // the UI or changing Undo behavior. A deadlocked EDT may never run the modal observation.
+        private fun watchOwnedClipboardUndo(undo: UndoManager, owned: MarkFlowOwnedNativeFileEditor) {
+            val edt = Thread.currentThread()
+            val pending = AtomicBoolean(true)
+            val watchdog = Executors.newSingleThreadScheduledExecutor { task ->
+                Thread(task, "markflow-native-undo-watchdog").apply { isDaemon = true }
+            }
+            try {
+                watchdog.schedule(Runnable {
+                    if (pending.get()) {
+                        val frames = edt.stackTrace
+                        milestone("owned-raster-selection Undo watchdog EDT stack START frames=${frames.size}")
+                        frames.forEachIndexed { index, frame ->
+                            milestone("owned-raster-selection Undo watchdog EDT[$index] ${frame.className}.${frame.methodName}")
+                        }
+                        milestone("owned-raster-selection Undo watchdog EDT stack END")
+                        milestone("owned-raster-selection Undo watchdog modal observation REQUESTED")
+                        ApplicationManager.getApplication().invokeLater(Runnable {
+                            if (pending.get()) {
+                                val classes = Window.getWindows()
+                                    .filterIsInstance<Dialog>()
+                                    .filter { it.isShowing && it.isModal }
+                                    .map { it.javaClass.name }
+                                    .distinct()
+                                    .sorted()
+                                val modalClasses = classes.joinToString(separator = ",", prefix = "[", postfix = "]")
+                                milestone("owned-raster-selection Undo watchdog showingModalDialogClasses=$modalClasses")
+                            }
+                        }, ModalityState.any())
+                    }
+                }, 10, TimeUnit.SECONDS)
+                undo.undo(owned)
+            } finally {
+                pending.set(false)
+                watchdog.shutdownNow()
+            }
         }
 
         private suspend fun verifyClipboardFilesOnDisk(expected: Map<Path, ByteArray>) {
@@ -838,7 +883,8 @@ internal object NativeImageImportProbe {
             output.writeInt(crc.value.toInt())
         }
 
-        // Fixed scenario labels only: no source text, clipboard values, file paths or credentials.
+        // Fixed scenario labels and watchdog class/method names only: no source text,
+        // clipboard values, file paths, dialog text or credentials.
         // A separately closed write per milestone preserves the last completed boundary even
         // when the IDE is terminated before finish() can produce the authoritative evidence.
         private fun milestone(label: String, reset: Boolean = false) {
