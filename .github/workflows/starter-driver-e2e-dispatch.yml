@@ -1,73 +1,340 @@
-name: Starter Driver E2E (manual)
-
-on:
+name: Research 669 Starter overlap - not a merge gate
+'on':
   workflow_dispatch:
     inputs:
       target_sha:
-        description: 'Exact current work-branch HEAD SHA for manual targeted validation'
-        required: false
+        description: Exact isolated research HEAD
+        required: true
         type: string
-      mode:
-        description: 'Full canonical suite or bounded manual diagnostic'
-        required: false
-        type: choice
-        options: [full, targeted]
-        default: full
-      target_shard:
-        description: 'Manual targeted shard: canonical/core-editing/ordinary-markdown/derived-content/lifecycle/visual; validated by allowlist'
-        required: false
-        type: string
-      target_suite:
-        description: 'Optional exact allowlisted fully qualified E2E suite in target_shard'
-        required: false
-        type: string
-      differential_case_ids:
-        description: 'Optional exact comma-separated supported/comparable case IDs for manifest suite only'
-        required: false
-        type: string
-      source_anchor_four_case_capture:
-        description: '#353 diagnostic: target four Markdown source-anchor cases in derived-content (not 89-case acceptance)'
-        required: false
-        type: boolean
-        default: false
-      source_ownership_diagnostic:
-        description: '#497 diagnostic: inspect pinned IDEA 2026.3 Preview source ownership on representative Markdown structures'
-        required: false
-        type: boolean
-        default: false
-      source_range_capture_diagnostic:
-        description: '#498 diagnostic: prove exact logical source-range ownership on representative Markdown structures'
-        required: false
-        type: boolean
-        default: false
-
 permissions:
   contents: read
   actions: read
-
-concurrency:
-  group: starter-driver-e2e-manual-entry-${{ github.run_id }}
-  cancel-in-progress: false
-
+env:
+  EXPECTED_SOURCE_SHA: ${{ inputs.target_sha }}
+  STARTER_SOURCE_SHA: ${{ github.sha }}
+  STARTER_PLATFORM_VERSION: '2026.3'
+  STARTER_SCENARIO_SETS: canonical,core-editing,ordinary-markdown,derived-content,lifecycle,visual-acceptance,full-differential-acceptance
+  STARTER_SHARD: derived-content
+  STARTER_SUITES: com.algorist.markflow.e2e.MarkFlowStarterSharedJcefDerivedContentTest|com.algorist.markflow.e2e.MarkFlowStarterDifferentialManifestTest
+  TARGETED_MODE: full
+  TARGETED_CASE_IDS: ''
+  TARGETED_CASE_COUNT: '0'
+  SOURCE_ANCHOR_FOUR_CASE_CAPTURE: 'false'
+  SOURCE_OWNERSHIP_DIAGNOSTIC: 'false'
+  SOURCE_RANGE_CAPTURE_DIAGNOSTIC: 'false'
 jobs:
   java-lts:
-    uses: $/.github/workflows/java-lts.yml
+    uses: ./.github/workflows/java-lts.yml
     permissions: {}
-
-  evidence:
-    name: Starter Driver E2E
-    needs: java-lts
-    uses: $/.github/workflows/starter-driver-e2e.yml
-    with:
-      java_lts: ${{ needs.java-lts.outputs.major }}
-      target_sha: ${{ inputs.target_sha }}
-      mode: ${{ inputs.mode }}
-      target_shard: ${{ inputs.target_shard }}
-      target_suite: ${{ inputs.target_suite }}
-      differential_case_ids: ${{ inputs.differential_case_ids }}
-      source_anchor_four_case_capture: ${{ inputs.source_anchor_four_case_capture }}
-      source_ownership_diagnostic: ${{ inputs.source_ownership_diagnostic }}
-      source_range_capture_diagnostic: ${{ inputs.source_range_capture_diagnostic }}
-    permissions:
-      contents: read
-      actions: read
+    if: ${{ github.ref == 'refs/heads/exp/669-derived-overlap-v2' && github.event_name == 'workflow_dispatch' }}
+  producer:
+    name: Research exact candidate Build
+    needs:
+    - java-lts
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 15
+    outputs:
+      digest: ${{ steps.pack.outputs.digest }}
+      artifact_id: ${{ steps.publish.outputs.artifact-id }}
+    steps:
+    - name: Checkout exact experiment source
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ github.sha }}
+        persist-credentials: false
+        fetch-depth: 2
+    - name: Verify isolated research-only tree
+      shell: bash
+      run: |
+        set -euo pipefail
+        [[ "$EXPECTED_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+        [[ "$GITHUB_SHA" = "$EXPECTED_SOURCE_SHA" && "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE_SHA" ]]
+        test "$(git rev-parse HEAD^)" = "a92022c7a490f448eaae33140b36dedf5b1d1c84"
+        test "$GITHUB_RUN_ATTEMPT" = 1
+        git diff --name-only HEAD^ HEAD | python3 -c '
+        import sys
+        paths = sys.stdin.read().splitlines()
+        assert paths and all(p == "build.gradle.kts" or p == ".github/workflows/starter-driver-e2e-dispatch.yml" or p.startswith(".github/research/669-starter-overlap/") for p in paths), paths
+        '
+    - name: Setup Java
+      uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+      with:
+        distribution: zulu
+        java-version: ${{ needs.java-lts.outputs.major }}
+        check-latest: true
+    - name: Setup Gradle
+      uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb
+      with:
+        cache-read-only: true
+    - name: Build canonical exact plugin
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 .github/scripts/runtime-package.py self-test
+        test "$(python3 .github/scripts/runtime-package.py platform)" = "$STARTER_PLATFORM_VERSION"
+        export MARKFLOW_EXPECTED_CANONICAL_PLATFORM="$STARTER_PLATFORM_VERSION"
+        ./gradlew buildPlugin
+        bash .github/scripts/validate-ci-package.sh
+        python3 .github/scripts/runtime-package.py produce --source "$GITHUB_SHA" --platform "$STARTER_PLATFORM_VERSION"
+        printf 'digest=%s\n' "$(sha256sum build/runtime-package/plugin.zip | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
+      id: pack
+    - name: Publish exact same-attempt candidate
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      id: publish
+      with:
+        name: runtime-primary-${{ github.run_id }}-${{ github.run_attempt }}
+        path: |-
+          build/runtime-package/plugin.zip
+          build/runtime-package/manifest.json
+        if-no-files-found: error
+        retention-days: 7
+    if: ${{ github.ref == 'refs/heads/exp/669-derived-overlap-v2' && github.event_name == 'workflow_dispatch' }}
+  serial:
+    name: Research serial derived proof
+    needs:
+    - java-lts
+    - producer
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 18
+    env:
+      RESEARCH_ARM: serial
+    steps:
+    - name: Checkout exact experiment source
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ github.sha }}
+        persist-credentials: false
+        fetch-depth: 2
+    - name: Verify isolated research-only tree
+      shell: bash
+      run: |
+        set -euo pipefail
+        [[ "$EXPECTED_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+        [[ "$GITHUB_SHA" = "$EXPECTED_SOURCE_SHA" && "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE_SHA" ]]
+        test "$(git rev-parse HEAD^)" = "a92022c7a490f448eaae33140b36dedf5b1d1c84"
+        test "$GITHUB_RUN_ATTEMPT" = 1
+        git diff --name-only HEAD^ HEAD | python3 -c '
+        import sys
+        paths = sys.stdin.read().splitlines()
+        assert paths and all(p == "build.gradle.kts" or p == ".github/workflows/starter-driver-e2e-dispatch.yml" or p.startswith(".github/research/669-starter-overlap/") for p in paths), paths
+        '
+    - name: Setup Java
+      uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+      with:
+        distribution: zulu
+        java-version: ${{ needs.java-lts.outputs.major }}
+        check-latest: true
+    - name: Setup Gradle
+      uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb
+      with:
+        cache-read-only: true
+    - name: Install canonical EGL
+      shell: bash
+      run: bash .github/research/669-starter-overlap/install-egl.sh
+    - name: Rendezvous with independently successful Build
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 .github/research/669-starter-overlap/rendezvous.py self-test
+        python3 .github/research/669-starter-overlap/rendezvous.py resolve --timeout-seconds 180
+        python3 .github/scripts/runtime-package.py consume --source "$GITHUB_SHA" --platform "$STARTER_PLATFORM_VERSION" --consumer starter --scenarios "$STARTER_SCENARIO_SETS"
+        bash .github/research/669-starter-overlap/restore-package.sh
+      env:
+        GH_TOKEN: ${{ github.token }}
+    - name: Canonical exact candidate provisioning
+      shell: bash
+      run: |
+        set -euo pipefail
+        ./gradlew provisionStarterIde -x buildPlugin -PplatformVersion="$STARTER_PLATFORM_VERSION" -PstarterPackagedPlugin=true --stacktrace
+        if [[ -f "$RUNNER_TEMP/research-preinstalled-ide.properties" ]]; then
+          cmp "$RUNNER_TEMP/research-preinstalled-ide.properties" build/starter-ide/installed-ide.properties
+        fi
+        bash .github/scripts/install-starter-jcef-apparmor.sh --self-test
+        bash .github/scripts/install-starter-jcef-apparmor.sh build/starter-ide/installed-ide.properties
+    - name: Start canonical virtual display
+      shell: bash
+      run: bash .github/research/669-starter-overlap/start-display.sh
+    - name: Unmodified derived-content runtime proof
+      shell: bash
+      run: bash .github/research/669-starter-overlap/run-derived.sh
+    - name: Record derived proof identity
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 .github/research/669-starter-overlap/compare.py capture --arm "$RESEARCH_ARM"
+    - name: Preserve completed research proof
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: research-669-serial
+        path: |-
+          research-rendezvous.json
+          research-proof.json
+          build/e2e-evidence/derived-content/differential-manifest/summary.json
+          build/e2e-evidence/derived-content/shared-jcef/shared-result.txt
+          build/e2e-evidence/derived-content/test-results/*.xml
+          build/e2e-evidence/derived-content/diagnostics.json
+          build/e2e-evidence/derived-content/package-manifest.txt
+        if-no-files-found: error
+        retention-days: 7
+    - name: Preserve diagnostics on non-success
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      if: ${{ failure() || cancelled() }}
+      with:
+        name: research-669-serial-failure
+        path: |-
+          build/e2e-evidence/derived-content
+          research-rendezvous.json
+          build/starter-ide/installed-ide.properties
+        if-no-files-found: warn
+        retention-days: 7
+    if: ${{ github.ref == 'refs/heads/exp/669-derived-overlap-v2' && github.event_name == 'workflow_dispatch' }}
+  overlap:
+    name: Research overlap derived proof
+    needs:
+    - java-lts
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 18
+    env:
+      RESEARCH_ARM: overlap
+    steps:
+    - name: Checkout exact experiment source
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ github.sha }}
+        persist-credentials: false
+        fetch-depth: 2
+    - name: Verify isolated research-only tree
+      shell: bash
+      run: |
+        set -euo pipefail
+        [[ "$EXPECTED_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+        [[ "$GITHUB_SHA" = "$EXPECTED_SOURCE_SHA" && "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE_SHA" ]]
+        test "$(git rev-parse HEAD^)" = "a92022c7a490f448eaae33140b36dedf5b1d1c84"
+        test "$GITHUB_RUN_ATTEMPT" = 1
+        git diff --name-only HEAD^ HEAD | python3 -c '
+        import sys
+        paths = sys.stdin.read().splitlines()
+        assert paths and all(p == "build.gradle.kts" or p == ".github/workflows/starter-driver-e2e-dispatch.yml" or p.startswith(".github/research/669-starter-overlap/") for p in paths), paths
+        '
+    - name: Setup Java
+      uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+      with:
+        distribution: zulu
+        java-version: ${{ needs.java-lts.outputs.major }}
+        check-latest: true
+    - name: Setup Gradle
+      uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb
+      with:
+        cache-read-only: true
+    - name: Install canonical EGL
+      shell: bash
+      run: bash .github/research/669-starter-overlap/install-egl.sh
+    - name: Independent source-only IDE preparation
+      shell: bash
+      run: |
+        set -euo pipefail
+        test ! -e build/e2e-package/plugin.zip
+        ./gradlew researchProvisionStarterIde -PstarterPackagedPlugin=true -PresearchStarterOverlap=true -PplatformVersion="$STARTER_PLATFORM_VERSION" --stacktrace
+        test -s build/starter-ide/installed-ide.properties
+        cp build/starter-ide/installed-ide.properties "$RUNNER_TEMP/research-preinstalled-ide.properties"
+    - name: Rendezvous with independently successful Build
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 .github/research/669-starter-overlap/rendezvous.py self-test
+        python3 .github/research/669-starter-overlap/rendezvous.py resolve --timeout-seconds 180
+        python3 .github/scripts/runtime-package.py consume --source "$GITHUB_SHA" --platform "$STARTER_PLATFORM_VERSION" --consumer starter --scenarios "$STARTER_SCENARIO_SETS"
+        bash .github/research/669-starter-overlap/restore-package.sh
+      env:
+        GH_TOKEN: ${{ github.token }}
+    - name: Canonical exact candidate provisioning
+      shell: bash
+      run: |
+        set -euo pipefail
+        ./gradlew provisionStarterIde -x buildPlugin -PplatformVersion="$STARTER_PLATFORM_VERSION" -PstarterPackagedPlugin=true --stacktrace
+        if [[ -f "$RUNNER_TEMP/research-preinstalled-ide.properties" ]]; then
+          cmp "$RUNNER_TEMP/research-preinstalled-ide.properties" build/starter-ide/installed-ide.properties
+        fi
+        bash .github/scripts/install-starter-jcef-apparmor.sh --self-test
+        bash .github/scripts/install-starter-jcef-apparmor.sh build/starter-ide/installed-ide.properties
+    - name: Start canonical virtual display
+      shell: bash
+      run: bash .github/research/669-starter-overlap/start-display.sh
+    - name: Unmodified derived-content runtime proof
+      shell: bash
+      run: bash .github/research/669-starter-overlap/run-derived.sh
+    - name: Record derived proof identity
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 .github/research/669-starter-overlap/compare.py capture --arm "$RESEARCH_ARM"
+    - name: Preserve completed research proof
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: research-669-overlap
+        path: |-
+          research-rendezvous.json
+          research-proof.json
+          build/e2e-evidence/derived-content/differential-manifest/summary.json
+          build/e2e-evidence/derived-content/shared-jcef/shared-result.txt
+          build/e2e-evidence/derived-content/test-results/*.xml
+          build/e2e-evidence/derived-content/diagnostics.json
+          build/e2e-evidence/derived-content/package-manifest.txt
+        if-no-files-found: error
+        retention-days: 7
+    - name: Preserve diagnostics on non-success
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      if: ${{ failure() || cancelled() }}
+      with:
+        name: research-669-overlap-failure
+        path: |-
+          build/e2e-evidence/derived-content
+          research-rendezvous.json
+          build/starter-ide/installed-ide.properties
+        if-no-files-found: warn
+        retention-days: 7
+    if: ${{ github.ref == 'refs/heads/exp/669-derived-overlap-v2' && github.event_name == 'workflow_dispatch' }}
+  pair:
+    name: Research independent same-attempt proof comparison
+    needs:
+    - producer
+    - serial
+    - overlap
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 4
+    steps:
+    - name: Checkout exact experiment source
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ github.sha }}
+        persist-credentials: false
+        fetch-depth: 2
+    - name: Verify isolated research-only tree
+      shell: bash
+      run: |
+        set -euo pipefail
+        [[ "$EXPECTED_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+        [[ "$GITHUB_SHA" = "$EXPECTED_SOURCE_SHA" && "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE_SHA" ]]
+        test "$(git rev-parse HEAD^)" = "a92022c7a490f448eaae33140b36dedf5b1d1c84"
+        test "$GITHUB_RUN_ATTEMPT" = 1
+        git diff --name-only HEAD^ HEAD | python3 -c '
+        import sys
+        paths = sys.stdin.read().splitlines()
+        assert paths and all(p == "build.gradle.kts" or p == ".github/workflows/starter-driver-e2e-dispatch.yml" or p.startswith(".github/research/669-starter-overlap/") for p in paths), paths
+        '
+    - name: Download independent arm receipts
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      with:
+        pattern: research-669-*
+        path: research-results
+        merge-multiple: false
+    - name: Compare exact same-attempt proof and phase measurements
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 .github/research/669-starter-overlap/compare.py compare --root research-results --expected-digest "$EXPECTED_DIGEST" --expected-artifact "$EXPECTED_ARTIFACT"
+      env:
+        EXPECTED_DIGEST: ${{ needs.producer.outputs.digest }}
+        EXPECTED_ARTIFACT: ${{ needs.producer.outputs.artifact_id }}
+        GH_TOKEN: ${{ github.token }}
+    if: ${{ github.ref == 'refs/heads/exp/669-derived-overlap-v2' && github.event_name == 'workflow_dispatch' }}

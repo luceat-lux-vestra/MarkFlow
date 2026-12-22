@@ -3,6 +3,8 @@ import org.jetbrains.changelog.markdownToHTML
 import org.jetbrains.intellij.platform.gradle.IntelliJPlatformType
 import org.jetbrains.intellij.platform.gradle.TestFrameworkType
 import org.jetbrains.intellij.platform.gradle.tasks.PrepareSandboxTask
+import org.jetbrains.intellij.platform.gradle.tasks.InitializeIntelliJPlatformPluginTask
+import org.jetbrains.intellij.platform.gradle.tasks.PatchPluginXmlTask
 import java.util.zip.ZipFile
 import java.io.InputStream
 import org.gradle.api.tasks.Sync
@@ -291,6 +293,118 @@ val resolveStarterDependencies = tasks.register("resolveStarterDependencies") {
 
 val starterWorkerJvmArgs = listOf("--add-exports=java.base/sun.nio.fs=ALL-UNNAMED")
 val starterIdeMetadata = layout.buildDirectory.file("starter-ide/installed-ide.properties")
+
+// Research #669 only; the experiment does not register this graph in ordinary builds.
+// It uses precisely the same vendor dependency configurations as the ordinary
+// provisioner, but never adds the packaged plugin jar or main/source-set output.
+if (providers.gradleProperty("researchStarterOverlap").orNull == "true") {
+    check(starterPackagedPlugin) { "Research provisioner requires packaged-Starter mode" }
+    val integrationSource = sourceSets.getByName("integrationTest")
+    val provision = sourceSets.create("researchStarterProvision")
+    val externalCompile = configurations.named(integrationSource.compileClasspathConfigurationName)
+    val externalRuntime = configurations.named(integrationSource.runtimeClasspathConfigurationName)
+    provision.compileClasspath += files(externalCompile)
+    provision.runtimeClasspath += files(externalRuntime)
+    kotlin.sourceSets.named(provision.name) {
+        kotlin.srcDir("src/integrationTest/kotlin")
+        kotlin.include(
+            "com/algorist/markflow/e2e/StarterIdeProvisioner.kt",
+            "com/algorist/markflow/e2e/StarterIdeVersion.kt",
+        )
+    }
+    // The pinned platform plugin configures every ProcessResources task with
+    // patched plugin.xml. Keep the observed class-production lifecycle, but do
+    // not put that descriptor (or any other resources) on the vendor-only
+    // provisioner JVM's classpath.
+    val independentClasspath = files(provision.output.classesDirs, externalRuntime)
+    val independentTask = tasks.register<JavaExec>("researchProvisionStarterIde") {
+        group = "verification"
+        description = "Research-only: provision vendor IDE independently of candidate plugin ZIP"
+        dependsOn(provision.classesTaskName)
+        classpath = independentClasspath
+        jvmArgs(starterWorkerJvmArgs)
+        mainClass.set("com.algorist.markflow.e2e.StarterIdeProvisionerKt")
+        args(
+            providers.gradleProperty("platformVersion").get(),
+            starterIdeMetadata.get().asFile.absolutePath,
+        )
+        outputs.upToDateWhen { false }
+    }
+    // Reject product and integration test compilation *before* any selected task runs.
+    // Also reject any new or unanticipated graph task rather than trusting names
+    // that merely happen not to include "buildPlugin".
+    gradle.taskGraph.whenReady {
+        if (allTasks.any { it.path == independentTask.get().path }) {
+            val allowed = setOf(
+                ":checkKotlinGradlePluginConfigurationErrors",
+                ":compileResearchStarterProvisionKotlin",
+                ":compileResearchStarterProvisionJava",
+                // Observed in hosted run 51061199968. Pinned 2.20.1's
+                // ProcessResourcesCompanion applies PatchPluginXml to every
+                // resource task; preconfigureTask adds the initializer.
+                ":initializeIntellijPlatformPlugin",
+                ":patchPluginXml",
+                ":processResearchStarterProvisionResources",
+                ":researchStarterProvisionClasses",
+                ":researchProvisionStarterIde",
+            )
+            val actual = allTasks.map { it.path }.toSet()
+            check(actual == allowed) {
+                "RESEARCH_PROVISION_GRAPH_MISMATCH actual=$actual expected=$allowed"
+            }
+            check(!starterPackageZip.get().asFile.exists()) {
+                "Research preprovision must run before any candidate package arrives"
+            }
+            // Both accepted metadata tasks are the typed vendor tasks, not
+            // aliases or a source compiler. PatchPluginXml reads checked-in
+            // metadata and writes only its task-local descriptor in build/tmp.
+            val initializer = allTasks.single { it.path == ":initializeIntellijPlatformPlugin" }
+            check(initializer is InitializeIntelliJPlatformPluginTask) {
+                "Research metadata initializer type changed"
+            }
+            val patch = allTasks.single { it.path == ":patchPluginXml" }
+            check(patch is PatchPluginXmlTask) { "Research plugin XML patch task type changed" }
+            check(patch.inputFile.get().asFile.canonicalFile ==
+                layout.projectDirectory.file("src/main/resources/META-INF/plugin.xml").asFile.canonicalFile &&
+                patch.outputFile.get().asFile.canonicalFile ==
+                layout.buildDirectory.file("tmp/patchPluginXml/plugin.xml").get().asFile.canonicalFile
+            ) { "Research metadata task input/output identity changed" }
+            val expectedSources = setOf("StarterIdeProvisioner.kt", "StarterIdeVersion.kt").map {
+                layout.projectDirectory.file("src/integrationTest/kotlin/com/algorist/markflow/e2e/$it").asFile.canonicalFile
+            }.toSet()
+            val actualSources = kotlin.sourceSets.getByName(provision.name).kotlin.files.map { it.canonicalFile }.toSet()
+            check(expectedSources == actualSources) { "Research source boundary mismatch: $actualSources" }
+            val productOutput = layout.buildDirectory.get().asFile.canonicalFile.toPath()
+            val root = layout.projectDirectory.asFile.canonicalFile.toPath()
+            val forbiddenRoot = productOutput.resolve("e2e-package")
+            val externalFiles = (externalCompile.get().files + externalRuntime.get().files)
+            check(externalFiles.isNotEmpty() && externalFiles.none { file ->
+                val location = file.canonicalFile.toPath()
+                location.startsWith(forbiddenRoot) ||
+                    location.startsWith(root.resolve("src")) ||
+                    location.startsWith(productOutput)
+            }) { "Research provisioner external classpath contains product output" }
+            val classDirs = provision.output.classesDirs.files.map { it.canonicalFile }.toSet()
+            val kotlinClassDir = layout.buildDirectory.dir("classes/kotlin/researchStarterProvision").get().asFile.canonicalFile
+            val allowedClassDirs = setOf(
+                kotlinClassDir,
+                layout.buildDirectory.dir("classes/java/researchStarterProvision").get().asFile.canonicalFile,
+            )
+            // Java has no source; only Kotlin output is required. Any
+            // production or integration-test output remains forbidden.
+            check(kotlinClassDir in classDirs && allowedClassDirs.containsAll(classDirs)) {
+                "Research compiled output is not isolated: $classDirs"
+            }
+            val actualRuntimeClasspath = independentTask.get().classpath.files.map { it.canonicalFile }.toSet()
+            val expectedRuntimeClasspath = classDirs + externalRuntime.get().files.map { it.canonicalFile }.toSet()
+            check(actualRuntimeClasspath == expectedRuntimeClasspath) {
+                "Research runtime classpath is not the exact isolated classes plus vendor dependencies"
+            }
+            logger.lifecycle("RESEARCH_PROVISION_GRAPH_PASS tasks=${actual.size} external_files=${externalFiles.size} metadata=typed-and-isolated")
+        }
+    }
+}
+
 tasks.register<JavaExec>("provisionStarterIde") {
     group = "verification"
     description = "Resolve the exact Starter IDE and record its canonical executable before launch"
