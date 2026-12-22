@@ -472,7 +472,7 @@ internal object NativeImageImportProbe {
                         val undo = UndoManager.getInstance(project)
                         check(undo.isUndoAvailable(owned))
                         undo.undo(owned)
-                        editor.caretModel.removeSelection()
+                        editor.selectionModel.removeSelection()
                         editor.caretModel.moveToOffset(before.length)
                         check(document.text == before && document.modificationStamp == stamp) {
                             "intervening Undo did not restore the original text and restorable stamp"
