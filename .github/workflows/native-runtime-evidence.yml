@@ -1409,9 +1409,6 @@ jobs:
               raise SystemExit(f"unexpected evidence schema: {evidence.get('schemaVersion')}")
           if evidence.get('selectedSurface') != 'PLATFORM_TEXT_EDITOR_NATIVE_IMAGE_IMPORT':
               raise SystemExit(f"unexpected selected surface: {evidence.get('selectedSurface')}")
-          if evidence.get('verdict') != 'PASS':
-              raise SystemExit(f"native image import verdict is not PASS: {evidence.get('verdict')}")
-
           required = {
               'jcef-plugin-absent-import-path',
               'authoritative-saved-local-document',
@@ -1442,17 +1439,19 @@ jobs:
           if failed:
               details = {case_id: by_id[case_id].get('detail') for case_id in failed}
               raise SystemExit(f'native image import required cases failed: {details}')
+          if evidence.get('verdict') != 'PASS':
+              raise SystemExit(f"native image import verdict is not PASS: {evidence.get('verdict')}")
 
           required_markers = {
               'jcef-plugin-absent-import-path': ('jcefClassPresent=false', 'jcefSupported=false'),
               'chooser-single-multi-raster-matrix-and-order': ('chooserSingle=true', 'chooserMulti=4', 'formats=PNG,JPEG,GIF,BMP', 'lexicalOutsideRegion=true'),
               'contained-link-and-unrepresentable-copy': ('containedLinked=true', 'copiedWhenDecoderRejects=true', 'finalTargetRoundTrip=true'),
               'collision-no-overwrite': ('overwrite=false', 'preexistingBytesStable=true'),
-              'clipboard-file-and-image-transferables': ('activeFileTransferable=true', 'activeImageTransferable=true', 'plainTextAuthority=false'),
+              'clipboard-file-and-image-transferables': ('activeFileTransferable=true', 'activeImageTransferable=true', 'plainTextAuthority=false', 'sameDocumentOtherEditorDelegates=true', 'editorPasteAction=true', 'multicaretCreatesNothing=true', 'selectionReplaced=true', 'collisionNoOverwrite=true', 'rasterEofPaste=true', 'clipboardUndoRedoPreservesAsset=true', 'savedSourceAndPngPixelsVerified=true', 'plainEditorReopenedExact=true', 'commandBoundaryDeferred=true', 'clipboardSnapshotPreserved=true', 'staleCaretRejected=true', 'staleSourceRejected=true', 'staleOwnerRejected=true', 'staleClipboardFileRejected=true', 'queuedStalePasteRejected=true', 'priorUndoPreserved=true', 'editUndoRejected=true', 'guardedSelectionRejected=true', 'guardedInsertionRejected=true', 'guardAddedBeforeCommitRejected=true', 'guardedBoundaryPreserved=true', 'queuedReadOnlyRejected=true'),
               'file-drop-platform-caret-position': ('insertedAtResolvedCaret=true',),
               'validation-failures-source-stable': ('unsupported=true', 'mismatch=true', 'oversize=true', 'dimensionBomb=true', 'pixelBomb=true', 'filesCreated=0'),
               'context-rejections-and-multicaret': ('readOnlyRejected=true', 'unsavedRejected=true', 'nonLocalRejected=true', 'multicaretRejected=true'),
-              'vfs-and-source-failure-rollback': ('vfsWriteFailureRolledBack=true', 'sourceCommandFailureRolledBack=true', 'partialAssets=false'),
+              'vfs-and-source-failure-rollback': ('vfsWriteFailureRolledBack=true', 'sourceCommandFailureRolledBack=true', 'partialAssets=false', 'guardedSourceRollback=true'),
               'rollback-failure-orphan-diagnostic': ('safeOrphan=assets/orphan.png', 'inconsistencySilent=false'),
               'undo-redo-assets-persist': ('undoMarkdownOnly=true', 'assetPersists=true', 'recopy=false'),
               'reopen-rename-and-host-presentation-feed': ('reopenSourceExact=true', 'hostProjectionTarget=true', 'resolverSuccess=true'),
@@ -1563,10 +1562,12 @@ jobs:
             build/runtime-package/manifest.json
             build/runtime-package/installed-manifest.txt
             build/native-image-import-probe/evidence.json
+            build/native-image-import-probe/evidence.json.progress.log
             build/native-image-import-probe/gesture-hardening.json
             build/native-image-import-probe/destination-race.json
             build/native-image-import-probe/transaction-hardening.json
             .intellijPlatform/sandbox/**/idea.log
+            .intellijPlatform/sandbox/MarkFlow/IU-*/log_runIdeForNoJcefNativeEditingProbe/bg-wa/thread-dump-*.txt
             ${{ runner.temp }}/markflow-native-image-import-xvfb.log
           if-no-files-found: warn
 

@@ -5,12 +5,19 @@ import com.algorist.markflow.trust.NativeLocalImageFailureCode
 import com.algorist.markflow.trust.NativeLocalImageResolver
 import com.algorist.markflow.trust.NativeLocalImageResult
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.ModalityState
+import com.intellij.openapi.command.CommandProcessor
 import com.intellij.openapi.command.WriteCommandAction
+import com.intellij.openapi.editor.Document
 import com.intellij.openapi.editor.Editor
+import com.intellij.openapi.editor.ReadOnlyFragmentModificationException
 import com.intellij.openapi.editor.event.DocumentEvent
 import com.intellij.openapi.editor.event.DocumentListener
+import com.intellij.openapi.editor.ex.DocumentEx
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.progress.ProcessCanceledException
+import com.intellij.openapi.project.Project
+import com.intellij.openapi.util.Condition
 import com.intellij.openapi.util.TextRange
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VFileProperty
@@ -20,10 +27,14 @@ import java.awt.Image
 import java.awt.image.BufferedImage
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
+import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.FileTime
 import java.util.Locale
 import javax.imageio.ImageIO
 
@@ -94,8 +105,93 @@ internal object NativeImageImportService {
         inputs: List<NativeImageImportInput>,
         insertionOffsetOverride: Int? = null,
         hooks: NativeImageImportTestHooks = NativeImageImportTestHooks.NONE,
+    ): NativeImageImportResult = importInternal(editor, inputs, insertionOffsetOverride, hooks, null)
+
+    /**
+     * Registered EditorPaste may already own a document command. Capture the exact active
+     * input and editor intent now, but do not create VFS assets within that enclosing command.
+     * The subsequent normal source command must be the only editor-undoable change.
+     */
+    fun importClipboard(
+        editor: Editor,
+        inputs: List<NativeImageImportInput>,
+        onResult: (NativeImageImportResult) -> Unit,
+    ) {
+        val application = ApplicationManager.getApplication()
+        application.assertIsDispatchThread()
+        if (inputs.isEmpty()) {
+            onResult(failure(NativeImageImportFailureCode.INVALID_SOURCE, "No image was supplied."))
+            return
+        }
+        val target = ClipboardTarget.capture(editor)
+        if (target == null) {
+            onResult(failure(NativeImageImportFailureCode.INVALID_DOCUMENT_CONTEXT, "The image paste target is no longer available."))
+            return
+        }
+        if (hasGuardedRange(target.document, target.selectionStart, target.selectionEnd)) {
+            onResult(failure(NativeImageImportFailureCode.READ_ONLY, "The image paste range is read-only."))
+            return
+        }
+        val captured = ArrayList<NativeImageImportInput>(inputs.size)
+        for (input in inputs) {
+            when (input) {
+                is NativeImageImportInput.LocalFile -> {
+                    val identity = ClipboardFileIdentity.capture(input.path)
+                    if (identity == null) {
+                        onResult(failure(NativeImageImportFailureCode.INVALID_SOURCE, "The clipboard image file is no longer available."))
+                        return
+                    }
+                    captured += CapturedClipboardFile(identity)
+                }
+                is NativeImageImportInput.ClipboardImage -> {
+                    val preparation = try {
+                        prepareClipboardImage(input.image)
+                    } catch (_: IOException) {
+                        Preparation.Failure(failure(NativeImageImportFailureCode.UNSUPPORTED_MEDIA, "The clipboard image could not be encoded."))
+                    }
+                    when (preparation) {
+                        is Preparation.Success -> captured += CapturedClipboardImage(preparation.input)
+                        is Preparation.Failure -> {
+                            onResult(preparation.result)
+                            return
+                        }
+                    }
+                }
+                is CapturedClipboardFile,
+                is CapturedClipboardImage -> error("Clipboard capture must start with the active transferable input")
+            }
+        }
+        val perform = Runnable {
+            if (editor.isDisposed || target.project.isDisposed) return@Runnable
+            onResult(importInternal(editor, captured, null, NativeImageImportTestHooks.NONE, target))
+        }
+        if (CommandProcessor.getInstance().currentCommand != null) {
+            application.invokeLater(
+                perform,
+                ModalityState.current(),
+                Condition<Any?> { editor.isDisposed || target.project.isDisposed },
+            )
+        } else {
+            perform.run()
+        }
+    }
+
+    private fun importInternal(
+        editor: Editor,
+        inputs: List<NativeImageImportInput>,
+        insertionOffsetOverride: Int?,
+        hooks: NativeImageImportTestHooks,
+        clipboardTarget: ClipboardTarget?,
     ): NativeImageImportResult {
         ApplicationManager.getApplication().assertIsDispatchThread()
+        if (clipboardTarget != null) {
+            if (!clipboardTarget.matches(editor)) {
+                return failure(NativeImageImportFailureCode.SOURCE_CHANGED, "The editor or selection changed before the image paste could start.")
+            }
+            if (CommandProcessor.getInstance().currentCommand != null) {
+                return failure(NativeImageImportFailureCode.SOURCE_EDIT_FAILED, "Another editor command is active. Paste the image again.")
+            }
+        }
         if (inputs.isEmpty()) {
             return failure(NativeImageImportFailureCode.INVALID_SOURCE, "No image was supplied.")
         }
@@ -158,6 +254,9 @@ internal object NativeImageImportService {
         if (insertionStart !in 0..document.textLength || insertionEnd !in insertionStart..document.textLength) {
             return failure(NativeImageImportFailureCode.INVALID_DOCUMENT_CONTEXT, "The insertion position is no longer valid.")
         }
+        if (hasGuardedRange(document, insertionStart, insertionEnd)) {
+            return failure(NativeImageImportFailureCode.READ_ONLY, "The image insertion range is read-only.")
+        }
         val sourceIdentity = SourceIdentity(
             documentFile = documentFile,
             documentRoot = root,
@@ -185,6 +284,8 @@ internal object NativeImageImportService {
             val prepared = when (input) {
                 is NativeImageImportInput.LocalFile -> prepareLocalFile(documentPath, root, input.path)
                 is NativeImageImportInput.ClipboardImage -> prepareClipboardImage(input.image)
+                is CapturedClipboardFile -> prepareLocalFile(documentPath, root, input.identity.path, input.identity)
+                is CapturedClipboardImage -> Preparation.Success(input.prepared)
             }
             if (prepared is Preparation.Failure) return prepared.result
             preparedInputs += (prepared as Preparation.Success).input
@@ -208,6 +309,15 @@ internal object NativeImageImportService {
         var createdAssetsDirectory: VirtualFile? = null
         try {
             ApplicationManager.getApplication().runWriteAction {
+                if (hasGuardedRange(document, insertionStart, insertionEnd)) throw GuardedImportTargetException()
+                if (clipboardTarget != null &&
+                    (!clipboardTarget.matches(editor) || CommandProcessor.getInstance().currentCommand != null)
+                ) {
+                    throw IOException("clipboard target or command changed before asset creation")
+                }
+                if (plans.any { plan -> (plan.input as? PreparedInput.File)?.clipboardIdentity?.matches() == false }) {
+                    throw IOException("clipboard file identity changed before asset creation")
+                }
                 val assetsState = if (plans.any { it.copyRequired }) {
                     ensureAssetsDirectory(parentFile)
                 } else {
@@ -228,6 +338,9 @@ internal object NativeImageImportService {
                     hooks.beforeAssetContentWrite(plan.target)
                     when (val prepared = plan.input) {
                         is PreparedInput.File -> {
+                            if (prepared.clipboardIdentity?.matches() == false) {
+                                throw IOException("clipboard file identity changed before copy")
+                            }
                             val source = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(prepared.realPath)
                                 ?: throw IOException("authorized source disappeared")
                             if (
@@ -237,9 +350,15 @@ internal object NativeImageImportService {
                                 throw IOException("authorized source is no longer a safe local regular file")
                             }
                             val sourceReal = runCatching { source.toNioPath().toRealPath() }.getOrNull()
-                            if (sourceReal != prepared.realPath) throw IOException("authorized source identity changed")
+                            if (sourceReal != prepared.realPath || prepared.clipboardIdentity?.matches() == false) {
+                                throw IOException("authorized source identity changed")
+                            }
                             source.inputStream.use { input ->
-                                child.getOutputStream(this).use { output -> input.copyTo(output) }
+                                child.getOutputStream(this).use { output ->
+                                    val identity = prepared.clipboardIdentity
+                                    if (identity == null) input.copyTo(output)
+                                    else copyCapturedClipboardFile(input, output, identity)
+                                }
                             }
                         }
                         is PreparedInput.PngBytes -> {
@@ -258,10 +377,14 @@ internal object NativeImageImportService {
                 )
             }
             throw cancelled
-        } catch (_: Exception) {
+        } catch (cause: Exception) {
             val rollback = rollbackCreated(created, createdAssetsDirectory, hooks)
             return if (rollback.isEmpty()) {
-                failure(NativeImageImportFailureCode.COPY_FAILED, "The image file could not be copied into the document assets directory.")
+                if (cause is GuardedImportTargetException) {
+                    failure(NativeImageImportFailureCode.READ_ONLY, "The image insertion range became read-only.")
+                } else {
+                    failure(NativeImageImportFailureCode.COPY_FAILED, "The image file could not be copied into the document assets directory.")
+                }
             } else {
                 NativeImageImportResult.Failure(
                     NativeImageImportFailureCode.ROLLBACK_FAILED,
@@ -275,7 +398,9 @@ internal object NativeImageImportService {
         // assets continue through #147's full real-path containment resolver.
         val createdByTarget = created.associateBy { it.relativeTarget }
         for (plan in plans) {
-            val validation = if (plan.copyRequired) {
+            val validation = if ((plan.input as? PreparedInput.File)?.clipboardIdentity?.matches() == false) {
+                NativeLocalImageResult.Failure(NativeLocalImageFailureCode.NOT_FOUND)
+            } else if (plan.copyRequired) {
                 val file = createdByTarget[plan.target]?.file
                 if (file == null) NativeLocalImageResult.Failure(NativeLocalImageFailureCode.NOT_FOUND)
                 else NativeLocalImageResolver.validateVirtualFile(file)
@@ -300,7 +425,7 @@ internal object NativeImageImportService {
         }
 
         hooks.afterAssetsCreated()
-        if (!sourceIdentity.matches(editor)) {
+        if (!sourceIdentity.matches(editor) || clipboardTarget?.matches(editor) == false) {
             val rollback = rollbackCreated(created, createdAssetsDirectory, hooks)
             return if (rollback.isEmpty()) {
                 failure(
@@ -333,12 +458,30 @@ internal object NativeImageImportService {
         document.addDocumentListener(sourceObserver)
         try {
             try {
+                check(clipboardTarget == null || CommandProcessor.getInstance().currentCommand == null) {
+                    "clipboard command boundary changed before source edit"
+                }
                 WriteCommandAction.writeCommandAction(project)
                     .withName(COMMAND_NAME)
                     .run<RuntimeException> {
-                        hooks.beforeSourceEdit()
-                        check(sourceIdentity.matches(editor)) { "source identity changed before image import command" }
-                        document.replaceString(sourceIdentity.startOffset, sourceIdentity.endOffset, payload)
+                        // PasteHandler's own guarded checking ends when its provider returns.
+                        // Restore the maintained, nestable check for our actual source command.
+                        document.startGuardedBlockChecking()
+                        try {
+                            hooks.beforeSourceEdit()
+                            check(sourceIdentity.matches(editor) && clipboardTarget?.matches(editor) != false) {
+                                "source identity changed before image import command"
+                            }
+                            check(plans.none { plan -> (plan.input as? PreparedInput.File)?.clipboardIdentity?.matches() == false }) {
+                                "clipboard file identity changed before image import command"
+                            }
+                            if (hasGuardedRange(document, sourceIdentity.startOffset, sourceIdentity.endOffset)) {
+                                throw GuardedImportTargetException()
+                            }
+                            document.replaceString(sourceIdentity.startOffset, sourceIdentity.endOffset, payload)
+                        } finally {
+                            document.stopGuardedBlockChecking()
+                        }
                     }
                 hooks.afterSourceCommit()
             } catch (cancelled: ProcessCanceledException) {
@@ -353,16 +496,20 @@ internal object NativeImageImportService {
                     }
                 }
                 throw cancelled
-            } catch (failure: Exception) {
+            } catch (cause: Exception) {
                 if (sourceChangeObserved) {
-                    throw failure
+                    throw cause
                 }
                 val rollback = rollbackCreated(created, createdAssetsDirectory, hooks)
                 return if (rollback.isEmpty()) {
-                    failure(
-                        NativeImageImportFailureCode.SOURCE_EDIT_FAILED,
-                        "The image files were prepared, but the Markdown reference could not be inserted.",
-                    )
+                    if (cause is GuardedImportTargetException || cause is ReadOnlyFragmentModificationException) {
+                        failure(NativeImageImportFailureCode.READ_ONLY, "The image insertion range became read-only.")
+                    } else {
+                        failure(
+                            NativeImageImportFailureCode.SOURCE_EDIT_FAILED,
+                            "The image files were prepared, but the Markdown reference could not be inserted.",
+                        )
+                    }
                 } else {
                     NativeImageImportResult.Failure(
                         NativeImageImportFailureCode.ROLLBACK_FAILED,
@@ -390,7 +537,15 @@ internal object NativeImageImportService {
         )
     }
 
-    private fun prepareLocalFile(documentPath: Path, root: Path, suppliedPath: Path): Preparation {
+    private fun prepareLocalFile(
+        documentPath: Path,
+        root: Path,
+        suppliedPath: Path,
+        clipboardIdentity: ClipboardFileIdentity? = null,
+    ): Preparation {
+        if (clipboardIdentity?.matches() == false) {
+            return Preparation.Failure(failure(NativeImageImportFailureCode.INVALID_SOURCE, "The clipboard image file changed before import."))
+        }
         val absolute = try {
             suppliedPath.toAbsolutePath().normalize()
         } catch (_: Exception) {
@@ -407,6 +562,9 @@ internal object NativeImageImportService {
             return Preparation.Failure(failure(NativeImageImportFailureCode.INVALID_SOURCE, "The selected image is no longer available."))
         } catch (_: SecurityException) {
             return Preparation.Failure(failure(NativeImageImportFailureCode.INVALID_SOURCE, "The selected image cannot be accessed."))
+        }
+        if (clipboardIdentity != null && real != clipboardIdentity.realPath) {
+            return Preparation.Failure(failure(NativeImageImportFailureCode.INVALID_SOURCE, "The clipboard image file identity changed."))
         }
         val validated = NativeLocalImageResolver.validateLocalFile(real)
         if (validated is NativeLocalImageResult.Failure) {
@@ -431,6 +589,7 @@ internal object NativeImageImportService {
                 originalName = originalName,
                 altText = alt,
                 containedTarget = containedTarget,
+                clipboardIdentity = clipboardIdentity,
             ),
         )
     }
@@ -568,6 +727,33 @@ internal object NativeImageImportService {
         return orphaned.distinct()
     }
 
+    private fun hasGuardedRange(document: Document, start: Int, end: Int): Boolean =
+        if (start == end) document.getOffsetGuard(start) != null else document.getRangeGuard(start, end) != null
+
+    private class GuardedImportTargetException : RuntimeException("The image insertion range is read-only.")
+
+    /**
+     * A clipboard file list grants a path, not immutable file contents. The selected identity is
+     * checked before and after reading, and the stream cannot exceed its captured bounded length.
+     */
+    @Throws(IOException::class)
+    private fun copyCapturedClipboardFile(input: InputStream, output: OutputStream, identity: ClipboardFileIdentity) {
+        var remaining = identity.size
+        if (remaining !in 1L..NativeLocalImageResolver.MAX_FILE_BYTES) {
+            throw IOException("clipboard file size is outside the import limit")
+        }
+        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+        while (remaining > 0) {
+            val count = input.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
+            if (count <= 0) throw IOException("clipboard file became shorter")
+            output.write(buffer, 0, count)
+            remaining -= count.toLong()
+        }
+        if (input.read() != -1 || !identity.matches()) {
+            throw IOException("clipboard file changed while copying")
+        }
+    }
+
     private fun mapRasterFailure(code: NativeLocalImageFailureCode): NativeImageImportResult.Failure = when (code) {
         NativeLocalImageFailureCode.FILE_TOO_LARGE ->
             failure(NativeImageImportFailureCode.FILE_TOO_LARGE, "The selected image is larger than 64 MiB.")
@@ -581,6 +767,100 @@ internal object NativeImageImportService {
 
     private fun failure(code: NativeImageImportFailureCode, message: String) =
         NativeImageImportResult.Failure(code, message)
+
+    /** Private, validated snapshot of the active raster before a deferred clipboard import. */
+    private class CapturedClipboardImage(val prepared: PreparedInput) : NativeImageImportInput
+
+    private data class CapturedClipboardFile(val identity: ClipboardFileIdentity) : NativeImageImportInput
+
+    /** Recheck the chosen local file rather than read a different entry now at the same path. */
+    private data class ClipboardFileIdentity(
+        val path: Path,
+        val realPath: Path,
+        val fileKey: Any?,
+        val size: Long,
+        val modified: FileTime,
+        val created: FileTime,
+    ) {
+        fun matches(): Boolean = capture(path) == this
+
+        companion object {
+            fun capture(path: Path): ClipboardFileIdentity? {
+                return try {
+                    val absolute = path.toAbsolutePath().normalize()
+                    val real = absolute.toRealPath()
+                    val attributes = Files.readAttributes(absolute, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+                    val realAttributes = Files.readAttributes(real, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+                    if (
+                        !attributes.isRegularFile || !realAttributes.isRegularFile ||
+                        attributes.fileKey() != realAttributes.fileKey() ||
+                        attributes.size() != realAttributes.size() ||
+                        attributes.lastModifiedTime() != realAttributes.lastModifiedTime() ||
+                        attributes.creationTime() != realAttributes.creationTime()
+                    ) {
+                        null
+                    } else {
+                        ClipboardFileIdentity(
+                            path, real, attributes.fileKey(), attributes.size(),
+                            attributes.lastModifiedTime(), attributes.creationTime(),
+                        )
+                    }
+                } catch (_: IOException) {
+                    null
+                } catch (_: SecurityException) {
+                    null
+                }
+            }
+        }
+    }
+
+    /** An owned paste may complete only at its original editor, document and caret intent. */
+    private data class ClipboardTarget(
+        val project: Project,
+        val document: DocumentEx,
+        val file: VirtualFile,
+        val documentRoot: Path,
+        val stamp: Long,
+        val modificationSequence: Int,
+        val caretOffset: Int,
+        val selectionStart: Int,
+        val selectionEnd: Int,
+    ) {
+        fun matches(editor: Editor): Boolean {
+            if (!NativeImagePasteOwner.owns(editor) || project.isDisposed || editor.project !== project ||
+                editor.document !== document || document.modificationStamp != stamp ||
+                document.modificationSequence != modificationSequence ||
+                editor.isViewer || editor.isColumnMode || editor.caretModel.caretCount != 1 ||
+                !document.isWritable || !file.isValid || !file.isWritable ||
+                !file.isInLocalFileSystem || !MarkFlowFileSupport.isMarkFlowTarget(file) ||
+                FileDocumentManager.getInstance().getFile(document) !== file
+            ) return false
+            val parent = file.parent ?: return false
+            if (!parent.isValid || !parent.isWritable || !parent.isInLocalFileSystem) return false
+            val root = runCatching { parent.toNioPath().toRealPath() }.getOrNull() ?: return false
+            if (root != documentRoot) return false
+            val caret = editor.caretModel.currentCaret
+            return caret.offset == caretOffset && caret.selectionStart == selectionStart && caret.selectionEnd == selectionEnd
+        }
+
+        companion object {
+            fun capture(editor: Editor): ClipboardTarget? {
+                if (!NativeImagePasteOwner.owns(editor) || editor.isViewer || editor.isColumnMode ||
+                    editor.caretModel.caretCount != 1
+                ) return null
+                val project = editor.project ?: return null
+                val document = editor.document as? DocumentEx ?: return null
+                val file = FileDocumentManager.getInstance().getFile(document) ?: return null
+                val parent = file.parent ?: return null
+                val root = runCatching { parent.toNioPath().toRealPath() }.getOrNull() ?: return null
+                val caret = editor.caretModel.currentCaret
+                return ClipboardTarget(
+                    project, document, file, root, document.modificationStamp, document.modificationSequence,
+                    caret.offset, caret.selectionStart, caret.selectionEnd,
+                ).takeIf { it.matches(editor) }
+            }
+        }
+    }
 
     private sealed interface Preparation {
         data class Success(val input: PreparedInput) : Preparation
@@ -597,6 +877,7 @@ internal object NativeImageImportService {
             override val originalName: String,
             override val altText: String,
             override val containedTarget: String?,
+            val clipboardIdentity: ClipboardFileIdentity? = null,
         ) : PreparedInput
 
         class PngBytes(
