@@ -1560,10 +1560,12 @@ jobs:
             build/runtime-package/manifest.json
             build/runtime-package/installed-manifest.txt
             build/native-image-import-probe/evidence.json
+            build/native-image-import-probe/evidence.json.progress.log
             build/native-image-import-probe/gesture-hardening.json
             build/native-image-import-probe/destination-race.json
             build/native-image-import-probe/transaction-hardening.json
             .intellijPlatform/sandbox/**/idea.log
+            .intellijPlatform/sandbox/MarkFlow/IU-*/log_runIdeForNoJcefNativeEditingProbe/bg-wa/thread-dump-*.txt
             ${{ runner.temp }}/markflow-native-image-import-xvfb.log
           if-no-files-found: warn
 

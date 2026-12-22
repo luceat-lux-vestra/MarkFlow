@@ -47,6 +47,8 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
+import java.nio.file.StandardOpenOption
+import java.time.Instant
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.CRC32
 import javax.imageio.ImageIO
@@ -76,9 +78,11 @@ internal object NativeImageImportProbe {
         private val cases = mutableListOf<CaseResult>()
         private val roots = mutableListOf<Path>()
         private val baselineEditors = EditorFactory.getInstance().allEditors.size
+        private val progressOutput = output.resolveSibling("${output.fileName}.progress.log")
 
         suspend fun run() {
             ApplicationManager.getApplication().assertIsDispatchThread()
+            milestone("probe START", reset = true)
             try {
                 case("jcef-plugin-absent-import-path") {
                     val state = OptionalJcefProbeSupport.read()
@@ -231,7 +235,7 @@ internal object NativeImageImportProbe {
                         "owned file-list provider did not accept the payload"
                     }
                     editor.caretModel.moveToOffset(fixture.document.textLength)
-                    executeEditorPaste(fixture, editor, transferable)
+                    executeEditorPaste("owned-file-list", fixture, editor, transferable)
                     check(fixture.document.text.endsWith(
                         "![clip-a](assets/clip-a.png)\n![clip-b](assets/clip-b.jpg)",
                     )) { "owned EditorPaste did not insert the ordered file-list references" }
@@ -258,7 +262,7 @@ internal object NativeImageImportProbe {
                         "direct unowned provider call changed source or created MarkFlow assets"
                     }
                     regular.caretModel.moveToOffset(fixture.document.textLength)
-                    executeEditorPaste(fixture, regular, transferable)
+                    executeEditorPaste("bundled-raster", fixture, regular, transferable)
                     check(fixture.document.text == before + "![img.png](img.png)") {
                         "bundled EditorPaste did not insert its own sibling PNG reference"
                     }
@@ -303,7 +307,7 @@ internal object NativeImageImportProbe {
                     val insert = before.indexOf("REPLACE")
                     editor.selectionModel.setSelection(insert, insert + "REPLACE".length)
                     check(provider.isPasteEnabled(context)) { "single-caret owned raster provider disabled" }
-                    executeEditorPaste(fixture, editor, transferable)
+                    executeEditorPaste("owned-raster-selection", fixture, editor, transferable)
                     val afterFirstPaste = "before\n![image](assets/image.png)\nafter\n\n"
                     check(fixture.document.text == afterFirstPaste) { "owned EditorPaste did not replace the exact selection" }
                     val firstAsset = checkNotNull(fixture.file.parent.findChild("assets")?.findChild("image.png")) {
@@ -311,10 +315,14 @@ internal object NativeImageImportProbe {
                     }
                     val undo = UndoManager.getInstance(project)
                     check(undo.isUndoAvailable(owned)) { "owned clipboard command has no editor undo" }
+                    milestone("owned-raster-selection Undo START")
                     undo.undo(owned)
+                    milestone("owned-raster-selection Undo END")
                     check(fixture.document.text == before && firstAsset.isValid) { "owned clipboard undo changed the asset or wrong source" }
                     check(undo.isRedoAvailable(owned)) { "owned clipboard command has no editor redo" }
+                    milestone("owned-raster-selection Redo START")
                     undo.redo(owned)
+                    milestone("owned-raster-selection Redo END")
                     check(fixture.document.text == afterFirstPaste && firstAsset.isValid) { "owned clipboard redo changed the asset or wrong source" }
                     check(firstAsset.parent.children.map { it.name } == listOf("image.png")) { "owned clipboard redo recopied the asset" }
 
@@ -322,7 +330,7 @@ internal object NativeImageImportProbe {
                     secondImage.setRGB(1, 2, pixel xor 0x00FFFFFF)
                     editor.selectionModel.removeSelection()
                     editor.caretModel.moveToOffset(fixture.document.textLength)
-                    executeEditorPaste(fixture, editor, ImageTransferable(secondImage))
+                    executeEditorPaste("owned-raster-eof", fixture, editor, ImageTransferable(secondImage))
                     check(fixture.document.text == expectedAfterSave.dropLast(1)) {
                         "EOF paste must not introduce its own separator"
                     }
@@ -330,7 +338,9 @@ internal object NativeImageImportProbe {
 
                 // Normal Save adds the final separator required by the project EditorConfig.
                 val documentManager = FileDocumentManager.getInstance()
+                milestone("clipboard Save START")
                 documentManager.saveDocument(fixture.document)
+                milestone("clipboard Save END")
                 check(!documentManager.isDocumentUnsaved(fixture.document)) {
                     "clipboard fixture remained dirty after Save"
                 }
@@ -346,6 +356,7 @@ internal object NativeImageImportProbe {
                 }
                 val primaryPath = primary.toNioPath()
                 val secondaryPath = secondary.toNioPath()
+                milestone("clipboard disk verification START")
                 verifyClipboardFilesOnDisk(
                     mapOf(
                         fixture.path to expectedAfterSave.toByteArray(StandardCharsets.UTF_8),
@@ -361,7 +372,10 @@ internal object NativeImageImportProbe {
                         }
                     }
                 }
+                milestone("clipboard disk verification END")
+                milestone("clipboard reopen START")
                 fixture.reopen()
+                milestone("clipboard reopen END")
                 check(fixture.document.text == expectedAfterSave) { "plain editor reopen changed saved clipboard source" }
                 check(NativeLocalImageResolver.resolve(fixture.path, "assets/image.png") is NativeLocalImageResult.Success) {
                     "first saved clipboard PNG is not resolvable"
@@ -421,10 +435,14 @@ internal object NativeImageImportProbe {
             }
         }
 
-        private fun executeEditorPaste(fixture: Fixture, editor: Editor, transferable: Transferable) {
+        private fun executeEditorPaste(label: String, fixture: Fixture, editor: Editor, transferable: Transferable) {
             val clipboard = CopyPasteManager.getInstance()
+            milestone("$label clipboard.setContents START")
             clipboard.setContents(transferable)
+            milestone("$label clipboard.setContents END")
+            milestone("$label clipboard.getContents START")
             val active = checkNotNull(clipboard.getContents()) { "active clipboard is empty after setting the fixture" }
+            milestone("$label clipboard.getContents END")
             when {
                 transferable.isDataFlavorSupported(DataFlavor.javaFileListFlavor) -> {
                     check(active.isDataFlavorSupported(DataFlavor.javaFileListFlavor)) { "active clipboard lost file-list flavor" }
@@ -441,7 +459,9 @@ internal object NativeImageImportProbe {
             // and write boundaries. Do not wrap the raw handler in a synthetic write command.
             val action = ActionManager.getInstance().getAction(IdeActions.ACTION_EDITOR_PASTE) as? EditorAction
                 ?: error("registered EditorPaste action is unavailable or is not an EditorAction")
+            milestone("$label EditorPaste START")
             action.actionPerformed(editor, pasteContext(fixture, editor, active))
+            milestone("$label EditorPaste END")
         }
 
         private suspend fun fileDropCase(): String {
@@ -660,11 +680,15 @@ internal object NativeImageImportProbe {
                     ?: error("imported VFS asset missing")
                 val undo = UndoManager.getInstance(project)
                 check(undo.isUndoAvailable(fixture.fileEditor))
+                milestone("direct-import Undo START")
                 undo.undo(fixture.fileEditor)
+                milestone("direct-import Undo END")
                 check(fixture.document.text == before)
                 check(asset.isValid) { "editor undo deleted imported asset" }
                 check(undo.isRedoAvailable(fixture.fileEditor))
+                milestone("direct-import Redo START")
                 undo.redo(fixture.fileEditor)
+                milestone("direct-import Redo END")
                 check(fixture.document.text == after)
                 check(asset.isValid)
                 check(fixture.file.parent.findChild("assets")?.findChild("undo-2.png") == null) { "redo recopied asset" }
@@ -814,7 +838,25 @@ internal object NativeImageImportProbe {
             output.writeInt(crc.value.toInt())
         }
 
+        // Fixed scenario labels only: no source text, clipboard values, file paths or credentials.
+        // A separately closed write per milestone preserves the last completed boundary even
+        // when the IDE is terminated before finish() can produce the authoritative evidence.
+        private fun milestone(label: String, reset: Boolean = false) {
+            val line = "${Instant.now()} native-image-import $label\n"
+            System.out.print(line)
+            System.out.flush()
+            try {
+                progressOutput.parent?.let(Files::createDirectories)
+                val mode = if (reset) StandardOpenOption.TRUNCATE_EXISTING else StandardOpenOption.APPEND
+                Files.writeString(progressOutput, line, StandardCharsets.UTF_8, StandardOpenOption.CREATE, mode)
+            } catch (failure: IOException) {
+                System.err.println("native-image-import milestone write failed: ${failure.javaClass.simpleName}")
+                System.err.flush()
+            }
+        }
+
         private suspend fun case(id: String, block: suspend () -> String) {
+            milestone("case $id START")
             val result = try {
                 CaseResult(id, "PASS", block())
             } catch (failure: Throwable) {
@@ -823,9 +865,11 @@ internal object NativeImageImportProbe {
                 CaseResult(id, "FAIL", "${failure.javaClass.simpleName}: ${failure.message ?: "no message"}$location")
             }
             cases += result
+            milestone("case $id END ${result.outcome}")
         }
 
         private fun finish() {
+            milestone("probe finish START")
             val verdict = if (cases.isNotEmpty() && cases.all { it.outcome == "PASS" }) "PASS" else "FAIL"
             val evidence = Evidence(
                 schemaVersion = 1,
@@ -837,8 +881,10 @@ internal object NativeImageImportProbe {
             try {
                 output.parent?.let(Files::createDirectories)
                 Files.writeString(output, gson.toJson(evidence), StandardCharsets.UTF_8)
+                milestone("probe evidence written")
             } finally {
                 roots.asReversed().forEach { root -> runCatching { root.toFile().deleteRecursively() } }
+                milestone("probe exit START")
                 ApplicationManager.getApplication().exit(true, true, false)
             }
         }
