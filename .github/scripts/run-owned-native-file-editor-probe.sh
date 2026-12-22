@@ -238,6 +238,7 @@ if 'customSyncProtocol=false' not in bidirectional:
 history = str(by_id['history-state-reopen'].get('detail', ''))
 if not all(marker in history for marker in (
     'platformHistoryXml=true', 'caretSelectionRestored=true', 'persistedScroll=true', 'sourceStable=true',
+    'outOfRangeCaretSelectionClamped=true', 'outOfRangeScrollClamped=true',
 )):
     raise SystemExit(f'owned FileEditor persistent history evidence incomplete: {history}')
 derived = str(by_id['lazy-derived-runtime-boundary'].get('detail', ''))

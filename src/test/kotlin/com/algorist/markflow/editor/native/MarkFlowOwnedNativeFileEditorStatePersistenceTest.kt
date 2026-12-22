@@ -41,17 +41,38 @@ class MarkFlowOwnedNativeFileEditorStatePersistenceTest {
     }
 
     @Test
-    fun writesStateWithoutSelectionAndIgnoresForeignOrMalformedState() {
+    fun writesStateWithoutSelectionAndIgnoresForeignState() {
         val expected = MarkFlowOwnedNativeFileEditorState(8, -1, -1, 200, 2)
         val writer: FileEditorProvider = MarkFlowOwnedNativeFileEditorProvider()
         val target = Element("state")
         writer.writeState(expected, project, target)
         writer.writeState(FileEditorState.INSTANCE, project, target)
-        writer.writeState(expected.copy(selectionStart = 0), project, target)
 
         val reader: FileEditorProvider = MarkFlowOwnedNativeFileEditorProvider()
         val parsed = JDOMUtil.load(JDOMUtil.writeElement(target))
         assertEquals(expected, reader.readState(parsed, project, file))
+    }
+
+    @Test
+    fun invalidOwnedStateClearsOnlyStaleOwnedCoordinatesFromReusedTarget() {
+        val previous = MarkFlowOwnedNativeFileEditorState(8, -1, -1, 200, 2)
+        val writer: FileEditorProvider = MarkFlowOwnedNativeFileEditorProvider()
+        val target = Element("state")
+            .setAttribute("ide-owned", "preserve")
+            .addContent(Element("other-provider-data"))
+        writer.writeState(previous, project, target)
+        assertEquals(previous, writer.readState(target, project, file))
+
+        writer.writeState(previous.copy(selectionStart = 0), project, target)
+        val parsed = JDOMUtil.load(JDOMUtil.writeElement(target))
+        val reader: FileEditorProvider = MarkFlowOwnedNativeFileEditorProvider()
+        assertSame(FileEditorState.INSTANCE, reader.readState(parsed, project, file))
+        assertEquals("preserve", parsed.getAttributeValue("ide-owned"))
+        assertEquals(listOf("other-provider-data"), parsed.children.map { it.name })
+
+        val current = previous.copy(caretOffset = 3)
+        writer.writeState(current, project, parsed)
+        assertEquals(current, reader.readState(parsed, project, file))
     }
 
     @Test

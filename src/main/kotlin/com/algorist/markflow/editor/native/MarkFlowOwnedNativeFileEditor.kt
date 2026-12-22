@@ -44,6 +44,8 @@ class MarkFlowOwnedNativeFileEditorProvider : FileEditorProvider, DumbAware {
 
     override fun writeState(state: FileEditorState, project: Project, targetElement: Element) {
         val owned = state as? MarkFlowOwnedNativeFileEditorState ?: return
+        // A reused target must not retain old owned coordinates when the current owned state is invalid.
+        targetElement.removeChildren(STATE_ELEMENT)
         if (!owned.hasValidCoordinates()) return
         val child = Element(STATE_ELEMENT)
             .setAttribute("version", STATE_VERSION)
@@ -52,7 +54,6 @@ class MarkFlowOwnedNativeFileEditorProvider : FileEditorProvider, DumbAware {
             .setAttribute("selection-end", owned.selectionEnd.toString())
             .setAttribute("vertical-scroll-offset", owned.verticalScrollOffset.toString())
             .setAttribute("caret-line", owned.caretLine.toString())
-        targetElement.removeChildren(STATE_ELEMENT)
         targetElement.addContent(child)
     }
 

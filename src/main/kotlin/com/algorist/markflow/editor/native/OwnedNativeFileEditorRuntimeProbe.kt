@@ -525,10 +525,66 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                             "reopened viewport: expected=${expected.verticalScrollOffset} actual=$actualScroll"
                         }
                     }
+                    // A previously longer file can leave valid serialized coordinates beyond
+                    // its current end. Exercise real provider deserialization and setState on
+                    // the already laid-out IDE editor, not an XML-only or mock-editor round trip.
+                    onEdt {
+                        val editor = reopened.editor as EditorEx
+                        val scrollbar = editor.scrollPane.verticalScrollBar
+                        val lastOffset = editor.document.textLength
+                        val currentScrollLimit = scrollbar.maximum - scrollbar.visibleAmount
+                        check(lastOffset > 4 && scrollbar.visibleAmount > 0 && currentScrollLimit > scrollbar.minimum) {
+                            "clamping fixture requires a laid-out editor with scrollable content"
+                        }
+                        val stale = MarkFlowOwnedNativeFileEditorState(
+                            caretOffset = lastOffset + 128,
+                            selectionStart = lastOffset - 4,
+                            selectionEnd = lastOffset + 256,
+                            verticalScrollOffset = currentScrollLimit + 2048,
+                            caretLine = editor.document.lineCount + 32,
+                        )
+                        val provider = checkNotNull(FileEditorProviderManager.getInstance().getProvider(
+                            MarkFlowOwnedNativeFileEditorProvider.EDITOR_TYPE_ID,
+                        ))
+                        fun applyPersistedState(state: MarkFlowOwnedNativeFileEditorState) {
+                            val xml = Element("state")
+                            provider.writeState(state, project, xml)
+                            @Suppress("DEPRECATION")
+                            val restored = provider.readState(JDOMUtil.load(JDOMUtil.writeElement(xml)), project, fixture.file)
+                            check(restored == state)
+                            reopened.setState(restored)
+                        }
+                        fun checkClampedViewport() {
+                            val upper = scrollbar.maximum - scrollbar.visibleAmount
+                            check(stale.verticalScrollOffset > upper) { "saved viewport must exceed current scroll limit" }
+                            check(editor.scrollingModel.verticalScrollOffset == upper && scrollbar.value == upper) {
+                                "clamped viewport: saved=${stale.verticalScrollOffset} upper=$upper " +
+                                    "actual=${editor.scrollingModel.verticalScrollOffset} scrollbar=${scrollbar.value}"
+                            }
+                        }
+                        editor.scrollingModel.disableAnimation()
+                        try {
+                            applyPersistedState(stale)
+                            val caret = editor.caretModel.primaryCaret
+                            check(caret.offset == lastOffset && caret.hasSelection())
+                            check(caret.selectionStart == lastOffset - 4 && caret.selectionEnd == lastOffset)
+                            check(caret.leadSelectionOffset == lastOffset - 4)
+                            checkClampedViewport()
+
+                            applyPersistedState(stale.copy(selectionStart = lastOffset + 64))
+                            check(caret.offset == lastOffset && !caret.hasSelection())
+                            check(caret.selectionStart == lastOffset && caret.selectionEnd == lastOffset)
+                            checkClampedViewport()
+                            check(editor.document.text == source) { "restoring stale state changed Markdown source" }
+                        } finally {
+                            editor.scrollingModel.enableAnimation()
+                        }
+                    }
                     check(Files.readString(fixture.path, StandardCharsets.UTF_8) == source)
                     check(fixture.document.text == source)
                     closeFile(fixture.file)
-                    "platformHistoryXml=true caretSelectionRestored=true persistedScroll=true sourceStable=true"
+                    "platformHistoryXml=true caretSelectionRestored=true persistedScroll=true sourceStable=true " +
+                        "outOfRangeCaretSelectionClamped=true outOfRangeScrollClamped=true"
                 }
 
                 case("provider-selection-persistence-finding") {
