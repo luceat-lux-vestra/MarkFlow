@@ -10,6 +10,7 @@ import java.awt.Color
 import java.awt.Graphics
 import java.awt.Rectangle
 import java.awt.image.BufferedImage
+import java.util.concurrent.TimeUnit
 import javax.swing.JFrame
 
 class NativeTablePresentationControllerTest : BasePlatformTestCase() {
@@ -162,13 +163,18 @@ After
             window.contentPane.add(editor.component, BorderLayout.CENTER)
             window.pack()
             window.isVisible = true
-            PlatformTestUtil.dispatchAllEventsInIdeEventQueue()
+            awaitTableViewport(window, editor, "packed", window.width) { it > 0 }
             assertTrue(editor.contentComponent.isShowing)
             val chrome = NativePresentationLayoutPolicy(editor).tableChrome()
             val frameChrome = (window.width - editor.scrollingModel.visibleArea.width).coerceAtLeast(0)
-            window.setSize(frameChrome + chrome.minimumColumnWidth, window.height)
+            val narrowFrameWidth = frameChrome + chrome.minimumColumnWidth
+            val narrowViewportLimit = chrome.gridWidth(listOf(chrome.minimumColumnWidth, chrome.minimumColumnWidth)) +
+                chrome.viewportInset * 2
+            window.setSize(narrowFrameWidth, window.height)
             window.validate()
-            PlatformTestUtil.dispatchAllEventsInIdeEventQueue()
+            awaitTableViewport(window, editor, "narrow (below $narrowViewportLimit)", narrowFrameWidth) {
+                it in 1 until narrowViewportLimit
+            }
             controller = NativePresentationController(editor = editor, richPresentationEnabled = { true })
             val inlay = editor.inlayModel.getBlockElementsInRange(0, document.textLength)
                 .single { it.renderer is NativeTableInlayRenderer }
@@ -177,9 +183,16 @@ After
             val narrowWidth = inlay.widthInPixels
             assertEquals(chrome.gridWidth(renderer.columnWidths()), narrowWidth)
             val narrowViewport = editor.scrollingModel.visibleArea.width
-            window.setSize(frameChrome + chrome.maximumColumnWidth * 2 + chrome.viewportInset * 2 + 1, window.height)
+            assertTrue(
+                "Table inlay creation must retain the narrow viewport: actual=$narrowViewport, limit=$narrowViewportLimit",
+                narrowViewport in 1 until narrowViewportLimit,
+            )
+            val expandedFrameWidth = frameChrome + chrome.maximumColumnWidth * 2 + chrome.viewportInset * 2 + 1
+            window.setSize(expandedFrameWidth, window.height)
             window.validate()
-            PlatformTestUtil.dispatchAllEventsInIdeEventQueue()
+            awaitTableViewport(window, editor, "expanded (above $narrowViewport)", expandedFrameWidth) {
+                it > narrowViewport
+            }
             assertTrue(editor.scrollingModel.visibleArea.width > narrowViewport)
             assertTrue(inlay.isValid)
             assertTrue(inlay.widthInPixels > narrowWidth)
@@ -208,6 +221,31 @@ After
         }
         assertEquals(source, document.text)
         assertEquals(stamp, document.modificationStamp)
+    }
+
+    // Window peer resize delivery may lag behind a single event-queue drain under Xvfb.
+    // Wait for actual fixture viewport geometry only, never for a renderer/inlay assertion.
+    private fun awaitTableViewport(
+        window: JFrame,
+        editor: EditorImpl,
+        stage: String,
+        requestedFrameWidth: Int,
+        acceptsWidth: (Int) -> Boolean,
+    ) {
+        fun geometry(): String =
+            "Table viewport $stage: requestedFrame=$requestedFrameWidth, actualFrame=${window.width}, " +
+                "contentPane=${window.contentPane.width}, editor=${editor.component.width}, " +
+                "visibleArea=${editor.scrollingModel.visibleArea.width}, showing=${editor.contentComponent.isShowing}"
+
+        fun isReady(): Boolean =
+            editor.contentComponent.isShowing && acceptsWidth(editor.scrollingModel.visibleArea.width)
+
+        PlatformTestUtil.waitWithEventsDispatching({ geometry() }, { isReady() }, 5)
+        // Preserve the normal event drain after resize before checking the production inlays.
+        val drained = PlatformTestUtil.dispatchAllEventsInIdeEventQueue(System.nanoTime() + TimeUnit.SECONDS.toNanos(5))
+        assertTrue("Table viewport event drain timed out: ${geometry()}", drained)
+        assertTrue(geometry(), isReady())
+        println(geometry())
     }
 
     fun testTableRendererPaintedInclusiveEdgesSurviveAllocatedClip() {
