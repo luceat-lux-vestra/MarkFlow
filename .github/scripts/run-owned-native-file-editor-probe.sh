@@ -33,6 +33,17 @@ case "$GITHUB_EVENT_NAME" in
   *) echo "Unsupported owned FileEditor event: $GITHUB_EVENT_NAME" >&2; exit 1 ;;
 esac
 
+# Manual recovery can use an older exact source with the current authoritative
+# helper. Reject a producer that predates the required history proof before
+# starting either IDE; a historical baseline is not current qualification.
+if [[ "$GITHUB_EVENT_NAME" = workflow_dispatch ]]; then
+  phase=historical-contract
+  probe_source_path=src/main/kotlin/com/algorist/markflow/editor/native/OwnedNativeFileEditorRuntimeProbe.kt
+  if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e '"history-state-reopen"' "$SOURCE_SHA" -- "$probe_source_path"; then
+    fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires history-state-reopen evidence; the historical producer is missing that case or could not be inspected"
+  fi
+fi
+
 root="$RUNNER_TEMP/markflow-owned-native"
 mkdir -p "$root"
 workspace="$root/$mode"

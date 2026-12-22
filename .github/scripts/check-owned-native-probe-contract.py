@@ -186,6 +186,27 @@ def validate(workflow, helper):
         'consume must precede runtime'
     )
 
+    # A manual Build and the standalone manual workflow share this authoritative
+    # helper. The source check may reject unsupported targets early, but the
+    # unconditionally required current ledger and markers must never be reduced.
+    for token in (
+        'if [[ "$GITHUB_EVENT_NAME" = workflow_dispatch ]]; then\n  phase=historical-contract',
+        'probe_source_path=src/main/kotlin/com/algorist/markflow/editor/native/OwnedNativeFileEditorRuntimeProbe.kt',
+        'if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e \'"history-state-reopen"\' "$SOURCE_SHA" -- "$probe_source_path"; then',
+        'fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires history-state-reopen evidence; the historical producer is missing that case or could not be inspected"',
+        '    \'history-state-reopen\',\n',
+        'if set(by_id) != required:',
+        'history = str(by_id[\'history-state-reopen\'].get(\'detail\', \'\'))',
+        "'platformHistoryXml=true', 'caretSelectionRestored=true', 'persistedScroll=true', 'sourceStable=true',",
+        "'outOfRangeCaretSelectionClamped=true', 'outOfRangeScrollClamped=true',",
+        "if expect_process_restart:\n    required.add('history-platform-navigation-and-restart-seed')",
+    ):
+        one(helper, token)
+    require(
+        helper.index('phase=historical-contract') < helper.index('git -C "$GITHUB_WORKSPACE" worktree add'),
+        'unsupported manual recovery must fail before runtime setup',
+    )
+
 
 def main():
     workflow, helper = (Path(p).read_text() for p in sys.argv[1:])
@@ -193,6 +214,10 @@ def main():
     validate(workflow, helper)
 
     mutations = [
+        (workflow, helper.replace('grep -Fq -e \'"history-state-reopen"\'', 'grep -Fq -e \'"other-case"\'', 1)),
+        (workflow, helper.replace('fail "Unsupported manual recovery source $SOURCE_SHA:', ': "Unsupported manual recovery source $SOURCE_SHA:', 1)),
+        (workflow, helper.replace("    'history-state-reopen',\n", '', 1)),
+        (workflow, helper.replace("'outOfRangeCaretSelectionClamped=true', 'outOfRangeScrollClamped=true',", "'outOfRangeCaretSelectionClamped=true',", 1)),
         (
             workflow.replace(CONSUME, 'true # omitted', 1),
             helper
