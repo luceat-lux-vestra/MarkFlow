@@ -4,6 +4,7 @@ import com.algorist.markflow.file.MarkFlowFileSupport
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.EditorFactory
+import com.intellij.openapi.editor.ex.util.EditorUtil
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.fileEditor.FileEditorPolicy
 import com.intellij.openapi.fileEditor.FileEditorProvider
@@ -12,13 +13,18 @@ import com.intellij.openapi.fileEditor.FileEditorStateLevel
 import com.intellij.openapi.fileEditor.TextEditor
 import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.util.UserDataHolderBase
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.pom.Navigatable
+import com.intellij.ui.ComponentUtil
+import com.intellij.util.ui.update.UiNotifyConnector
+import org.jdom.Element
 import java.beans.PropertyChangeListener
 import java.beans.PropertyChangeSupport
 import java.util.concurrent.atomic.AtomicInteger
 import javax.swing.JComponent
+import kotlin.math.abs
 
 /** #563 production MarkFlow-owned native FileEditor; IntelliJ Document remains sole source authority. */
 class MarkFlowOwnedNativeFileEditorProvider : FileEditorProvider, DumbAware {
@@ -35,9 +41,46 @@ class MarkFlowOwnedNativeFileEditorProvider : FileEditorProvider, DumbAware {
 
     override fun getPolicy(): FileEditorPolicy = FileEditorPolicy.PLACE_BEFORE_DEFAULT_EDITOR
 
+    // Use the maintained 263 API directly. Preserve the platform's missing-file
+    // NO_STATE behavior: a file-independent coordinate payload is not permission
+    // to retain history for a backing file that could not be resolved.
+    override fun readState(sourceElement: Element, project: Project, file: Lazy<VirtualFile?>): FileEditorState =
+        if (file.value == null) FileEditorState.NO_STATE else readOwnedState(sourceElement)
+
+    override fun writeState(state: FileEditorState, project: Project, targetElement: Element) {
+        val owned = state as? MarkFlowOwnedNativeFileEditorState ?: return
+        // A reused target must not retain old owned coordinates when the current owned state is invalid.
+        targetElement.removeChildren(STATE_ELEMENT)
+        if (!owned.hasValidCoordinates()) return
+        val child = Element(STATE_ELEMENT)
+            .setAttribute("version", STATE_VERSION)
+            .setAttribute("caret-offset", owned.caretOffset.toString())
+            .setAttribute("selection-start", owned.selectionStart.toString())
+            .setAttribute("selection-end", owned.selectionEnd.toString())
+            .setAttribute("vertical-scroll-offset", owned.verticalScrollOffset.toString())
+            .setAttribute("caret-line", owned.caretLine.toString())
+        targetElement.addContent(child)
+    }
+
+    private fun readOwnedState(sourceElement: Element): FileEditorState {
+        val child = sourceElement.getChildren(STATE_ELEMENT).singleOrNull() ?: return FileEditorState.INSTANCE
+        if (child.getAttributeValue("version") != STATE_VERSION) return FileEditorState.INSTANCE
+        fun coordinate(name: String): Int? = child.getAttributeValue(name)?.toIntOrNull()
+
+        val state = MarkFlowOwnedNativeFileEditorState(
+            caretOffset = coordinate("caret-offset") ?: return FileEditorState.INSTANCE,
+            selectionStart = coordinate("selection-start") ?: return FileEditorState.INSTANCE,
+            selectionEnd = coordinate("selection-end") ?: return FileEditorState.INSTANCE,
+            verticalScrollOffset = coordinate("vertical-scroll-offset") ?: return FileEditorState.INSTANCE,
+            caretLine = coordinate("caret-line") ?: return FileEditorState.INSTANCE,
+        )
+        return if (state.hasValidCoordinates()) state else FileEditorState.INSTANCE
+    }
+
     companion object {
         const val EDITOR_TYPE_ID = "markflow-owned-native"
-
+        private const val STATE_ELEMENT = "markflow-editor-state"
+        private const val STATE_VERSION = "1"
     }
 }
 
@@ -59,6 +102,9 @@ internal class MarkFlowOwnedNativeFileEditor(
     private val propertyChanges = PropertyChangeSupport(this)
     private var disposed = false
     private var presentationAttached = false
+    private val viewportRestoreLifetime = Disposer.newDisposable("MarkFlow owned viewport restore")
+    private var pendingVerticalScrollOffset: Int? = null
+    private var viewportRestoreScheduled = false
 
     init {
         ApplicationManager.getApplication().assertIsDispatchThread()
@@ -85,11 +131,17 @@ internal class MarkFlowOwnedNativeFileEditor(
 
     override fun getState(level: FileEditorStateLevel): FileEditorState {
         val caret = editor.caretModel.primaryCaret
+        // A column-mode selection can span virtual columns without selecting any document text.
+        // State v1 stores document offsets only; keep the caret and scroll, not a zero-length range.
+        val start = if (caret.hasSelection()) caret.selectionStart else -1
+        val end = if (start >= 0) caret.selectionEnd else -1
         return MarkFlowOwnedNativeFileEditorState(
             caretOffset = caret.offset,
-            selectionStart = if (caret.hasSelection()) caret.selectionStart else -1,
-            selectionEnd = if (caret.hasSelection()) caret.selectionEnd else -1,
-            verticalScrollOffset = editor.scrollingModel.verticalScrollOffset,
+            selectionStart = if (start < end) start else -1,
+            selectionEnd = if (start < end) end else -1,
+            // The platform may save a still-hidden tab before its first-show callback.
+            verticalScrollOffset = pendingVerticalScrollOffset ?: editor.scrollingModel.verticalScrollOffset,
+            caretLine = caret.logicalPosition.line,
         )
     }
 
@@ -106,7 +158,33 @@ internal class MarkFlowOwnedNativeFileEditor(
         } else {
             editor.selectionModel.removeSelection()
         }
-        editor.scrollingModel.scrollVertically(owned.verticalScrollOffset.coerceAtLeast(0))
+        pendingVerticalScrollOffset = owned.verticalScrollOffset.coerceAtLeast(0)
+        // The 263 EditorComposite restores state before attaching and laying out
+        // the editor UI. Match its bundled TextEditorProvider first-show behavior:
+        // a scroll applied while hidden can be displaced by the initial layout.
+        val content = editor.contentComponent
+        if (ApplicationManager.getApplication().isUnitTestMode || ComponentUtil.isShowing(content, false)) {
+            restorePendingViewport()
+        } else if (!viewportRestoreScheduled) {
+            viewportRestoreScheduled = true
+            // This is the same 263 FileEditor lifecycle API used by the bundled
+            // provider, including platform force-show notifications.
+            UiNotifyConnector.doWhenFirstShown(content, Runnable {
+                viewportRestoreScheduled = false
+                restorePendingViewport()
+            }, viewportRestoreLifetime)
+        }
+    }
+
+    private fun restorePendingViewport() {
+        val offset = pendingVerticalScrollOffset ?: return
+        pendingVerticalScrollOffset = null
+        if (disposed || editor.isDisposed) return
+        // Preserve callers' existing animation state; restore the exact offset
+        // in the laid-out viewport rather than starting a competing animation.
+        EditorUtil.runWithAnimationDisabled(editor) {
+            editor.scrollingModel.scrollVertically(offset)
+        }
     }
 
     override fun isModified(): Boolean = FileDocumentManager.getInstance().isDocumentUnsaved(document)
@@ -129,6 +207,8 @@ internal class MarkFlowOwnedNativeFileEditor(
         if (disposed) return
         ApplicationManager.getApplication().assertIsDispatchThread()
         disposed = true
+        pendingVerticalScrollOffset = null
+        Disposer.dispose(viewportRestoreLifetime)
         NativeImagePasteOwner.unregister(editor)
         try {
             if (presentationAttached) {
@@ -157,7 +237,23 @@ internal data class MarkFlowOwnedNativeFileEditorState(
     val selectionStart: Int,
     val selectionEnd: Int,
     val verticalScrollOffset: Int,
+    val caretLine: Int = -1,
 ) : FileEditorState {
-    override fun canBeMergedWith(otherState: FileEditorState, level: FileEditorStateLevel): Boolean =
-        otherState is MarkFlowOwnedNativeFileEditorState
+    internal fun hasValidCoordinates(): Boolean =
+        caretOffset >= 0 && verticalScrollOffset >= 0 && caretLine >= -1 &&
+            ((selectionStart == -1 && selectionEnd == -1) || (selectionStart >= 0 && selectionStart < selectionEnd))
+
+    override fun canBeMergedWith(otherState: FileEditorState, level: FileEditorStateLevel): Boolean {
+        if (level != FileEditorStateLevel.NAVIGATION || otherState !is MarkFlowOwnedNativeFileEditorState) return false
+        if (caretLine < 0 || otherState.caretLine < 0 || caretOffset < 0 || otherState.caretOffset < 0) return false
+
+        // IntelliJ first compares the files; mirror its logical-line window, with a cap for long Markdown lines.
+        return abs(caretLine.toLong() - otherState.caretLine) <= MAX_NAVIGATION_LINE_DELTA &&
+            abs(caretOffset.toLong() - otherState.caretOffset) <= MAX_NAVIGATION_OFFSET_DELTA
+    }
+
+    private companion object {
+        const val MAX_NAVIGATION_LINE_DELTA = 3
+        const val MAX_NAVIGATION_OFFSET_DELTA = 256
+    }
 }

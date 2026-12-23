@@ -361,9 +361,8 @@ intellijPlatform {
 
     pluginVerification {
         ides {
-            create(IntelliJPlatformType.IntellijIdeaUltimate, "2026.2.3")
-            // Replace the historical 263 EAP probe with the stable released 263 host.
-            create(IntelliJPlatformType.IntellijIdeaUltimate, "2026.3")
+            // The released primary SDK is also the supported floor.
+            create(IntelliJPlatformType.IntellijIdeaUltimate, resolvedPlatformVersion.get())
         }
     }
 }

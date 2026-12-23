@@ -161,19 +161,19 @@
         "qodana.yml"
       ],
       "strategy": "REVIEWED_FREEZE",
-      "authority": "https://plugins.jetbrains.com/docs/intellij/build-number-ranges.html; IDEA 2026.2/2026.3 compatibility",
+      "authority": "https://plugins.jetbrains.com/docs/intellij/build-number-ranges.html; IDEA 2026.3 compatibility",
       "mechanism": "Product bytecode and JDK API target follows the oldest supported IDE, independently of build JDK LTS. Java release, Kotlin target/API and compiled class-file verification preserve this boundary. Qodana projectJDK remains product-analysis target.",
       "owner": "luceat-lux-vestra/MarkFlow#658",
-      "validation": "Plugin Verifier for IU-262.10968.63 and IU-263.7307.200 plus actual Starter/native gates and compiled class evidence.",
+      "validation": "Plugin Verifier for IU-263.7307.200 plus actual Starter/native gates and compiled class evidence.",
       "provenance": {
         "property": "pluginJavaRelease",
-        "platform_since_build": "262"
+        "platform_since_build": "263"
       },
       "revisit": {
         "review_by": "2027-02-22",
         "constraint": "EVIDENCE",
-        "rationale": "JetBrains SDK explicitly lists Java 25 for IDE builds 262 and 263; raising bytecode with the next Java LTS would break the supported product runtime.",
-        "evidence": "PR657 exact Build 46348429952 job141616282528: both IU-262.10968.63 and IU-263.7307.200 compatible; current gradle.properties pluginSinceBuild=262; JetBrains SDK build number ranges.",
+        "rationale": "JetBrains SDK explicitly lists Java 25 for IDE build 263; raising bytecode with the next Java LTS would break the supported product runtime.",
+        "evidence": "Historical PR657 exact Build 46348429952 job141616282528: both IU-262.10968.63 and IU-263.7307.200 compatible for that older artifact. Current gradle.properties declares pluginSinceBuild=263; JetBrains SDK build number ranges specify Java 25 for 263. Fresh 263 Plugin Verifier and actual IDE evidence required for the current candidate.",
         "trigger": "Change supported IDE baseline, upstream platform Java target, security exposure or review deadline."
       }
     },
