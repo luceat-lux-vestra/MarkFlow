@@ -518,6 +518,12 @@ class MarkFlowStarterVisualAcceptanceTest {
             },
             VisualCase("structure", "VISUAL-STRUCTURE.md") { evidence ->
                 evidence.getValue("blockquoteInlays") >= 1 &&
+                    // The bundled 263 quote annotator supplies the full-width trailing-LF
+                    // background independently of MarkFlow's native inlay; wait for both.
+                    evidence.getValue("platformQuoteBackgroundModels") == 1 &&
+                    evidence.getValue("platformQuoteBackgroundExactBody") == 1 &&
+                    evidence.getValue("platformQuoteBackgroundExactLineBreak") == 1 &&
+                    evidence.getValue("platformQuoteBackgroundReady") == 1 &&
                     // This fixture includes a nested unordered list, ordered list and task list.
                     // Two inlays once allowed the nested list to remain raw source in the golden.
                     evidence.getValue("listModels") == 3 &&
