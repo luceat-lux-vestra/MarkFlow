@@ -296,6 +296,67 @@ if [[ "$expect_process_restart" = true ]]; then
   restart_evidence="${evidence%/*}/evidence-history-restart.json"
   [[ ! -e "$restart_evidence" && ! -L "$restart_evidence" ]] || fail 'restart report already exists'
   [[ "$(sha256sum build/runtime-package/plugin.zip | cut -d ' ' -f1)" = "$EXPECTED_PACKAGE_SHA256" ]] || fail 'restart ZIP digest mismatch'
+  # Observe only the generated fixture's persisted editor coordinates after the
+  # seed JVM exits. Missing or unreadable diagnostic data is never a PASS.
+  python3 - "$evidence" "$NATIVE_FLOOR_PLATFORM" "$task" <<'PY'
+import json
+import re
+import sys
+from pathlib import Path
+import xml.etree.ElementTree as ET
+
+root = Path(sys.argv[1]).parent
+try:
+    expected = json.loads((root / 'history-restart-expected.json').read_text(encoding='utf-8'))
+    if not isinstance(expected, dict):
+        raise ValueError('invalid seed diagnostic shape')
+    print('owned FileEditor restart seed expected:', {
+        key: expected.get(key) for key in ('pid', 'caret', 'anchor', 'scroll')
+        if type(expected.get(key)) is int
+    })
+    config_root = Path('.intellijPlatform/sandbox')
+    candidates = sorted(config_root.glob(f'*/IU-{sys.argv[2]}/config_{sys.argv[3]}/workspace/*.xml'))
+    candidates += [root / 'project-no-jcef/.idea/workspace.xml']
+    fields = ('version', 'caret-offset', 'selection-start', 'selection-end', 'vertical-scroll-offset', 'caret-line')
+    found = False
+    fixture_path = (root / 'project-no-jcef/markflow-restart-fixture.md').resolve()
+    fixture_urls = {f'file://{fixture_path}', 'file://$PROJECT_DIR$/markflow-restart-fixture.md'}
+    for path in candidates[:16]:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 2 * 1024 * 1024:
+            continue
+        try:
+            tree = ET.parse(path)
+        except (OSError, ET.ParseError):
+            continue
+        for component in tree.getroot().iter('component'):
+            if component.get('name') not in ('FileEditorManager', 'editorHistoryManager'):
+                continue
+            parents = {child: node for node in component.iter() for child in node}
+            for entry in component.iter('entry'):
+                if entry.get('file') not in fixture_urls:
+                    continue
+                tab = parents.get(entry)
+                for provider in entry.findall('provider'):
+                    if provider.get('editor-type-id') != 'markflow-owned-native':
+                        continue
+                    found = True
+                    state = provider.find('state/markflow-editor-state')
+                    coordinates = {} if state is None else {
+                        key: state.get(key) for key in fields
+                        if re.fullmatch(r'-?[0-9]{1,10}', state.get(key, ''))
+                    }
+                    print('owned FileEditor restart seed persisted:', {
+                        'component': component.get('name'),
+                        'workspaceKind': 'project' if path.parent.name == '.idea' else 'config',
+                        'currentInTab': tab.get('current-in-tab') == 'true' if tab is not None and tab.tag == 'file' else None,
+                        'selectedProvider': provider.get('selected') == 'true',
+                        'coordinates': coordinates,
+                    })
+    if not found:
+        print('owned FileEditor restart seed persisted: unavailable')
+except (OSError, ValueError, TypeError) as error:
+    print('owned FileEditor restart seed diagnostic unavailable:', type(error).__name__)
+PY
   run_owned_ide 5m verify
   python3 - "$evidence" "$restart_evidence" <<'PY'
 import json
@@ -304,8 +365,17 @@ import sys
 from pathlib import Path
 
 seed, restart = (json.loads(Path(path).read_text(encoding='utf-8')) for path in sys.argv[1:])
-seed_case, = (case for case in seed['cases'] if case['id'] == 'history-platform-navigation-and-restart-seed')
-restart_case, = restart['cases']
+# A failure can legitimately contain the failed case plus an internal-failure
+# record. Emit the runtime verdict/details before checking strict cardinality.
+print(f"owned FileEditor cold restart raw evidence: verdict={restart.get('verdict')} ideBuild={restart.get('ideBuild')}")
+for case in restart.get('cases') or []:
+    print(f"case {case.get('id')}: outcome={case.get('outcome')} detail={case.get('detail')}")
+seed_cases = [case for case in seed['cases'] if case['id'] == 'history-platform-navigation-and-restart-seed']
+restart_cases = restart.get('cases') or []
+if len(seed_cases) != 1 or len(restart_cases) != 1:
+    raise SystemExit('owned FileEditor distinct-process history evidence incomplete: expected exactly one seed and restart case')
+seed_case, = seed_cases
+restart_case, = restart_cases
 seed_info = re.fullmatch(
     r'seedPid=([1-9][0-9]*) platformBackForward=true nearbyCoalesced=true sourceStable=true', seed_case['detail']
 )

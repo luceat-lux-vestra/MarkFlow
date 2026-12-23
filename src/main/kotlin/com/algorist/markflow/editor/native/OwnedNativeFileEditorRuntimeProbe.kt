@@ -776,6 +776,7 @@ internal object OwnedNativeFileEditorRuntimeProbe {
             return "seedPid=${expected.pid} platformBackForward=true nearbyCoalesced=true sourceStable=true"
         }
 
+        @Suppress("DEPRECATION")
         private fun verifyRestartedEditor(): String {
             val path = historyFixturePath()
             val expected = Files.newBufferedReader(historyExpectedPath()).use {
@@ -808,7 +809,32 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                 }
                 Thread.sleep(100)
             }
-            error("IDE startup did not restore the selected owned tab, reverse selection, and viewport")
+            // Capture the actual mismatch only after the original deadline. Never open,
+            // select, focus, or restore an editor during observation.
+            val observed = runCatching {
+                onEdt {
+                    val manager = project.getService(FileEditorManager::class.java)
+                    val selected = manager.getSelectedEditor(file)
+                    val owned = manager.getEditors(file).filterIsInstance<MarkFlowOwnedNativeFileEditor>().singleOrNull()
+                    val provider = when (selected) {
+                        null -> "none"
+                        is MarkFlowOwnedNativeFileEditor -> "owned"
+                        else -> "other"
+                    }
+                    val editor = owned?.editor
+                    val caret = editor?.caretModel?.primaryCaret
+                    "tab=${manager.selectedFiles.firstOrNull() == file} provider=$provider " +
+                        "owned=${owned != null} caret=${caret?.offset} selection=${caret?.selectionStart}:${caret?.selectionEnd} " +
+                        "lead=${caret?.leadSelectionOffset} scroll=${editor?.scrollingModel?.verticalScrollOffset} " +
+                        "viewportHeight=${editor?.scrollingModel?.visibleArea?.height} " +
+                        "sameDocument=${editor != null && editor.document === FileDocumentManager.getInstance().getDocument(file)} " +
+                        "sourceStable=${editor?.document?.text == source}"
+                }
+            }.getOrElse { "observationUnavailable=${it.javaClass.simpleName}" }
+            error(
+                "IDE startup did not restore owned history: expected caret=${expected.caret} " +
+                    "anchor=${expected.anchor} scroll=${expected.scroll}; observed $observed"
+            )
         }
 
         private fun createFixture(name: String, source: String): Fixture {

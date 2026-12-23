@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """Check the direct and delegated native package verification topology."""
 
+import copy
+import json
 import re
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 DIRECT = {
@@ -240,10 +244,112 @@ def validate(workflow, helper):
     )
 
 
+
+
+def validate_restart_seed_observation(helper):
+    command = 'python3 - "$evidence" "$NATIVE_FLOOR_PLATFORM" "$task" <<\'PY\'\n'
+    diagnostic = helper.split(command, 1)[1].split('\nPY\n', 1)[0]
+    with tempfile.TemporaryDirectory() as tmp:
+        cwd = Path(tmp)
+        root = cwd / 'build/owned-native-file-editor-runtime'
+        root.mkdir(parents=True)
+        evidence = root / 'evidence-no-jcef.json'
+        (root / 'history-restart-expected.json').write_text(
+            json.dumps({'pid': 123, 'caret': 100, 'anchor': 104, 'scroll': 200, 'unexpected': 'DO_NOT_LOG'})
+        )
+        task = 'runIdeForOwnedNativeFileEditorRuntimeNoJcefProbe'
+        config = cwd / f'.intellijPlatform/sandbox/MarkFlow/IU-2026.3/config_{task}/workspace'
+        config.mkdir(parents=True)
+        (config / 'test.xml').write_text("""
+<project><component name="FileEditorManager"><leaf><file current-in-tab="true">
+<entry file="file://$PROJECT_DIR$/markflow-restart-fixture.md">
+<provider selected="true" editor-type-id="markflow-owned-native"><state>
+<markflow-editor-state version="1" caret-offset="100" selection-start="100" selection-end="104"
+vertical-scroll-offset="200" caret-line="55" unexpected="DO_NOT_LOG"/>
+</state></provider></entry></file></leaf>
+<entry file="file:///different/project/markflow-restart-fixture.md"><provider editor-type-id="markflow-owned-native">
+<state><markflow-editor-state caret-offset="99999"/></state></provider></entry>
+</component></project>
+""")
+        def run():
+            return subprocess.run([sys.executable, '-c', diagnostic, str(evidence), '2026.3', task],
+                                  cwd=cwd, capture_output=True, text=True, check=True).stdout
+
+        output = run()
+        for marker in ("'caret': 100", "'anchor': 104", "'scroll': 200", "'currentInTab': True",
+                       "'selectedProvider': True", "'caret-offset': '100'", "'vertical-scroll-offset': '200'"):
+            require(marker in output, f'cold-restart seed diagnostic missing {marker}')
+        require('DO_NOT_LOG' not in output and '99999' not in output, 'seed diagnostic included unrelated data')
+        (config / 'test.xml').write_text('<malformed')
+        require('persisted: unavailable' in run(), 'missing/invalid persistence must be reported as unavailable')
+    print('Cold-restart seed observation: exact fixture, field allowlist, invalid XML PASS')
+
+
+def validate_restart_evidence(helper):
+    # Exercise the actual runner's Python gate, not a duplicate predicate.
+    command = 'python3 - "$evidence" "$restart_evidence" <<\'PY\'\n'
+    gate = helper.split(command, 1)[1].split('\nPY\n', 1)[0]
+    common = {
+        'schemaVersion': 1, 'selectedShell': 'MARKFLOW_OWNED_NATIVE_FILE_EDITOR_PRODUCTION',
+        'ideBuild': 'IU-263.7307.200', 'expectJcef': False, 'verdict': 'PASS',
+    }
+    seed = {**common, 'cases': [{
+        'id': 'history-platform-navigation-and-restart-seed', 'outcome': 'PASS',
+        'detail': 'seedPid=123 platformBackForward=true nearbyCoalesced=true sourceStable=true',
+    }]}
+    restart = {**common, 'cases': [{
+        'id': 'history-process-restart', 'outcome': 'PASS',
+        'detail': ('seedPid=123 restoredPid=456 selectedTab=true caretSelectionRestored=true '
+                   'persistedScroll=true sourceStable=true'),
+    }]}
+    with tempfile.TemporaryDirectory() as tmp:
+        seed_path, restart_path = Path(tmp) / 'seed.json', Path(tmp) / 'restart.json'
+
+        def check(seed_data, restart_data, *, should_pass=False):
+            seed_path.write_text(json.dumps(seed_data))
+            restart_path.write_text(json.dumps(restart_data))
+            result = subprocess.run([sys.executable, '-c', gate, str(seed_path), str(restart_path)],
+                                    capture_output=True, text=True, check=False)
+            require((result.returncode == 0) == should_pass, 'cold-restart gate verdict mismatch')
+            require('Traceback' not in result.stderr, 'cold-restart gate obscured runtime verdict')
+            return result
+
+        check(seed, restart, should_pass=True)
+        incomplete = {**common, 'verdict': 'INCOMPLETE', 'cases': [
+            {'id': 'history-process-restart', 'outcome': 'FAIL',
+             'detail': 'java.lang.IllegalStateException: IDE startup did not restore the selected owned tab, reverse selection, and viewport'},
+            {'id': 'probe-internal-failure', 'outcome': 'INCOMPLETE', 'detail': 'history-process-restart failed'},
+        ]}
+        error = check(seed, incomplete)
+        require('case history-process-restart: outcome=FAIL' in error.stdout
+                and 'IDE startup did not restore' in error.stdout
+                and 'probe-internal-failure' in error.stdout,
+                'real two-case failure must retain primary runtime detail')
+
+        for field, value in [('verdict', 'INCOMPLETE'), ('ideBuild', 'IU-263.1'),
+                             ('schemaVersion', 2), ('selectedShell', 'wrong'), ('expectJcef', True)]:
+            check(seed, {**restart, field: value})
+        for field, value in [('id', 'wrong'), ('outcome', 'FAIL')]:
+            altered = copy.deepcopy(restart)
+            altered['cases'][0][field] = value
+            check(seed, altered)
+        for old, new in [('restoredPid=456', 'restoredPid=123'), ('seedPid=123', 'seedPid=999'),
+                         ('selectedTab=true', 'selectedTab=false'), ('persistedScroll=true', 'persistedScroll=false')]:
+            altered = copy.deepcopy(restart)
+            altered['cases'][0]['detail'] = altered['cases'][0]['detail'].replace(old, new)
+            check(seed, altered)
+        check(seed, {**restart, 'cases': []})
+        check(seed, {**restart, 'cases': restart['cases'] * 2})
+        check({**seed, 'cases': seed['cases'] * 2}, restart)
+    print('Cold-restart evidence: strict PASS plus 15 rejecting controls PASS')
+
+
 def main():
     workflow, helper = (Path(p).read_text() for p in sys.argv[1:])
 
     validate(workflow, helper)
+    validate_restart_seed_observation(helper)
+    validate_restart_evidence(helper)
 
     mutations = [
         (workflow.replace("  NATIVE_FLOOR_PLATFORM: '2026.3'", "  NATIVE_FLOOR_PLATFORM: '2026.2.3'", 1), helper),
