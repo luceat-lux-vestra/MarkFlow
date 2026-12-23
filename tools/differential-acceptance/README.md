@@ -30,7 +30,7 @@ degraded cases stay in the plan rather than silently disappearing.
 
 `capture_status=not-captured` and `execution_status=not-captured`
 are mandatory Stage A outputs. A generated plan must never be reported as
-visual PASS. The next bounded slice must exercise the actual IDEA 2026.2.3
+visual PASS. The next bounded slice must exercise the actual IDEA 2026.3 (build 263)
 bundled Markdown preview and MarkFlow native editor against the **same bytes**,
 then retain source-bound identity, screenshots and structural metrics. Missing
 captures, unsupported platform bridges or uncertain layout must fail closed.
