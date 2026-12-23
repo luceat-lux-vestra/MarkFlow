@@ -6,13 +6,13 @@ import sys
 from pathlib import Path
 
 DIRECT = {
-    "derived_renderer": "floor",
+    "derived_renderer": "primary",
     "native_derived_presentation": "primary",
     "native_editing": "primary",
     "native_host_resources": "primary",
     "native_image_import": "primary",
     "native_projection": "primary",
-    "no_jcef_native_editing": "floor",
+    "no_jcef_native_editing": "primary",
 }
 
 CONSUME = 'python3 .github/scripts/runtime-package.py consume --consumer native'
@@ -66,6 +66,37 @@ def validate(workflow, helper):
     require(set(DIRECT) <= jobs.keys(), "missing direct native package route")
     require(workflow.count(CONSUME) == len(DIRECT), "unexpected direct consume count")
 
+    # The previously separate floor package/SDK is no longer supported. All
+    # native probes must independently consume the canonical primary package.
+    require('floor_package_id' not in workflow and 'runtime-floor-' not in workflow,
+            'retired compatibility SDK package route')
+    one(workflow, "  NATIVE_FLOOR_PLATFORM: '2026.3'")
+    one(workflow, "  NATIVE_EXPECTED_IDE_BUILD: 'IU-263.7307.200'")
+    target = step_blocks(jobs['target'])
+    one(target['Require the maintained IDE runtime at the exact source'],
+        '[ "$platform" = "$NATIVE_FLOOR_PLATFORM" ] || {')
+    one(target['Require canonical package when native probes are routed'],
+        '[[ "$PRIMARY_PLATFORM" = "$NATIVE_FLOOR_PLATFORM" ]] || exit 1')
+    routing = target['Route native evidence by changed files']
+    for token in (
+        "printf 'run_any_native=true\\n'",
+        "any_matched |= matched",
+        'output.write(f"run_any_native=',
+    ):
+        one(routing, token)
+    local_condition = ("if: ${{ github.event_name == 'pull_request' && inputs.allow_local_primary && "
+                       "inputs.primary_artifact_id == '' && steps.route.outputs.run_any_native == 'true' }}")
+    for name in ('Setup Java for local primary package', 'Setup Gradle for local primary package',
+                 'Build local primary package for native-only docs route', 'Upload local primary SDK package'):
+        one(target[name], local_condition)
+    for name, validation_step in (
+        ('derived_renderer', 'Validate evidence completeness'),
+        ('no_jcef_native_editing', 'Validate no-JCEF evidence completeness'),
+    ):
+        one(jobs[name], 'platform_version: 2026.3')
+        one(step_blocks(jobs[name])[validation_step],
+            "if evidence.get('ideBuild') != os.environ['NATIVE_EXPECTED_IDE_BUILD']:")
+
     for name, sdk in DIRECT.items():
         steps = step_blocks(jobs[name])
 
@@ -90,7 +121,7 @@ def validate(workflow, helper):
 
     one(
         steps['Download exact SDK package'],
-        'artifact-ids: ${{ needs.target.outputs.floor_package_id }}'
+        'artifact-ids: ${{ needs.target.outputs.primary_package_id }}'
     )
 
     pin = steps['Resolve and pin owned FileEditor probe inputs']
@@ -173,6 +204,7 @@ def validate(workflow, helper):
         'GITHUB_ENV="$package_env" ' + HELPER_CONSUME + ' \\',
         '--consumer native --source "$SOURCE_SHA" --platform "$NATIVE_FLOOR_PLATFORM"',
         '[[ "$NATIVE_PACKAGE_SHA256" = "$EXPECTED_PACKAGE_SHA256" ]] || fail',
+        "if evidence.get('ideBuild') != os.environ['NATIVE_EXPECTED_IDE_BUILD']:",
         'jcef-enabled)',
         'jcef-plugin-absent)',
         'task=runIdeForOwnedNativeFileEditorRuntimeProbe\n',
@@ -214,6 +246,12 @@ def main():
     validate(workflow, helper)
 
     mutations = [
+        (workflow.replace("  NATIVE_FLOOR_PLATFORM: '2026.3'", "  NATIVE_FLOOR_PLATFORM: '2026.2.3'", 1), helper),
+        (workflow.replace("platform_version: 2026.3", "platform_version: 2026.2.3", 1), helper),
+        (workflow.replace("artifact-ids: ${{ needs.target.outputs.primary_package_id }}",
+                          "artifact-ids: ${{ needs.target.outputs.floor_package_id }}", 1), helper),
+        (workflow.replace("if evidence.get('ideBuild') != os.environ['NATIVE_EXPECTED_IDE_BUILD']:", "if False:", 1), helper),
+        (workflow, helper.replace("if evidence.get('ideBuild') != os.environ['NATIVE_EXPECTED_IDE_BUILD']:", "if False:", 1)),
         (workflow, helper.replace('grep -Fq -e \'"history-state-reopen"\'', 'grep -Fq -e \'"other-case"\'', 1)),
         (workflow, helper.replace('fail "Unsupported manual recovery source $SOURCE_SHA:', ': "Unsupported manual recovery source $SOURCE_SHA:', 1)),
         (workflow, helper.replace("    'history-state-reopen',\n", '', 1)),

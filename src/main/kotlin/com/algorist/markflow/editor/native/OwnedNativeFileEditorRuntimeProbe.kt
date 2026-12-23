@@ -353,8 +353,7 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                             ))
                             val xml = Element("state")
                             provider.writeState(owned.getState(FileEditorStateLevel.FULL), project, xml)
-                            @Suppress("DEPRECATION")
-                            val restored = provider.readState(JDOMUtil.load(JDOMUtil.writeElement(xml)), project, plain.file)
+                            val restored = provider.readState(JDOMUtil.load(JDOMUtil.writeElement(xml)), project, lazyOf(plain.file))
                             check(restored == MarkFlowOwnedNativeFileEditorState(end, -1, -1, scroll, line)) {
                                 "an offset-empty virtual selection must not erase caret and viewport history"
                             }
@@ -549,8 +548,7 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                         fun applyPersistedState(state: MarkFlowOwnedNativeFileEditorState) {
                             val xml = Element("state")
                             provider.writeState(state, project, xml)
-                            @Suppress("DEPRECATION")
-                            val restored = provider.readState(JDOMUtil.load(JDOMUtil.writeElement(xml)), project, fixture.file)
+                            val restored = provider.readState(JDOMUtil.load(JDOMUtil.writeElement(xml)), project, lazyOf(fixture.file))
                             check(restored == state)
                             reopened.setState(restored)
                         }

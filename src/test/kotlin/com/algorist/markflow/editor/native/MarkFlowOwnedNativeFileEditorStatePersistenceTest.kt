@@ -14,7 +14,6 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.lang.reflect.Proxy
 
-@Suppress("DEPRECATION") // This overload is shared by 262 and 263; the native probe exercises the IDE's own caller.
 class MarkFlowOwnedNativeFileEditorStatePersistenceTest {
     private val file = LightVirtualFile("owned.md")
     private val project = Proxy.newProxyInstance(
@@ -35,7 +34,7 @@ class MarkFlowOwnedNativeFileEditorStatePersistenceTest {
 
         val parsed = JDOMUtil.load(JDOMUtil.writeElement(target))
         val reader: FileEditorProvider = MarkFlowOwnedNativeFileEditorProvider()
-        assertEquals(expected, reader.readState(parsed, project, file))
+        assertEquals(expected, reader.readState(parsed, project, lazyOf(file)))
         assertEquals("preserve", parsed.getAttributeValue("ide-owned"))
         assertEquals(listOf("other-provider-data", "markflow-editor-state"), parsed.children.map { it.name })
     }
@@ -50,7 +49,7 @@ class MarkFlowOwnedNativeFileEditorStatePersistenceTest {
 
         val reader: FileEditorProvider = MarkFlowOwnedNativeFileEditorProvider()
         val parsed = JDOMUtil.load(JDOMUtil.writeElement(target))
-        assertEquals(expected, reader.readState(parsed, project, file))
+        assertEquals(expected, reader.readState(parsed, project, lazyOf(file)))
     }
 
     @Test
@@ -61,25 +60,25 @@ class MarkFlowOwnedNativeFileEditorStatePersistenceTest {
             .setAttribute("ide-owned", "preserve")
             .addContent(Element("other-provider-data"))
         writer.writeState(previous, project, target)
-        assertEquals(previous, writer.readState(target, project, file))
+        assertEquals(previous, writer.readState(target, project, lazyOf(file)))
 
         writer.writeState(previous.copy(selectionStart = 0), project, target)
         val parsed = JDOMUtil.load(JDOMUtil.writeElement(target))
         val reader: FileEditorProvider = MarkFlowOwnedNativeFileEditorProvider()
-        assertSame(FileEditorState.INSTANCE, reader.readState(parsed, project, file))
+        assertSame(FileEditorState.INSTANCE, reader.readState(parsed, project, lazyOf(file)))
         assertEquals("preserve", parsed.getAttributeValue("ide-owned"))
         assertEquals(listOf("other-provider-data"), parsed.children.map { it.name })
 
         val current = previous.copy(caretOffset = 3)
         writer.writeState(current, project, parsed)
-        assertEquals(current, reader.readState(parsed, project, file))
+        assertEquals(current, reader.readState(parsed, project, lazyOf(file)))
     }
 
     @Test
     fun oldOrInvalidXmlReturnsDefaultState() {
         val provider: FileEditorProvider = MarkFlowOwnedNativeFileEditorProvider()
         fun assertDefaults(source: Element) {
-            assertSame(FileEditorState.INSTANCE, provider.readState(source, project, file))
+            assertSame(FileEditorState.INSTANCE, provider.readState(source, project, lazyOf(file)))
         }
 
         assertDefaults(Element("state"))
@@ -103,6 +102,19 @@ class MarkFlowOwnedNativeFileEditorStatePersistenceTest {
             assertDefaults(invalid)
         }
         assertDefaults(valid.clone().addContent(valid.getChild("markflow-editor-state").clone()))
+    }
+
+    @Test
+    fun missingBackingFileReturnsNoStateInsteadOfRetainingHistory() {
+        val provider: FileEditorProvider = MarkFlowOwnedNativeFileEditorProvider()
+        val valid = Element("state")
+        provider.writeState(MarkFlowOwnedNativeFileEditorState(75, -1, -1, 130, 3), project, valid)
+
+        for (xml in listOf(valid, Element("state"))) {
+            val missing = lazy { null }
+            assertSame(FileEditorState.NO_STATE, provider.readState(xml, project, missing))
+            assertTrue(missing.isInitialized())
+        }
     }
 
     @Test

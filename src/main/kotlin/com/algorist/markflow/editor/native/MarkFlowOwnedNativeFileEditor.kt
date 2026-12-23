@@ -37,10 +37,11 @@ class MarkFlowOwnedNativeFileEditorProvider : FileEditorProvider, DumbAware {
 
     override fun getPolicy(): FileEditorPolicy = FileEditorPolicy.PLACE_BEFORE_DEFAULT_EDITOR
 
-    // 262 calls this overload directly; 263's lazy overload delegates here for an existing file.
-    @Suppress("OVERRIDE_DEPRECATION")
-    override fun readState(sourceElement: Element, project: Project, file: VirtualFile): FileEditorState =
-        readOwnedState(sourceElement)
+    // Use the maintained 263 API directly. Preserve the platform's missing-file
+    // NO_STATE behavior: a file-independent coordinate payload is not permission
+    // to retain history for a backing file that could not be resolved.
+    override fun readState(sourceElement: Element, project: Project, file: Lazy<VirtualFile?>): FileEditorState =
+        if (file.value == null) FileEditorState.NO_STATE else readOwnedState(sourceElement)
 
     override fun writeState(state: FileEditorState, project: Project, targetElement: Element) {
         val owned = state as? MarkFlowOwnedNativeFileEditorState ?: return

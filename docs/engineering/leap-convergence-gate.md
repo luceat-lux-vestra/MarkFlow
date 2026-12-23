@@ -4,9 +4,9 @@ This document is the repository-visible quality contract for #156. #156, #84, an
 
 ## Maintained IntelliJ envelope
 
-MarkFlow's public compatibility floor remains build 262 / IntelliJ IDEA 2026.2+.
+MarkFlow's public compatibility floor is build 263 / IntelliJ IDEA 2026.3+.
 
-The authoritative **full-product real-user acceptance runtime is stable IntelliJ IDEA 2026.3 / IU-263.7307.200**. Build 262 remains the public compatibility floor and is independently guarded by Plugin Verifier; backward binary eligibility never substitutes for the current launched-IDE acceptance authority.
+The authoritative **full-product real-user acceptance runtime is stable IntelliJ IDEA 2026.3 / IU-263.7307.200**. Plugin Verifier independently checks the stable 263 host; binary compatibility never substitutes for current launched-IDE acceptance. The native JCEF, no-JCEF and owned FileEditor history/restart proofs now use the same canonical 263 package as the other native probes on shared-package runs. Historical 262 evidence remains historical, not current qualification.
 
 The Starter/Driver workflow packages the exact candidate plugin once from the exact source SHA, records its archive name and SHA-256, and then runs parallel 2026.3 scenario shards against that same immutable ZIP. Shards are forbidden from rebuilding the packaged candidate. The maintained shard set is:
 

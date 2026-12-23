@@ -26,6 +26,7 @@ esac
 
 [[ "${SOURCE_SHA:?}" =~ ^[0-9a-f]{40}$ ]] || fail 'invalid source SHA'
 [[ "${NATIVE_FLOOR_PLATFORM:?}" =~ ^[0-9]+(\.[0-9]+)+$ ]] || fail 'invalid SDK version'
+[[ "${NATIVE_EXPECTED_IDE_BUILD:?}" =~ ^IU-[0-9]+(\.[0-9]+)+$ ]] || fail 'invalid expected IDE build'
 actual_source=$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD) || fail 'source checkout lookup failed'
 [[ "$actual_source" = "$SOURCE_SHA" ]] || fail 'source checkout mismatch'
 case "$GITHUB_EVENT_NAME" in
@@ -197,6 +198,8 @@ for case in evidence.get('cases') or []:
 for snapshot in evidence.get('resourceSnapshots') or []:
     print(f"resource: {snapshot}")
 
+if evidence.get('ideBuild') != os.environ['NATIVE_EXPECTED_IDE_BUILD']:
+    raise SystemExit(f"unexpected owned FileEditor IDE build: {evidence.get('ideBuild')}")
 if evidence.get('schemaVersion') != 1:
     raise SystemExit(f"unexpected owned FileEditor runtime evidence schema: {evidence.get('schemaVersion')}")
 if evidence.get('selectedShell') != 'MARKFLOW_OWNED_NATIVE_FILE_EDITOR_PRODUCTION':
