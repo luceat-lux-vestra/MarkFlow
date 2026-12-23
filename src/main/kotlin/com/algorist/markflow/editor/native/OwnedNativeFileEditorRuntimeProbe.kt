@@ -30,6 +30,7 @@ import com.intellij.openapi.util.JDOMUtil
 import com.intellij.openapi.actionSystem.IdeActions
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.ui.ComponentUtil
 import com.intellij.util.concurrency.AppExecutorUtil
 import org.jdom.Element
 import java.awt.event.InputMethodEvent
@@ -291,7 +292,24 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                     check(onEdt { NativeMarkFlowProductionLifecycle.ownedController(owned.editor) != null })
                     check(onEdt { NativeMarkFlowProductionLifecycle.ownedController(split.editor) != null })
                     check(MarkFlowOwnedNativeFileEditor.liveEditorCountForDiagnostics >= 2)
+                    onEdt {
+                        // A separately created provider editor has not yet been shown.
+                        // A later restore must supersede an earlier pending viewport,
+                        // including history saved before that editor becomes visible.
+                        check(!ApplicationManager.getApplication().isUnitTestMode &&
+                            !ComponentUtil.isShowing(split.editor.contentComponent, false)) {
+                            "deferred viewport fixture must exercise a hidden editor in a real IDE"
+                        }
+                        val snapshot = split.getState(FileEditorStateLevel.FULL) as MarkFlowOwnedNativeFileEditorState
+                        split.setState(snapshot.copy(verticalScrollOffset = 120))
+                        split.setState(snapshot.copy(verticalScrollOffset = 240))
+                        val pending = split.getState(FileEditorStateLevel.FULL) as MarkFlowOwnedNativeFileEditorState
+                        check(pending.verticalScrollOffset == 240)
+                        check(pending.caretOffset == snapshot.caretOffset)
+                    }
+                    // Disposing a never-shown editor must cancel its pending restore.
                     onEdt { ownedProvider.disposeEditor(split) }
+                    check(onEdt { split.editor.isDisposed })
                     directEditors.remove(ownedProvider to split)
                     check(onEdt { NativeMarkFlowProductionLifecycle.ownedController(owned.editor) != null })
                     "sameDocument=true perEditorCaret=true perEditorPresentation=true splitDisposed=true"

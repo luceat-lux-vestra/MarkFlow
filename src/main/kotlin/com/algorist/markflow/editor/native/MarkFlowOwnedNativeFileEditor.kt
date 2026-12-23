@@ -4,6 +4,7 @@ import com.algorist.markflow.file.MarkFlowFileSupport
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.EditorFactory
+import com.intellij.openapi.editor.ex.util.EditorUtil
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.fileEditor.FileEditorPolicy
 import com.intellij.openapi.fileEditor.FileEditorProvider
@@ -12,9 +13,12 @@ import com.intellij.openapi.fileEditor.FileEditorStateLevel
 import com.intellij.openapi.fileEditor.TextEditor
 import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.util.UserDataHolderBase
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.pom.Navigatable
+import com.intellij.ui.ComponentUtil
+import com.intellij.util.ui.update.UiNotifyConnector
 import org.jdom.Element
 import java.beans.PropertyChangeListener
 import java.beans.PropertyChangeSupport
@@ -98,6 +102,9 @@ internal class MarkFlowOwnedNativeFileEditor(
     private val propertyChanges = PropertyChangeSupport(this)
     private var disposed = false
     private var presentationAttached = false
+    private val viewportRestoreLifetime = Disposer.newDisposable("MarkFlow owned viewport restore")
+    private var pendingVerticalScrollOffset: Int? = null
+    private var viewportRestoreScheduled = false
 
     init {
         ApplicationManager.getApplication().assertIsDispatchThread()
@@ -132,7 +139,8 @@ internal class MarkFlowOwnedNativeFileEditor(
             caretOffset = caret.offset,
             selectionStart = if (start < end) start else -1,
             selectionEnd = if (start < end) end else -1,
-            verticalScrollOffset = editor.scrollingModel.verticalScrollOffset,
+            // The platform may save a still-hidden tab before its first-show callback.
+            verticalScrollOffset = pendingVerticalScrollOffset ?: editor.scrollingModel.verticalScrollOffset,
             caretLine = caret.logicalPosition.line,
         )
     }
@@ -150,7 +158,33 @@ internal class MarkFlowOwnedNativeFileEditor(
         } else {
             editor.selectionModel.removeSelection()
         }
-        editor.scrollingModel.scrollVertically(owned.verticalScrollOffset.coerceAtLeast(0))
+        pendingVerticalScrollOffset = owned.verticalScrollOffset.coerceAtLeast(0)
+        // The 263 EditorComposite restores state before attaching and laying out
+        // the editor UI. Match its bundled TextEditorProvider first-show behavior:
+        // a scroll applied while hidden can be displaced by the initial layout.
+        val content = editor.contentComponent
+        if (ApplicationManager.getApplication().isUnitTestMode || ComponentUtil.isShowing(content, false)) {
+            restorePendingViewport()
+        } else if (!viewportRestoreScheduled) {
+            viewportRestoreScheduled = true
+            // This is the same 263 FileEditor lifecycle API used by the bundled
+            // provider, including platform force-show notifications.
+            UiNotifyConnector.doWhenFirstShown(content, Runnable {
+                viewportRestoreScheduled = false
+                restorePendingViewport()
+            }, viewportRestoreLifetime)
+        }
+    }
+
+    private fun restorePendingViewport() {
+        val offset = pendingVerticalScrollOffset ?: return
+        pendingVerticalScrollOffset = null
+        if (disposed || editor.isDisposed) return
+        // Preserve callers' existing animation state; restore the exact offset
+        // in the laid-out viewport rather than starting a competing animation.
+        EditorUtil.runWithAnimationDisabled(editor) {
+            editor.scrollingModel.scrollVertically(offset)
+        }
     }
 
     override fun isModified(): Boolean = FileDocumentManager.getInstance().isDocumentUnsaved(document)
@@ -173,6 +207,8 @@ internal class MarkFlowOwnedNativeFileEditor(
         if (disposed) return
         ApplicationManager.getApplication().assertIsDispatchThread()
         disposed = true
+        pendingVerticalScrollOffset = null
+        Disposer.dispose(viewportRestoreLifetime)
         NativeImagePasteOwner.unregister(editor)
         try {
             if (presentationAttached) {
