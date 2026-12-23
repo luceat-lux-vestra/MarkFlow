@@ -1,73 +1,215 @@
-name: Starter Driver E2E (manual)
+# Isolated branch-only replacement of the already registered manual research entrypoint.
+# Not a merge gate or release workflow. Never merge this research branch into main.
+name: Research EG52 MarkFlow hydration diagnostic (manual only, no product A/B)
 
-on:
+'on':
   workflow_dispatch:
     inputs:
       target_sha:
-        description: 'Exact current work-branch HEAD SHA for manual targeted validation'
-        required: false
+        description: 'Exact independently reviewed isolated research commit SHA'
+        required: true
         type: string
-      mode:
-        description: 'Full canonical suite or bounded manual diagnostic'
-        required: false
-        type: choice
-        options: [full, targeted]
-        default: full
-      target_shard:
-        description: 'Manual targeted shard: canonical/core-editing/ordinary-markdown/derived-content/lifecycle/visual; validated by allowlist'
-        required: false
-        type: string
-      target_suite:
-        description: 'Optional exact allowlisted fully qualified E2E suite in target_shard'
-        required: false
-        type: string
-      differential_case_ids:
-        description: 'Optional exact comma-separated supported/comparable case IDs for manifest suite only'
-        required: false
-        type: string
-      source_anchor_four_case_capture:
-        description: '#353 diagnostic: target four Markdown source-anchor cases in derived-content (not 89-case acceptance)'
-        required: false
-        type: boolean
-        default: false
-      source_ownership_diagnostic:
-        description: '#497 diagnostic: inspect pinned IDEA 2026.3 Preview source ownership on representative Markdown structures'
-        required: false
-        type: boolean
-        default: false
-      source_range_capture_diagnostic:
-        description: '#498 diagnostic: prove exact logical source-range ownership on representative Markdown structures'
-        required: false
-        type: boolean
-        default: false
 
 permissions:
   contents: read
-  actions: read
 
 concurrency:
-  group: starter-driver-e2e-manual-entry-${{ github.run_id }}
+  group: eg52-markflow-hydration-diagnostic-v1
   cancel-in-progress: false
 
 jobs:
-  java-lts:
-    uses: $/.github/workflows/java-lts.yml
-    permissions: {}
+  screen:
+    name: Research EG52 public hydration diagnostic only
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/exp/eg52-markflow-hydration-diagnostic-v1' && github.actor == github.repository_owner }}
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 20
+    env:
+      EXPECTED_RESEARCH_SHA: ${{ inputs.target_sha }}
+      FROZEN_SOURCE_SHA: d9c387dd6e6e486536b5149967002de0ff92a1d3
+      EG52_PUBLIC_RESEARCH_JOB: '1'
+    steps:
+      - name: Start one job budget and require first manual attempt
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_REF" = refs/heads/exp/eg52-markflow-hydration-diagnostic-v1
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          [[ "$EXPECTED_RESEARCH_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$GITHUB_SHA" = "$EXPECTED_RESEARCH_SHA"
+          printf 'EG52_JOB_DEADLINE_EPOCH=%s\n' "$(( $(date +%s) + 1200 ))" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/eg52-public-maven-settings"
 
-  evidence:
-    name: Starter Driver E2E
-    needs: java-lts
-    uses: $/.github/workflows/starter-driver-e2e.yml
-    with:
-      java_lts: ${{ needs.java-lts.outputs.major }}
-      target_sha: ${{ inputs.target_sha }}
-      mode: ${{ inputs.mode }}
-      target_shard: ${{ inputs.target_shard }}
-      target_suite: ${{ inputs.target_suite }}
-      differential_case_ids: ${{ inputs.differential_case_ids }}
-      source_anchor_four_case_capture: ${{ inputs.source_anchor_four_case_capture }}
-      source_ownership_diagnostic: ${{ inputs.source_ownership_diagnostic }}
-      source_range_capture_diagnostic: ${{ inputs.source_range_capture_diagnostic }}
-    permissions:
-      contents: read
-      actions: read
+      - name: Checkout exactly reviewed isolated candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7; frozen existing pin
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Verify exact one-parent four-file scope and reviewed harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_RESEARCH_SHA"
+          read -r commit parent extra <<< "$(git rev-list --parents -n 1 HEAD)"
+          test "$commit" = "$EXPECTED_RESEARCH_SHA"
+          test "$parent" = "$FROZEN_SOURCE_SHA"
+          test -z "$extra"
+          test -z "$(git status --porcelain)"
+          python3 - <<'PY'
+          import subprocess
+          got=set(subprocess.check_output(['git','diff','--name-status','--no-renames','HEAD^','HEAD'],text=True).splitlines())
+          expected={
+              'M\t.github/workflows/starter-driver-e2e-dispatch.yml',
+              'A\t.github/research/eg52-test-compiler-pilot/eg52_jvm_screen_v2.py',
+              'A\t.github/research/eg52-test-compiler-pilot/expected_root_census.json',
+              'A\t.github/research/eg52-test-compiler-pilot/eg52_hydration_status.py',
+          }
+          if got != expected:
+              raise SystemExit('Research branch scope differs; HOLD')
+          PY
+          cat <<'CHECKSUMS' | sha256sum --check --status
+          e72e4bba6fbf3458c77870a64cea5ffc1cf15b1719b061cce50a85cd1ad43f84  .github/research/eg52-test-compiler-pilot/eg52_jvm_screen_v2.py
+          bba2902db6b7808c921ca740a430ee64a07d70808ba791e5adc92643e6f491ef  .github/research/eg52-test-compiler-pilot/expected_root_census.json
+          80390fd0d9eaf903f5b141093a4a7d8b193da703f17acbdd41f293cc9f275f3a  .github/research/eg52-test-compiler-pilot/eg52_hydration_status.py
+          CHECKSUMS
+          python3 -B .github/research/eg52-test-compiler-pilot/eg52_jvm_screen_v2.py selftest
+          python3 -B .github/research/eg52-test-compiler-pilot/eg52_hydration_status.py --self-test
+
+      - name: Install exact public Zulu 25 build (no cache)
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # frozen existing pin
+        with:
+          distribution: zulu
+          java-version: '25.0.5+1.2'
+          java-package: jdk
+          architecture: arm64
+          check-latest: false
+          settings-path: ${{ runner.temp }}/eg52-public-maven-settings
+          overwrite-settings: false
+
+      - name: Verify JDK, preserve exact preflight, and diagnose public hydration
+        shell: bash
+        run: |
+          set -euo pipefail
+          # None of these values are needed for a public ordinary check. No secret/env inspection.
+          unset GH_TOKEN GITHUB_TOKEN NPM_TOKEN NODE_AUTH_TOKEN PRIVATE_KEY PRIVATE_KEY_PASSWORD PUBLISH_TOKEN
+          unset ACTIONS_RUNTIME_TOKEN ACTIONS_RUNTIME_URL ACTIONS_CACHE_URL ACTIONS_RESULTS_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
+          unset GRADLE_OPTS JAVA_OPTS _JAVA_OPTIONS JAVA_TOOL_OPTIONS JDK_JAVA_OPTIONS NODE_OPTIONS
+          : "${JAVA_HOME:?Exact Zulu JDK required}"
+          command -v Xvfb >/dev/null
+          command -v xvfb-run >/dev/null
+          command -v xauth >/dev/null
+          command -v timeout >/dev/null
+          work=$(mktemp -d "$RUNNER_TEMP/eg52-public.XXXXXX")
+          export HOME="$work/home" GRADLE_USER_HOME="$work/gradle" npm_config_cache="$work/npm-cache"
+          export npm_config_userconfig="$work/npmrc" npm_config_globalconfig="$work/npmrc-global"
+          export npm_config_registry=https://registry.npmjs.org/ npm_config_strict_ssl=true
+          export CI=true JAVA_LTS_MAJOR=25 GIT_TERMINAL_PROMPT=0
+          mkdir -p "$HOME" "$GRADLE_USER_HOME" "$npm_config_cache"
+          printf 'registry=https://registry.npmjs.org/\nstrict-ssl=true\n' > "$npm_config_userconfig"
+          : > "$npm_config_globalconfig"
+          "$JAVA_HOME/bin/java" -XshowSettings:properties -version > "$work/jdk-public.txt" 2>&1
+          "$JAVA_HOME/bin/javac" -version > "$work/javac-public.txt" 2>&1
+          python3 - "$work/jdk-public.txt" "$work/javac-public.txt" <<'PY'
+          import pathlib,sys,re
+          props={}
+          for line in pathlib.Path(sys.argv[1]).read_text().splitlines():
+              match=re.fullmatch(r'\s*([a-zA-Z0-9_.]+) = (.*)',line)
+              if match: props[match[1]]=match[2]
+          expected={'java.version':'25.0.5.1','java.runtime.version':'25.0.5.1+2-LTS','java.vendor':'Azul Systems, Inc.','os.arch':'aarch64'}
+          if any(props.get(k)!=v for k,v in expected.items()): raise SystemExit('Exact historical Zulu build does not match; HOLD')
+          if pathlib.Path(sys.argv[2]).read_text().strip()!='javac 25.0.5.1': raise SystemExit('Unexpected javac; HOLD')
+          print('Exact public JDK receipt: Azul 25.0.5.1+2-LTS aarch64')
+          PY
+
+          script="$GITHUB_WORKSPACE/.github/research/eg52-test-compiler-pilot/eg52_jvm_screen_v2.py"
+          frozen="$work/frozen"
+          git clone --quiet --local --no-hardlinks "$GITHUB_WORKSPACE" "$frozen"
+          git -C "$frozen" checkout --quiet --detach "$FROZEN_SOURCE_SHA"
+          test "$(git -C "$frozen" rev-parse HEAD)" = "$FROZEN_SOURCE_SHA"
+          test -z "$(git -C "$frozen" status --porcelain)"
+          # Source identities are frozen, not inferred from floating platform/provider settings.
+          python3 - "$frozen" <<'PY'
+          import pathlib,sys,hashlib,json,subprocess
+          source=pathlib.Path(sys.argv[1])
+          blobs={
+              'build.gradle.kts':'3e37a9f28ac4473d87ca584806932492a9adc1e2',
+              'gradle.properties':'6f70d7375b830a2684f39aa9f0968c8534c0295d',
+              'gradle/libs.versions.toml':'48cba23578e88142ca5304543e1467887b6555ea',
+              'settings.gradle.kts':'328e782dcefc34a0b45d16622ee703e3b647d0c3',
+              '.nvmrc':'b009dfb9d9f98f39d71d2a4ecc3110332b969fd3',
+              'webview/package.json':'5bd577608f30231008cb4391258b2313c6c4304f',
+              'webview/package-lock.json':'6101be0e3875321970d091fd4cbf1efa74f29f91',
+              '.github/scripts/run-test-with-diagnostics.sh':'8fbe6899da473278c3e00eca45620ed2c2a2a270',
+              '.github/scripts/test-progress.init.gradle':'ad1f473b0eeb7939adc915e8ccfa9bcf1b92342d',
+          }
+          for name,sha in blobs.items():
+              if subprocess.check_output(['git','-C',str(source),'hash-object',name],text=True).strip()!=sha:
+                  raise SystemExit('Frozen build or dependency input drift; HOLD')
+          if hashlib.sha256((source/'gradle/wrapper/gradle-wrapper.jar').read_bytes()).hexdigest()!='621008afc4f5d59357fcf06ffa644dd5aade5e091bdc363742710445f73cdaf8': raise SystemExit('Wrapper JAR mismatch; HOLD')
+          props=(source/'gradle/wrapper/gradle-wrapper.properties').read_text()
+          if 'distributionUrl=https\\://services.gradle.org/distributions/gradle-9.9.4-bin.zip' not in props or 'distributionSha256Sum=b2e9488498a2495d12f499d55c9a16fc48b1961ef051d384e13276e333de9f9b' not in props: raise SystemExit('Wrapper distribution mismatch; HOLD')
+          lock=json.loads((source/'webview/package-lock.json').read_text())
+          packages=[p for p in lock['packages'].values() if p.get('resolved')]
+          if len(packages)!=186 or any(not (p['resolved'].startswith('https://registry.npmjs.org/') and p.get('integrity')) for p in packages): raise SystemExit('Unexpected npm dependency source/integrity; HOLD')
+          PY
+
+          # Actual pinned KGP report schema/argument gate; only tiny disposable projects first.
+          python3 -B "$script" prepare-preflight --repo MarkFlow --source "$frozen" --out "$work/preflight" --gradle-home "$GRADLE_USER_HOME"
+          "$work/preflight/a/run.sh"
+          "$work/preflight/b/run.sh"
+          python3 -B "$script" verify-preflight --repo MarkFlow --source "$frozen" --preflight "$work/preflight" --gradle-home "$GRADLE_USER_HOME"
+
+          # Hydrate the same public source dependencies once with the exact ordinary test
+          # wrapper. This diagnostic job stops after the same frozen archive receipts; no
+          # measured product arms, network isolation claim, or production qualification.
+          hydrate="$work/hydrate"
+          git clone --quiet --local --no-hardlinks "$frozen" "$hydrate"
+          git -C "$hydrate" checkout --quiet --detach "$FROZEN_SOURCE_SHA"
+          remaining=$(( EG52_JOB_DEADLINE_EPOCH - $(date +%s) ))
+          (( remaining > 0 && remaining <= 1200 ))
+          mkdir -p "$work/hydrate-runtime"
+          hydration_started=$SECONDS
+          if (cd "$hydrate"; export RUNNER_TEMP="$work/hydrate-runtime" npm_config_offline=false; timeout --kill-after=15s "${remaining}s" xvfb-run -a -s '-screen 0 1920x1080x24' bash .github/scripts/run-test-with-diagnostics.sh --no-build-cache --console=plain) > "$work/hydrate-public.log" 2>&1; then
+            :
+          else
+            hydration_status=$?
+            hydration_elapsed=$(( SECONDS - hydration_started ))
+            # Fixed enum observations only, never raw logs, paths or exception text.
+            if python3 -B "$GITHUB_WORKSPACE/.github/research/eg52-test-compiler-pilot/eg52_hydration_status.py" "$work" "$hydration_status" "$hydration_elapsed" 2>/dev/null; then
+              :
+            else
+              echo 'HYDRATION_DIAGNOSTIC_CLASSIFIER_FAILED; HOLD'
+            fi
+            echo 'Public hydration did not complete within constraints; HOLD (no retry or raw log upload)'
+            exit 1
+          fi
+          grep -q 'Renderer Node resolved: 26.15.1 (lts/\*)' "$work/hydrate-runtime/markflow-test-hang/check.log"
+          grep -q '^BUILD SUCCESSFUL in ' "$work/hydrate-runtime/markflow-test-hang/check.log"
+
+          # These SHA-1 archive identities are from frozen hosted Test job 158027236611's
+          # observed Gradle content-addressed cache paths; independently hash downloaded bytes.
+          python3 - "$GRADLE_USER_HOME" <<'PY'
+          import pathlib,sys,hashlib,json
+          home=pathlib.Path(sys.argv[1]); caches=home/'caches/modules-2/files-2.1'
+          expected={
+              'idea/idea/2026.3/c834deaf984862ce2981b00fd17d93ac597ef19b/idea-2026.3-aarch64.tar.gz':'c834deaf984862ce2981b00fd17d93ac597ef19b',
+              'org.nodejs/node/26.15.1/86283e3359d968c45f36236adb47d0e3aa74b803/node-26.15.1-linux-arm64.tar.gz':'86283e3359d968c45f36236adb47d0e3aa74b803',
+              'org.jetbrains.kotlin/kotlin-gradle-plugin/2.5.0/219db1daace23586008c902ff5347d19dcdba35d/kotlin-gradle-plugin-2.5.0-gradle96.jar':'219db1daace23586008c902ff5347d19dcdba35d',
+          }
+          for relative,sha in expected.items():
+              file=caches/relative
+              if not file.is_file(): raise SystemExit('Expected frozen public archive missing; HOLD')
+              digest=hashlib.sha1()
+              with file.open('rb') as stream:
+                  for chunk in iter(lambda:stream.read(1024*1024),b''):digest.update(chunk)
+              if digest.hexdigest()!=sha: raise SystemExit('Frozen dependency byte mismatch; HOLD')
+          infos=list((home/'caches/9.9.4/transforms').glob('*/transformed/extracted/product-info.json'))
+          builds=[json.loads(p.read_text()) for p in infos]
+          if not any(str(p.get('buildNumber','')).removeprefix('IU-')=='263.7307.200' and p.get('version')=='2026.3' for p in builds): raise SystemExit('Exact expected IDEA build missing; HOLD')
+          print('Public hydration: exact IDEA 263.7307.200, Node 26.15.1, Kotlin 2.5.0 archives verified')
+          PY
+
+          # Diagnostic-only: even verified hydration does not run measured product arms.
+          echo "HYDRATION_DIAGNOSTIC_ONLY_PASS_NO_PRODUCT_AB"
