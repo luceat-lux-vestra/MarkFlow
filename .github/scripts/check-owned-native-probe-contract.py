@@ -260,7 +260,7 @@ def validate_restart_seed_observation(helper):
         task = 'runIdeForOwnedNativeFileEditorRuntimeNoJcefProbe'
         config = cwd / f'.intellijPlatform/sandbox/MarkFlow/IU-2026.3/config_{task}/workspace'
         config.mkdir(parents=True)
-        (config / 'test.xml').write_text("""
+        fixture_xml = """
 <project><component name="FileEditorManager"><leaf><file current-in-tab="true">
 <entry file="file://$PROJECT_DIR$/markflow-restart-fixture.md">
 <provider selected="true" editor-type-id="markflow-owned-native"><state>
@@ -270,7 +270,10 @@ vertical-scroll-offset="200" caret-line="55" unexpected="DO_NOT_LOG"/>
 <entry file="file:///different/project/markflow-restart-fixture.md"><provider editor-type-id="markflow-owned-native">
 <state><markflow-editor-state caret-offset="99999"/></state></provider></entry>
 </component></project>
-""")
+"""
+        xml_path = config / 'test.xml'
+        xml_path.write_text(fixture_xml)
+
         def run():
             return subprocess.run([sys.executable, '-c', diagnostic, str(evidence), '2026.3', task],
                                   cwd=cwd, capture_output=True, text=True, check=True).stdout
@@ -279,10 +282,47 @@ vertical-scroll-offset="200" caret-line="55" unexpected="DO_NOT_LOG"/>
         for marker in ("'caret': 100", "'anchor': 104", "'scroll': 200", "'currentInTab': True",
                        "'selectedProvider': True", "'caret-offset': '100'", "'vertical-scroll-offset': '200'"):
             require(marker in output, f'cold-restart seed diagnostic missing {marker}')
+        require('owned FileEditor restart seed persisted:' in output,
+                'complete valid v1 state must be reported as persisted')
         require('DO_NOT_LOG' not in output and '99999' not in output, 'seed diagnostic included unrelated data')
-        (config / 'test.xml').write_text('<malformed')
-        require('persisted: unavailable' in run(), 'missing/invalid persistence must be reported as unavailable')
-    print('Cold-restart seed observation: exact fixture, field allowlist, invalid XML PASS')
+
+        start = fixture_xml.index('<markflow-editor-state version=')
+        end = fixture_xml.index('/>', start) + 2
+        valid_state = fixture_xml[start:end]
+
+        def check_state(state, expected_status):
+            xml_path.write_text(fixture_xml[:start] + state + fixture_xml[end:])
+            observation = run()
+            prefix = 'owned FileEditor restart seed '
+            require(f'{prefix}{expected_status}:' in observation, f'seed status must be {expected_status}')
+            require((f'{prefix}persisted:' in observation) == (expected_status == 'persisted'),
+                    'missing or invalid state was mislabeled persisted')
+            require('DO_NOT_LOG' not in observation and '99999' not in observation,
+                    'seed invalid-state diagnostic included unrelated data')
+
+        check_state('', 'state-missing')
+        check_state(valid_state + valid_state, 'state-invalid')
+        for old, replacement in (
+            ('version="1"', 'version="2"'),
+            ('version="1"', ''),
+            ('caret-offset="100"', ''),
+            ('caret-offset="100"', 'caret-offset="-1"'),
+            ('caret-offset="100"', 'caret-offset="2147483648"'),
+            ('caret-offset="100"', 'caret-offset="DO_NOT_LOG"'),
+            ('vertical-scroll-offset="200"', 'vertical-scroll-offset="-1"'),
+            ('caret-line="55"', 'caret-line="-2"'),
+            ('selection-start="100"', 'selection-start="104"'),
+            ('selection-start="100"', 'selection-start="105"'),
+            ('selection-start="100"', 'selection-start="-1"'),
+        ):
+            require(old in valid_state, 'seed negative control did not mutate XML')
+            check_state(valid_state.replace(old, replacement), 'state-invalid')
+        check_state(valid_state.replace('selection-start="100"', 'selection-start="-1"')
+                    .replace('selection-end="104"', 'selection-end="-1"')
+                    .replace('caret-line="55"', 'caret-line="-1"'), 'persisted')
+        xml_path.write_text('<malformed')
+        require('restart seed unavailable:' in run(), 'unreadable workspace must be reported as unavailable')
+    print('Cold-restart seed observation: exact fixture, field allowlist, missing/invalid/valid coordinate controls PASS')
 
 
 def validate_restart_evidence(helper):

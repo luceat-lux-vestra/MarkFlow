@@ -318,7 +318,7 @@ try:
     candidates = sorted(config_root.glob(f'*/IU-{sys.argv[2]}/config_{sys.argv[3]}/workspace/*.xml'))
     candidates += [root / 'project-no-jcef/.idea/workspace.xml']
     fields = ('version', 'caret-offset', 'selection-start', 'selection-end', 'vertical-scroll-offset', 'caret-line')
-    found = False
+    found_provider = False
     fixture_path = (root / 'project-no-jcef/markflow-restart-fixture.md').resolve()
     fixture_urls = {f'file://{fixture_path}', 'file://$PROJECT_DIR$/markflow-restart-fixture.md'}
     for path in candidates[:16]:
@@ -339,21 +339,36 @@ try:
                 for provider in entry.findall('provider'):
                     if provider.get('editor-type-id') != 'markflow-owned-native':
                         continue
-                    found = True
-                    state = provider.find('state/markflow-editor-state')
+                    found_provider = True
+                    states = provider.findall('state/markflow-editor-state')
+                    state = states[0] if len(states) == 1 else None
                     coordinates = {} if state is None else {
                         key: state.get(key) for key in fields
-                        if re.fullmatch(r'-?[0-9]{1,10}', state.get(key, ''))
+                        if re.fullmatch(r'[+-]?[0-9]{1,10}', state.get(key, ''))
                     }
-                    print('owned FileEditor restart seed persisted:', {
+                    # Mirror the v1 provider's coordinate validation before calling
+                    # the seed payload persisted. This is diagnostic only: the real
+                    # restarted IDE must still restore the exact expected state.
+                    status = 'state-missing' if not states else 'state-invalid'
+                    if state is not None and coordinates.get('version') == '1' and all(
+                        key in coordinates for key in fields[1:]
+                    ):
+                        values = [int(coordinates[key]) for key in fields[1:]]
+                        caret, start, end, scroll, line = values
+                        if all(-(2**31) <= value <= 2**31 - 1 for value in values) and (
+                            caret >= 0 and scroll >= 0 and line >= -1
+                            and ((start == -1 and end == -1) or (0 <= start < end))
+                        ):
+                            status = 'persisted'
+                    print(f'owned FileEditor restart seed {status}:', {
                         'component': component.get('name'),
                         'workspaceKind': 'project' if path.parent.name == '.idea' else 'config',
                         'currentInTab': tab.get('current-in-tab') == 'true' if tab is not None and tab.tag == 'file' else None,
                         'selectedProvider': provider.get('selected') == 'true',
                         'coordinates': coordinates,
                     })
-    if not found:
-        print('owned FileEditor restart seed persisted: unavailable')
+    if not found_provider:
+        print('owned FileEditor restart seed unavailable: no matching provider in readable fixture workspace')
 except (OSError, ValueError, TypeError) as error:
     print('owned FileEditor restart seed diagnostic unavailable:', type(error).__name__)
 PY
