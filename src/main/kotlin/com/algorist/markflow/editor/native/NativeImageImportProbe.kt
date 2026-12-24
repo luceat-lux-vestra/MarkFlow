@@ -3,29 +3,40 @@ package com.algorist.markflow.editor.native
 import com.algorist.markflow.trust.NativeLocalImageResolver
 import com.algorist.markflow.trust.NativeLocalImageResult
 import com.google.gson.GsonBuilder
+import com.intellij.openapi.actionSystem.ActionManager
 import com.intellij.openapi.actionSystem.CommonDataKeys
+import com.intellij.openapi.actionSystem.IdeActions
 import com.intellij.openapi.actionSystem.impl.SimpleDataContext
 import com.intellij.openapi.application.ApplicationInfo
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.EDT
+import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.application.ReadAction
+import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.command.undo.UndoManager
 import com.intellij.openapi.editor.Document
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.EditorFactory
 import com.intellij.openapi.editor.FileDropEvent
+import com.intellij.openapi.editor.RangeMarker
+import com.intellij.openapi.editor.actionSystem.EditorAction
 import com.intellij.openapi.editor.actions.PasteAction
+import com.intellij.openapi.editor.ex.DocumentEx
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.fileEditor.FileEditorProvider
 import com.intellij.openapi.fileEditor.TextEditor
 import com.intellij.openapi.fileEditor.ex.FileEditorProviderManager
+import com.intellij.openapi.ide.CopyPasteManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.testFramework.LightVirtualFile
 import com.intellij.util.Producer
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.awt.Image
 import java.awt.datatransfer.DataFlavor
 import java.awt.datatransfer.StringSelection
@@ -39,11 +50,16 @@ import java.io.IOException
 import java.io.RandomAccessFile
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.Paths
+import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.FileTime
+import java.time.Instant
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.CRC32
 import javax.imageio.ImageIO
+import kotlin.coroutines.resume
 
 /** Production-independent real-IDE evidence for the accepted #150 / implemented #151 image-import contract. */
 internal object NativeImageImportProbe {
@@ -70,9 +86,11 @@ internal object NativeImageImportProbe {
         private val cases = mutableListOf<CaseResult>()
         private val roots = mutableListOf<Path>()
         private val baselineEditors = EditorFactory.getInstance().allEditors.size
+        private val progressOutput = output.resolveSibling("${output.fileName}.progress.log")
 
         suspend fun run() {
             ApplicationManager.getApplication().assertIsDispatchThread()
+            milestone("probe START", reset = true)
             try {
                 case("jcef-plugin-absent-import-path") {
                     val state = OptionalJcefProbeSupport.read()
@@ -216,30 +234,532 @@ internal object NativeImageImportProbe {
             val external = newRoot("clipboard-source-")
             val first = external.resolve("clip-a.png").also { writeImage(it, "png", 4, 3) }
             val second = external.resolve("clip-b.jpg").also { writeImage(it, "jpg", 5, 4) }
+            val provider = NativeImageImportPasteProvider()
             withFixture("files:\n") { fixture ->
-                val transferable = FileListTransferable(listOf(first.toFile(), second.toFile()))
-                val context = pasteContext(fixture, transferable)
-                val provider = NativeImageImportPasteProvider()
-                check(provider.isPasteEnabled(context))
-                fixture.editor.caretModel.moveToOffset(fixture.document.textLength)
-                provider.performPaste(context)
-                check(fixture.document.text.endsWith(
-                    "![clip-a](assets/clip-a.png)\n![clip-b](assets/clip-b.jpg)",
-                ))
+                withMarkFlowEditor(fixture) { owned ->
+                    val editor = owned.editor
+                    val transferable = FileListTransferable(listOf(first.toFile(), second.toFile()))
+                    check(provider.isPasteEnabled(pasteContext(fixture, editor, transferable))) {
+                        "owned file-list provider did not accept the payload"
+                    }
+                    editor.caretModel.moveToOffset(fixture.document.textLength)
+                    val before = fixture.document.text
+                    executeEditorPaste("owned-file-list", fixture, editor, transferable) {
+                        check(fixture.document.text == before && fixture.file.parent.findChild("assets") == null) {
+                            "file-list paste created source or assets before its deferred command boundary"
+                        }
+                    }
+                    check(fixture.document.text.endsWith(
+                        "![clip-a](assets/clip-a.png)\n![clip-b](assets/clip-b.jpg)",
+                    )) { "owned EditorPaste did not insert the ordered file-list references" }
+                }
             }
-            withFixture("image:\n") { fixture ->
-                val image = BufferedImage(7, 6, BufferedImage.TYPE_INT_ARGB)
-                val transferable = ImageTransferable(image)
-                val context = pasteContext(fixture, transferable)
-                val provider = NativeImageImportPasteProvider()
-                check(provider.isPasteEnabled(context))
-                fixture.editor.caretModel.moveToOffset(fixture.document.textLength)
-                provider.performPaste(context)
-                check(fixture.document.text.endsWith("![image](assets/image.png)"))
-                check(NativeLocalImageResolver.resolve(fixture.path, "assets/image.png") is NativeLocalImageResult.Success)
+            val image = BufferedImage(7, 6, BufferedImage.TYPE_INT_ARGB)
+            val pixel = 0x804BA6E7.toInt()
+            image.setRGB(1, 2, pixel)
+            val transferable = ImageTransferable(image)
+
+            // Exercise the actual bundled Markdown image paste on the same Document as an
+            // owned editor. Use a fresh fixture so the bundled PNG cannot affect the owned
+            // image-name collision and undo/redo evidence below.
+            withFixture("fallback:\n") { fixture ->
+                withMarkFlowEditor(fixture) {
+                    val regular = fixture.editor
+                    val before = fixture.document.text
+                    val context = pasteContext(fixture, regular, transferable)
+                    check(!provider.isPasteEnabled(context) && !provider.isPastePossible(context)) {
+                        "MarkFlow claimed the bundled editor's raster clipboard"
+                    }
+                    provider.performPaste(context)
+                    check(fixture.document.text == before && fixture.file.parent.findChild("assets") == null) {
+                        "direct unowned provider call changed source or created MarkFlow assets"
+                    }
+                    regular.caretModel.moveToOffset(fixture.document.textLength)
+                    executeEditorPaste("bundled-raster", fixture, regular, transferable)
+                    check(fixture.document.text == before + "![img.png](img.png)") {
+                        "bundled EditorPaste did not insert its own sibling PNG reference"
+                    }
+                    check(fixture.file.parent.findChild("assets") == null) {
+                        "bundled EditorPaste incorrectly created MarkFlow assets"
+                    }
+                    val bundled = checkNotNull(fixture.file.parent.findChild("img.png")) {
+                        "bundled EditorPaste did not create its sibling PNG"
+                    }
+                    bundled.inputStream.use { stream ->
+                        val png = checkNotNull(ImageIO.read(stream)) { "bundled PNG cannot be decoded" }
+                        check(png.width == 7 && png.height == 6 && png.getRGB(1, 2) == pixel) {
+                            "bundled PNG dimensions or pixels differ from the active raster clipboard"
+                        }
+                    }
+                }
             }
-            check(!NativeImageImportTransferable.isImageImportPayload(StringSelection("/tmp/looks-like-image.png")))
-            return "activeFileTransferable=true activeImageTransferable=true imageMaterializedPng=true plainTextAuthority=false"
+
+            withFixture("before\nREPLACE\nafter\n\n") { fixture ->
+                val before = fixture.document.text
+
+                // Both production providers are live for the exact same Document. The ordinary
+                // editor must not be claimed even when a caller skips the action update.
+                val regularContext = pasteContext(fixture, fixture.editor, transferable)
+                val expectedAfterSave = "before\n![image](assets/image.png)\nafter\n\n![image](assets/image-2.png)\n"
+                withMarkFlowEditor(fixture) { owned ->
+                    val editor = owned.editor
+                    check(!provider.isPasteEnabled(regularContext)) { "unowned raster provider enabled" }
+                    check(!provider.isPastePossible(regularContext)) { "unowned raster provider possible" }
+                    provider.performPaste(regularContext)
+                    check(fixture.document.text == before) { "unowned provider changed source" }
+                    check(fixture.file.parent.findChild("assets") == null) { "unowned provider created assets" }
+
+                    val context = pasteContext(fixture, editor, transferable)
+                    checkNotNull(editor.caretModel.addCaret(editor.offsetToVisualPosition(1))) { "secondary caret was not added" }
+                    check(!provider.isPasteEnabled(context)) { "multicaret raster provider enabled" }
+                    provider.performPaste(context)
+                    check(fixture.document.text == before) { "multicaret provider changed source" }
+                    check(fixture.file.parent.findChild("assets") == null) { "multicaret provider created assets" }
+                    editor.caretModel.removeSecondaryCarets()
+
+                    val insert = before.indexOf("REPLACE")
+                    editor.selectionModel.setSelection(insert, insert + "REPLACE".length)
+                    check(provider.isPasteEnabled(context)) { "single-caret owned raster provider disabled" }
+                    try {
+                        executeEditorPaste("owned-raster-selection", fixture, editor, transferable) {
+                            check(fixture.document.text == before && fixture.file.parent.findChild("assets") == null) {
+                                "raster paste created source or assets before its deferred command boundary"
+                            }
+                            // The queued transaction must already own the original bounded PNG.
+                            CopyPasteManager.getInstance().setContents(StringSelection("later clipboard payload"))
+                            image.setRGB(1, 2, pixel xor 0x00FFFFFF)
+                        }
+                    } finally {
+                        image.setRGB(1, 2, pixel)
+                    }
+                    val afterFirstPaste = "before\n![image](assets/image.png)\nafter\n\n"
+                    check(fixture.document.text == afterFirstPaste) { "owned EditorPaste did not replace the exact selection" }
+                    val firstAsset = checkNotNull(fixture.file.parent.findChild("assets")?.findChild("image.png")) {
+                        "owned raster EditorPaste did not create image.png"
+                    }
+                    val undo = UndoManager.getInstance(project)
+                    check(undo.isUndoAvailable(owned)) { "owned clipboard command has no editor undo" }
+                    milestone("owned-raster-selection Undo START")
+                    undo.undo(owned)
+                    milestone("owned-raster-selection Undo END")
+                    check(fixture.document.text == before && firstAsset.isValid) { "owned clipboard undo changed the asset or wrong source" }
+                    check(undo.isRedoAvailable(owned)) { "owned clipboard command has no editor redo" }
+                    milestone("owned-raster-selection Redo START")
+                    undo.redo(owned)
+                    milestone("owned-raster-selection Redo END")
+                    check(fixture.document.text == afterFirstPaste && firstAsset.isValid) { "owned clipboard redo changed the asset or wrong source" }
+                    check(firstAsset.parent.children.map { it.name } == listOf("image.png")) { "owned clipboard redo recopied the asset" }
+
+                    val secondImage = BufferedImage(7, 6, BufferedImage.TYPE_INT_ARGB)
+                    secondImage.setRGB(1, 2, pixel xor 0x00FFFFFF)
+                    editor.selectionModel.removeSelection()
+                    editor.caretModel.moveToOffset(fixture.document.textLength)
+                    executeEditorPaste("owned-raster-eof", fixture, editor, ImageTransferable(secondImage))
+                    check(fixture.document.text == expectedAfterSave.dropLast(1)) {
+                        "EOF paste must not introduce its own separator"
+                    }
+                }
+
+                // Normal Save adds the final separator required by the project EditorConfig.
+                val documentManager = FileDocumentManager.getInstance()
+                milestone("clipboard Save START")
+                documentManager.saveDocument(fixture.document)
+                milestone("clipboard Save END")
+                check(!documentManager.isDocumentUnsaved(fixture.document)) {
+                    "clipboard fixture remained dirty after Save"
+                }
+                check(fixture.document.text == expectedAfterSave) {
+                    "normal Save did not preserve clipboard source plus the required final newline"
+                }
+                val primary = fixture.file.parent.findChild("assets")?.findChild("image.png")
+                    ?: error("first clipboard PNG is absent from VFS")
+                val secondary = fixture.file.parent.findChild("assets")?.findChild("image-2.png")
+                    ?: error("second clipboard PNG is absent from VFS")
+                primary.inputStream.use { stream ->
+                    check(ImageIO.read(stream).getRGB(1, 2) == pixel) { "first VFS clipboard PNG pixel differs" }
+                }
+                val primaryPath = primary.toNioPath()
+                val secondaryPath = secondary.toNioPath()
+                milestone("clipboard disk verification START")
+                verifyClipboardFilesOnDisk(
+                    mapOf(
+                        fixture.path to expectedAfterSave.toByteArray(StandardCharsets.UTF_8),
+                        primaryPath to primary.contentsToByteArray(),
+                        secondaryPath to secondary.contentsToByteArray(),
+                    ),
+                )
+                withContext(Dispatchers.IO) {
+                    listOf(primaryPath to pixel, secondaryPath to (pixel xor 0x00FFFFFF)).forEach { (path, color) ->
+                        val png = ImageIO.read(path.toFile())
+                        check(png.width == 7 && png.height == 6 && png.getRGB(1, 2) == color) {
+                            "disk clipboard PNG dimensions or pixels differ: ${path.fileName}"
+                        }
+                    }
+                }
+                milestone("clipboard disk verification END")
+                milestone("clipboard reopen START")
+                fixture.reopen()
+                milestone("clipboard reopen END")
+                check(fixture.document.text == expectedAfterSave) { "plain editor reopen changed saved clipboard source" }
+                check(NativeLocalImageResolver.resolve(fixture.path, "assets/image.png") is NativeLocalImageResult.Success) {
+                    "first saved clipboard PNG is not resolvable"
+                }
+                check(NativeLocalImageResolver.resolve(fixture.path, "assets/image-2.png") is NativeLocalImageResult.Success) {
+                    "second saved clipboard PNG is not resolvable"
+                }
+            }
+            deferredClipboardRaceCases(external, transferable)
+            guardedClipboardCases(transferable)
+            clipboardPriorUndoCase(transferable)
+            check(!NativeImageImportTransferable.isImageImportPayload(StringSelection("/tmp/looks-like-image.png"))) {
+                "plain text incorrectly grants clipboard image authority"
+            }
+            return "activeFileTransferable=true activeImageTransferable=true imageMaterializedPng=true " +
+                "plainTextAuthority=false sameDocumentOtherEditorDelegates=true editorPasteAction=true " +
+                "multicaretCreatesNothing=true selectionReplaced=true collisionNoOverwrite=true " +
+                "rasterEofPaste=true clipboardUndoRedoPreservesAsset=true " +
+                "savedSourceAndPngPixelsVerified=true plainEditorReopenedExact=true " +
+                "commandBoundaryDeferred=true clipboardSnapshotPreserved=true " +
+                "staleCaretRejected=true staleSourceRejected=true staleOwnerRejected=true " +
+                "staleClipboardFileRejected=true queuedStalePasteRejected=true priorUndoPreserved=true " +
+                "editUndoRejected=true guardedSelectionRejected=true guardedInsertionRejected=true " +
+                "guardAddedBeforeCommitRejected=true guardedBoundaryPreserved=true queuedReadOnlyRejected=true"
+        }
+
+        private suspend fun deferredClipboardRaceCases(external: Path, transferable: Transferable) {
+            withFixture("stale-caret\n") { fixture ->
+                withMarkFlowEditor(fixture) { owned ->
+                    val editor = owned.editor
+                    val before = fixture.document.text
+                    editor.caretModel.moveToOffset(before.length)
+                    executeEditorPaste("stale-caret", fixture, editor, transferable) {
+                        editor.caretModel.moveToOffset(0)
+                    }
+                    check(fixture.document.text == before) { "stale caret paste changed source" }
+                    checkNoClipboardAssets(fixture)
+                }
+            }
+            withFixture("stale-source\n") { fixture ->
+                withMarkFlowEditor(fixture) { owned ->
+                    val editor = owned.editor
+                    val before = fixture.document.text
+                    editor.caretModel.moveToOffset(before.length)
+                    executeEditorPaste("stale-source", fixture, editor, transferable) {
+                        WriteCommandAction.writeCommandAction(project).withName("Probe intervening source edit").run<RuntimeException> {
+                            fixture.document.insertString(0, "intervening\n")
+                        }
+                    }
+                    check(fixture.document.text == "intervening\n$before") { "stale paste changed the intervening source edit" }
+                    checkNoClipboardAssets(fixture)
+                }
+            }
+            withFixture("edit-undo-race\n") { fixture ->
+                withMarkFlowEditor(fixture) { owned ->
+                    val editor = owned.editor
+                    val document = fixture.document as DocumentEx
+                    val before = document.text
+                    val stamp = document.modificationStamp
+                    val sequence = document.modificationSequence
+                    editor.caretModel.moveToOffset(before.length)
+                    executeEditorPaste("edit-undo-race", fixture, editor, transferable) {
+                        WriteCommandAction.writeCommandAction(project).withName("Probe intervening undoable edit").run<RuntimeException> {
+                            document.insertString(0, "intervening\n")
+                        }
+                        val undo = UndoManager.getInstance(project)
+                        check(undo.isUndoAvailable(owned))
+                        undo.undo(owned)
+                        editor.selectionModel.removeSelection()
+                        editor.caretModel.moveToOffset(before.length)
+                        check(document.text == before && document.modificationStamp == stamp) {
+                            "intervening Undo did not restore the original text and restorable stamp"
+                        }
+                        check(document.modificationSequence > sequence) { "intervening edits lost their monotonic sequence" }
+                    }
+                    check(document.text == before) { "paste committed after an intervening edit and Undo" }
+                    checkNoClipboardAssets(fixture)
+                }
+            }
+            withFixture("stale-owner\n") { fixture ->
+                withMarkFlowEditor(fixture) { owned ->
+                    val editor = owned.editor
+                    val before = fixture.document.text
+                    editor.caretModel.moveToOffset(before.length)
+                    try {
+                        executeEditorPaste("stale-owner", fixture, editor, transferable) {
+                            NativeImagePasteOwner.unregister(editor)
+                        }
+                        check(fixture.document.text == before) { "revoked owner paste changed source" }
+                        checkNoClipboardAssets(fixture)
+                    } finally {
+                        NativeImagePasteOwner.register(editor)
+                    }
+                }
+            }
+            withFixture("queued-paste:\n") { fixture ->
+                withMarkFlowEditor(fixture) { owned ->
+                    val editor = owned.editor
+                    val before = fixture.document.text
+                    editor.caretModel.moveToOffset(before.length)
+                    executeEditorPaste("queued-first", fixture, editor, transferable) {
+                        // Two gestures captured against the same pre-edit source. The first
+                        // may commit; the second must not be silently applied at a stale caret.
+                        fireEditorPaste("queued-second", fixture, editor, transferable)
+                        check(fixture.document.text == before)
+                        checkNoClipboardAssets(fixture)
+                    }
+                    check(fixture.document.text == before + "![image](assets/image.png)") {
+                        "queued stale paste added the wrong payload"
+                    }
+                    val assets = checkNotNull(fixture.file.parent.findChild("assets"))
+                    check(assets.children.map { it.name } == listOf("image.png")) {
+                        "queued stale paste created an unexpected second asset"
+                    }
+                }
+            }
+            val changed = external.resolve("changed.png").also { writeImage(it, "png", 3, 4) }
+            val modified = Files.getLastModifiedTime(changed)
+            withFixture("stale-file\n") { fixture ->
+                withMarkFlowEditor(fixture) { owned ->
+                    val editor = owned.editor
+                    val before = fixture.document.text
+                    editor.caretModel.moveToOffset(before.length)
+                    executeEditorPaste("stale-file", fixture, editor, FileListTransferable(listOf(changed.toFile()))) {
+                        writeImage(changed, "png", 7, 5)
+                        Files.setLastModifiedTime(changed, FileTime.fromMillis(modified.toMillis() + 2_000))
+                    }
+                    check(fixture.document.text == before) { "changed clipboard file paste modified source" }
+                    checkNoClipboardAssets(fixture)
+                }
+            }
+        }
+
+        private suspend fun guardedClipboardCases(transferable: Transferable) {
+            withFixture("guarded-selection\n") { fixture ->
+                withMarkFlowEditor(fixture) { owned ->
+                    val before = fixture.document.text
+                    val guard = fixture.document.createGuardedBlock(3, 8)
+                    try {
+                        owned.editor.selectionModel.setSelection(1, 10)
+                        check(fixture.document.getRangeGuard(1, 10) === guard)
+                        executeEditorPaste("guarded-selection", fixture, owned.editor, transferable)
+                        check(fixture.document.text == before) { "image paste changed a guarded selection" }
+                        checkNoClipboardAssets(fixture)
+                    } finally {
+                        fixture.document.removeGuardedBlock(guard)
+                    }
+                }
+            }
+            withFixture("guarded-insertion\n") { fixture ->
+                withMarkFlowEditor(fixture) { owned ->
+                    val before = fixture.document.text
+                    val guard = fixture.document.createGuardedBlock(2, 8)
+                    try {
+                        owned.editor.caretModel.moveToOffset(4)
+                        check(fixture.document.getOffsetGuard(4) === guard)
+                        executeEditorPaste("guarded-insertion", fixture, owned.editor, transferable)
+                        check(fixture.document.text == before) { "image paste inserted inside a guarded fragment" }
+                        checkNoClipboardAssets(fixture)
+                    } finally {
+                        fixture.document.removeGuardedBlock(guard)
+                    }
+                }
+            }
+            withFixture("late-guarded-insertion\n") { fixture ->
+                withMarkFlowEditor(fixture) { owned ->
+                    val document = fixture.document as DocumentEx
+                    val before = document.text
+                    val stamp = document.modificationStamp
+                    val sequence = document.modificationSequence
+                    owned.editor.caretModel.moveToOffset(4)
+                    var guard: RangeMarker? = null
+                    try {
+                        executeEditorPaste("late-guarded-insertion", fixture, owned.editor, transferable) {
+                            checkNoClipboardAssets(fixture)
+                            guard = document.createGuardedBlock(2, 8)
+                            check(document.getOffsetGuard(4) != null)
+                            check(document.modificationStamp == stamp && document.modificationSequence == sequence) {
+                                "guard-only change must exercise independent range revalidation"
+                            }
+                        }
+                        check(document.text == before) { "image paste ignored a guard added before queued commit" }
+                        checkNoClipboardAssets(fixture)
+                    } finally {
+                        guard?.let(document::removeGuardedBlock)
+                    }
+                }
+            }
+            withFixture("guard-boundary\n") { fixture ->
+                withMarkFlowEditor(fixture) { owned ->
+                    val document = fixture.document
+                    val before = document.text
+                    val guard = document.createGuardedBlock(0, 5)
+                    guard.isGreedyToRight = false
+                    try {
+                        owned.editor.caretModel.moveToOffset(5)
+                        check(document.getOffsetGuard(5) == null)
+                        executeEditorPaste("unguarded-boundary", fixture, owned.editor, transferable)
+                        val expected = before.substring(0, 5) + "![image](assets/image.png)" + before.substring(5)
+                        check(document.text == expected) { "non-greedy unguarded boundary incorrectly rejected the image" }
+                        check(document.text.substring(guard.startOffset, guard.endOffset) == before.substring(0, 5)) {
+                            "boundary paste modified guarded source"
+                        }
+                        check(fixture.file.parent.findChild("assets")?.findChild("image.png")?.isValid == true)
+                    } finally {
+                        document.removeGuardedBlock(guard)
+                    }
+                }
+            }
+            withFixture("late-read-only\n") { fixture ->
+                withMarkFlowEditor(fixture) { owned ->
+                    val before = fixture.document.text
+                    owned.editor.caretModel.moveToOffset(before.length)
+                    try {
+                        executeEditorPaste("late-read-only", fixture, owned.editor, transferable) {
+                            fixture.document.setReadOnly(true)
+                        }
+                        check(fixture.document.text == before) { "queued clipboard paste edited a read-only document" }
+                        checkNoClipboardAssets(fixture)
+                    } finally {
+                        fixture.document.setReadOnly(false)
+                    }
+                }
+            }
+        }
+
+        private fun checkNoClipboardAssets(fixture: Fixture) {
+            check(fixture.file.parent.findChild("assets") == null &&
+                !Files.exists(fixture.root.resolve("assets"), LinkOption.NOFOLLOW_LINKS)
+            ) {
+                "rejected deferred clipboard paste created assets"
+            }
+        }
+
+        private suspend fun clipboardPriorUndoCase(transferable: Transferable) {
+            withFixture("prior\n") { fixture ->
+                withMarkFlowEditor(fixture) { owned ->
+                    val editor = owned.editor
+                    val initial = fixture.document.text
+                    WriteCommandAction.writeCommandAction(project).withName("Probe preceding source edit").run<RuntimeException> {
+                        fixture.document.insertString(0, "edit\n")
+                    }
+                    val beforePaste = "edit\n$initial"
+                    check(fixture.document.text == beforePaste)
+                    editor.caretModel.moveToOffset(beforePaste.length)
+                    executeEditorPaste("prior-undo", fixture, editor, transferable)
+                    val afterPaste = beforePaste + "![image](assets/image.png)"
+                    check(fixture.document.text == afterPaste)
+                    val asset = checkNotNull(fixture.file.parent.findChild("assets")?.findChild("image.png"))
+                    val undo = UndoManager.getInstance(project)
+                    check(undo.isUndoAvailable(owned))
+                    undo.undo(owned)
+                    check(fixture.document.text == beforePaste && asset.isValid) { "clipboard Undo consumed prior source edit or asset" }
+                    check(undo.isUndoAvailable(owned))
+                    undo.undo(owned)
+                    check(fixture.document.text == initial && asset.isValid) { "prior independent Undo was lost" }
+                    check(undo.isRedoAvailable(owned))
+                    undo.redo(owned)
+                    check(fixture.document.text == beforePaste && asset.isValid) { "prior independent Redo was lost" }
+                    check(undo.isRedoAvailable(owned))
+                    undo.redo(owned)
+                    check(fixture.document.text == afterPaste && asset.isValid) { "clipboard Redo lost source or asset" }
+                    check(asset.parent.children.map { it.name } == listOf("image.png")) { "independent clipboard Redo recopied asset" }
+                }
+            }
+        }
+
+        private suspend fun verifyClipboardFilesOnDisk(expected: Map<Path, ByteArray>) {
+            // IntelliJ may defer VFS writes. Check an independent filesystem reader after the
+            // normal Save action; do not use a test-only flush or treat cached VFS bytes as disk proof.
+            withContext(Dispatchers.IO) {
+                var pending = expected.entries.filterNot { (path, bytes) -> diskMatches(path, bytes) }
+                val matched = withTimeoutOrNull(5_000) {
+                    while (pending.isNotEmpty()) {
+                        delay(25)
+                        pending = expected.entries.filterNot { (path, bytes) -> diskMatches(path, bytes) }
+                    }
+                    true
+                }
+                check(matched == true) {
+                    "disk content did not match after Save: " +
+                        pending.joinToString { entry -> entry.key.fileName.toString() }
+                }
+            }
+        }
+
+        private fun diskMatches(path: Path, bytes: ByteArray): Boolean = try {
+            Files.readAllBytes(path).contentEquals(bytes)
+        } catch (_: IOException) {
+            false
+        }
+
+        private inline fun <T> withMarkFlowEditor(fixture: Fixture, block: (MarkFlowOwnedNativeFileEditor) -> T): T {
+            val provider = FileEditorProviderManager.getInstance()
+                .getProvider(MarkFlowOwnedNativeFileEditorProvider.EDITOR_TYPE_ID)
+                ?: error("MarkFlow production editor provider unavailable")
+            val editor = provider.createEditor(project, fixture.file)
+            try {
+                check(editor is MarkFlowOwnedNativeFileEditor) { "owned provider did not create a MarkFlow file editor" }
+                check(editor.editor !== fixture.editor && editor.editor.document === fixture.document) {
+                    "owned and bundled editors do not share exactly the fixture Document"
+                }
+                return block(editor)
+            } finally {
+                provider.disposeEditor(editor)
+            }
+        }
+
+        private suspend fun executeEditorPaste(
+            label: String,
+            fixture: Fixture,
+            editor: Editor,
+            transferable: Transferable,
+            afterActionReturned: () -> Unit = {},
+        ) {
+            fireEditorPaste(label, fixture, editor, transferable)
+            afterActionReturned()
+
+            // Both the real provider's post-command transaction and this FIFO barrier are
+            // scheduled on EDT in the same modality. Do not poll or manufacture source edits.
+            milestone("$label paste queue START")
+            val drained = withTimeoutOrNull(10_000) {
+                suspendCancellableCoroutine<Unit> { continuation ->
+                    ApplicationManager.getApplication().invokeLater(Runnable {
+                        if (continuation.isActive) continuation.resume(Unit)
+                    }, ModalityState.current())
+                }
+                true
+            }
+            check(drained == true) { "registered EditorPaste queue did not drain" }
+            milestone("$label paste queue END")
+        }
+
+        private fun fireEditorPaste(label: String, fixture: Fixture, editor: Editor, transferable: Transferable) {
+            val clipboard = CopyPasteManager.getInstance()
+            milestone("$label clipboard.setContents START")
+            clipboard.setContents(transferable)
+            milestone("$label clipboard.setContents END")
+            milestone("$label clipboard.getContents START")
+            val active = checkNotNull(clipboard.getContents()) { "active clipboard is empty after setting the fixture" }
+            milestone("$label clipboard.getContents END")
+            when {
+                transferable.isDataFlavorSupported(DataFlavor.javaFileListFlavor) -> {
+                    check(active.isDataFlavorSupported(DataFlavor.javaFileListFlavor)) { "active clipboard lost file-list flavor" }
+                    check(active.getTransferData(DataFlavor.javaFileListFlavor) ==
+                        transferable.getTransferData(DataFlavor.javaFileListFlavor)) { "active clipboard file order or contents differ" }
+                }
+                transferable.isDataFlavorSupported(DataFlavor.imageFlavor) -> {
+                    check(active.isDataFlavorSupported(DataFlavor.imageFlavor)) { "active clipboard lost image flavor" }
+                    check(active.getTransferData(DataFlavor.imageFlavor) is Image) { "active clipboard raster is not an Image" }
+                }
+                else -> error("unexpected clipboard probe flavor")
+            }
+            // Run the registered platform action, which owns the real document-aware command
+            // and write boundaries. Do not wrap the raw handler in a synthetic write command.
+            val action = ActionManager.getInstance().getAction(IdeActions.ACTION_EDITOR_PASTE) as? EditorAction
+                ?: error("registered EditorPaste action is unavailable or is not an EditorAction")
+            milestone("$label EditorPaste START")
+            action.actionPerformed(editor, pasteContext(fixture, editor, active))
+            milestone("$label EditorPaste END")
         }
 
         private suspend fun fileDropCase(): String {
@@ -415,7 +935,32 @@ internal object NativeImageImportProbe {
                 check(fixture.document.text == before)
                 check(fixture.file.parent.findChild("assets") == null) { "asset survived failed source command rollback" }
             }
-            return "vfsWriteFailureRolledBack=true sourceCommandFailureRolledBack=true sourceStable=true partialAssets=false"
+            withFixture("guarded source failure\n") { fixture ->
+                val before = fixture.document.text
+                fixture.editor.caretModel.moveToOffset(4)
+                var guard: RangeMarker? = null
+                try {
+                    val result = NativeImageImportService.import(
+                        fixture.editor,
+                        listOf(NativeImageImportInput.LocalFile(source)),
+                        hooks = NativeImageImportTestHooks(
+                            beforeSourceEdit = {
+                                check(fixture.file.parent.findChild("assets")?.findChild("failure.png")?.isValid == true) {
+                                    "guard rollback must be exercised after asset creation"
+                                }
+                                guard = fixture.document.createGuardedBlock(2, 8)
+                            },
+                        ),
+                    )
+                    check(result is NativeImageImportResult.Failure && result.code == NativeImageImportFailureCode.READ_ONLY)
+                    check(fixture.document.text == before)
+                    checkNoClipboardAssets(fixture)
+                } finally {
+                    guard?.let(fixture.document::removeGuardedBlock)
+                }
+            }
+            return "vfsWriteFailureRolledBack=true sourceCommandFailureRolledBack=true sourceStable=true partialAssets=false " +
+                "guardedSourceRollback=true"
         }
 
         private suspend fun rollbackDiagnosticCase(): String {
@@ -458,11 +1003,15 @@ internal object NativeImageImportProbe {
                     ?: error("imported VFS asset missing")
                 val undo = UndoManager.getInstance(project)
                 check(undo.isUndoAvailable(fixture.fileEditor))
+                milestone("direct-import Undo START")
                 undo.undo(fixture.fileEditor)
+                milestone("direct-import Undo END")
                 check(fixture.document.text == before)
                 check(asset.isValid) { "editor undo deleted imported asset" }
                 check(undo.isRedoAvailable(fixture.fileEditor))
+                milestone("direct-import Redo START")
                 undo.redo(fixture.fileEditor)
+                milestone("direct-import Redo END")
                 check(fixture.document.text == after)
                 check(asset.isValid)
                 check(fixture.file.parent.findChild("assets")?.findChild("undo-2.png") == null) { "redo recopied asset" }
@@ -517,10 +1066,10 @@ internal object NativeImageImportProbe {
             }
         }
 
-        private fun pasteContext(fixture: Fixture, transferable: Transferable) =
+        private fun pasteContext(fixture: Fixture, editor: Editor, transferable: Transferable) =
             SimpleDataContext.builder()
                 .add(CommonDataKeys.PROJECT, project)
-                .add(CommonDataKeys.EDITOR, fixture.editor)
+                .add(CommonDataKeys.EDITOR, editor)
                 .add(CommonDataKeys.VIRTUAL_FILE, fixture.file)
                 .add(PasteAction.TRANSFERABLE_PROVIDER, Producer { transferable })
                 .build()
@@ -612,16 +1161,39 @@ internal object NativeImageImportProbe {
             output.writeInt(crc.value.toInt())
         }
 
+        // Fixed scenario labels only: no source text,
+        // clipboard values, file paths, dialog text or credentials.
+        // A separately closed write per milestone preserves the last completed boundary even
+        // when the IDE is terminated before finish() can produce the authoritative evidence.
+        private fun milestone(label: String, reset: Boolean = false) {
+            val line = "${Instant.now()} native-image-import $label\n"
+            System.out.print(line)
+            System.out.flush()
+            try {
+                progressOutput.parent?.let(Files::createDirectories)
+                val mode = if (reset) StandardOpenOption.TRUNCATE_EXISTING else StandardOpenOption.APPEND
+                Files.writeString(progressOutput, line, StandardCharsets.UTF_8, StandardOpenOption.CREATE, mode)
+            } catch (failure: IOException) {
+                System.err.println("native-image-import milestone write failed: ${failure.javaClass.simpleName}")
+                System.err.flush()
+            }
+        }
+
         private suspend fun case(id: String, block: suspend () -> String) {
+            milestone("case $id START")
             val result = try {
                 CaseResult(id, "PASS", block())
             } catch (failure: Throwable) {
-                CaseResult(id, "FAIL", "${failure.javaClass.simpleName}: ${failure.message ?: "no message"}")
+                val frame = failure.stackTrace.firstOrNull { it.className.startsWith("com.algorist.markflow.") }
+                val location = frame?.let { " at ${it.className}.${it.methodName}:${it.lineNumber}" }.orEmpty()
+                CaseResult(id, "FAIL", "${failure.javaClass.simpleName}: ${failure.message ?: "no message"}$location")
             }
             cases += result
+            milestone("case $id END ${result.outcome}")
         }
 
         private fun finish() {
+            milestone("probe finish START")
             val verdict = if (cases.isNotEmpty() && cases.all { it.outcome == "PASS" }) "PASS" else "FAIL"
             val evidence = Evidence(
                 schemaVersion = 1,
@@ -633,8 +1205,10 @@ internal object NativeImageImportProbe {
             try {
                 output.parent?.let(Files::createDirectories)
                 Files.writeString(output, gson.toJson(evidence), StandardCharsets.UTF_8)
+                milestone("probe evidence written")
             } finally {
                 roots.asReversed().forEach { root -> runCatching { root.toFile().deleteRecursively() } }
+                milestone("probe exit START")
                 ApplicationManager.getApplication().exit(true, true, false)
             }
         }
