@@ -5,6 +5,7 @@ import com.google.gson.GsonBuilder
 import com.intellij.openapi.actionSystem.DataContext
 import com.intellij.openapi.application.ApplicationInfo
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.command.CommandProcessor
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.command.undo.UndoManager
@@ -26,12 +27,14 @@ import com.intellij.openapi.fileEditor.impl.EditorHistoryManager
 import com.intellij.openapi.keymap.KeymapManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.startup.ProjectActivity
+import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.util.JDOMUtil
 import com.intellij.openapi.actionSystem.IdeActions
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VirtualFile
-import com.intellij.ui.ComponentUtil
 import com.intellij.util.concurrency.AppExecutorUtil
+import com.intellij.util.ui.update.Activatable
+import com.intellij.util.ui.update.UiNotifyConnector
 import org.jdom.Element
 import java.awt.event.InputMethodEvent
 import java.awt.font.TextHitInfo
@@ -44,6 +47,8 @@ import java.text.AttributedString
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import javax.swing.JComponent
+import javax.swing.JFrame
 
 /**
  * Maintained real-IDE runtime evidence for the production MarkFlow-owned native FileEditor.
@@ -297,22 +302,42 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                         // A later restore must supersede an earlier pending viewport,
                         // including history saved before that editor becomes visible.
                         check(!ApplicationManager.getApplication().isUnitTestMode &&
-                            !ComponentUtil.isShowing(split.editor.contentComponent, false)) {
+                            !initialViewportShowing(split.editor.contentComponent)) {
                             "deferred viewport fixture must exercise a hidden editor in a real IDE"
                         }
+                    }
+                    val pendingConnector = onEdt {
+                        val content = split.editor.contentComponent
+                        val before = content.hierarchyListeners.filterIsInstance<UiNotifyConnector>().toSet()
                         val snapshot = split.getState(FileEditorStateLevel.FULL) as MarkFlowOwnedNativeFileEditorState
                         split.setState(snapshot.copy(verticalScrollOffset = 120))
+                        val first = content.hierarchyListeners.filterIsInstance<UiNotifyConnector>()
+                            .single { it !in before }
                         split.setState(snapshot.copy(verticalScrollOffset = 240))
+                        val second = content.hierarchyListeners.filterIsInstance<UiNotifyConnector>()
+                            .single { it !in before }
+                        check(second !== first && content.hierarchyListeners.none { it === first }) {
+                            "a superseded hidden restore retained its notification owner"
+                        }
                         val pending = split.getState(FileEditorStateLevel.FULL) as MarkFlowOwnedNativeFileEditorState
                         check(pending.verticalScrollOffset == 240)
                         check(pending.caretOffset == snapshot.caretOffset)
+                        second
                     }
+                    val splitContent = onEdt { split.editor.contentComponent }
                     // Disposing a never-shown editor must cancel its pending restore.
-                    onEdt { ownedProvider.disposeEditor(split) }
+                    onEdt {
+                        ownedProvider.disposeEditor(split)
+                        check(splitContent.hierarchyListeners.none { it === pendingConnector }) {
+                            "disposal retained the pending viewport notification owner"
+                        }
+                    }
                     check(onEdt { split.editor.isDisposed })
                     directEditors.remove(ownedProvider to split)
                     check(onEdt { NativeMarkFlowProductionLifecycle.ownedController(owned.editor) != null })
-                    "sameDocument=true perEditorCaret=true perEditorPresentation=true splitDisposed=true"
+                    verifyViewportRestoreOnShow(ownedProvider, plain)
+                    "sameDocument=true perEditorCaret=true perEditorPresentation=true splitDisposed=true " +
+                        "hiddenRestoreSuperseded=true hiddenRestoreDisposed=true shownRestore=true visibleRestore=true"
                 }
 
                 case("file-editor-state") {
@@ -759,7 +784,7 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                         history.includeCurrentCommandAsNavigation()
                         caret.moveToOffset(offset)
                         history.setCurrentCommandHasMoves()
-                    }, "MarkFlow probe navigation", Any())
+                    }, "MarkFlow Probe Navigation", Any())
                     check(caret.offset == offset)
                 }
                 caret.moveToOffset(first)
@@ -971,6 +996,90 @@ internal object OwnedNativeFileEditorRuntimeProbe {
             TextHitInfo.afterOffset(0),
             TextHitInfo.afterOffset(0),
         )
+
+        private fun initialViewportShowing(component: JComponent): Boolean {
+            // Observe the pinned platform's initial lifecycle event, including
+            // force-show markers. Swing visibility alone is not equivalent.
+            var showing: Boolean? = null
+            val witness = UiNotifyConnector.installOn(component, object : Activatable {
+                override fun showNotify() {
+                    showing = true
+                }
+
+                override fun hideNotify() {
+                    showing = false
+                }
+            }, true)
+            try {
+                return checkNotNull(showing) { "viewport visibility witness did not report its initial state" }
+            } finally {
+                Disposer.dispose(witness)
+            }
+        }
+
+        private fun verifyViewportRestoreOnShow(provider: FileEditorProvider, fixture: Fixture) {
+            val shown = onEdt { provider.createEditor(project, fixture.file) }
+            check(shown is MarkFlowOwnedNativeFileEditor)
+            directEditors += provider to shown
+            val frame = onEdt { JFrame("MarkFlow Viewport Restore Probe") }
+            try {
+                val source = fixture.document.text
+                val stamp = fixture.document.modificationStamp
+                val snapshot = onEdt {
+                    val content = shown.editor.contentComponent
+                    check(!initialViewportShowing(content))
+                    val state = shown.getState(FileEditorStateLevel.FULL) as MarkFlowOwnedNativeFileEditorState
+                    shown.setState(state.copy(verticalScrollOffset = 120))
+                    shown.setState(state.copy(verticalScrollOffset = 240))
+                    check((shown.getState(FileEditorStateLevel.FULL) as MarkFlowOwnedNativeFileEditorState)
+                        .verticalScrollOffset == 240)
+                    frame.setAutoRequestFocus(false)
+                    frame.contentPane.add(shown.getComponent())
+                    frame.setSize(800, 500)
+                    frame.isVisible = true
+                    frame.validate()
+                    state
+                }
+                // The 263 connector queues hierarchy-show work on the EDT at the
+                // current modality. Wait for a FIFO barrier, not a repeated retry.
+                val shownBarrier = CountDownLatch(1)
+                onEdt {
+                    ApplicationManager.getApplication().invokeLater(
+                        { shownBarrier.countDown() }, ModalityState.current(),
+                    )
+                }
+                check(shownBarrier.await(10, TimeUnit.SECONDS)) { "shown viewport lifecycle callback did not drain" }
+                onEdt {
+                    check(initialViewportShowing(shown.editor.contentComponent))
+                    check(shown.editor.scrollingModel.verticalScrollOffset == 240) {
+                        "first-show restore did not apply the newest hidden viewport"
+                    }
+                    check(shown.editor.caretModel.primaryCaret.offset == snapshot.caretOffset)
+                    // A visible editor must consume each state synchronously; a
+                    // later notification must not overwrite the newest viewport.
+                    shown.setState(snapshot.copy(verticalScrollOffset = 180))
+                    check(shown.editor.scrollingModel.verticalScrollOffset == 180)
+                    shown.setState(snapshot.copy(verticalScrollOffset = 320))
+                    check(shown.editor.scrollingModel.verticalScrollOffset == 320)
+                    check((shown.getState(FileEditorStateLevel.FULL) as MarkFlowOwnedNativeFileEditorState)
+                        .verticalScrollOffset == 320)
+                    check(fixture.document.text == source && fixture.document.modificationStamp == stamp)
+                }
+            } finally {
+                onEdt {
+                    try {
+                        frame.contentPane.remove(shown.getComponent())
+                    } finally {
+                        try {
+                            frame.dispose()
+                        } finally {
+                            provider.disposeEditor(shown)
+                            directEditors.remove(provider to shown)
+                        }
+                    }
+                }
+            }
+        }
 
         private fun plainSource(): String = buildString {
             append("# Leap 2 plain runtime evidence\n\n")

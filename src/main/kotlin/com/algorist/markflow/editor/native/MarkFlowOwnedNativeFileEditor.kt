@@ -17,7 +17,7 @@ import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.util.UserDataHolderBase
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.pom.Navigatable
-import com.intellij.ui.ComponentUtil
+import com.intellij.util.ui.update.Activatable
 import com.intellij.util.ui.update.UiNotifyConnector
 import org.jdom.Element
 import java.beans.PropertyChangeListener
@@ -102,9 +102,18 @@ internal class MarkFlowOwnedNativeFileEditor(
     private val propertyChanges = PropertyChangeSupport(this)
     private var disposed = false
     private var presentationAttached = false
-    private val viewportRestoreLifetime = Disposer.newDisposable("MarkFlow owned viewport restore")
     private var pendingVerticalScrollOffset: Int? = null
-    private var viewportRestoreScheduled = false
+    private var viewportRestoreRegistration: ViewportRestoreRegistration? = null
+
+    private class ViewportRestoreRegistration {
+        var connector: UiNotifyConnector? = null
+
+        fun disposeConnector() {
+            val current = connector
+            connector = null
+            if (current != null) Disposer.dispose(current)
+        }
+    }
 
     init {
         ApplicationManager.getApplication().assertIsDispatchThread()
@@ -162,18 +171,45 @@ internal class MarkFlowOwnedNativeFileEditor(
         // The 263 EditorComposite restores state before attaching and laying out
         // the editor UI. Match its bundled TextEditorProvider first-show behavior:
         // a scroll applied while hidden can be displaced by the initial layout.
-        val content = editor.contentComponent
-        if (ApplicationManager.getApplication().isUnitTestMode || ComponentUtil.isShowing(content, false)) {
+        cancelViewportRestoreRegistration()
+        if (ApplicationManager.getApplication().isUnitTestMode) {
             restorePendingViewport()
-        } else if (!viewportRestoreScheduled) {
-            viewportRestoreScheduled = true
-            // This is the same 263 FileEditor lifecycle API used by the bundled
-            // provider, including platform force-show notifications.
-            UiNotifyConnector.doWhenFirstShown(content, Runnable {
-                viewportRestoreScheduled = false
-                restorePendingViewport()
-            }, viewportRestoreLifetime)
+        } else {
+            registerViewportRestore()
         }
+    }
+
+    private fun registerViewportRestore() {
+        // IDEA 263's UiNotifyConnector supports platform force-show notifications.
+        // installOn delivers an initial show/hide synchronously before returning,
+        // then defers subsequent hierarchy events. Publish ownership before setup:
+        // a visible editor may consume the restore immediately, or re-enter setState.
+        val registration = ViewportRestoreRegistration()
+        viewportRestoreRegistration = registration
+        val connector = UiNotifyConnector.installOn(editor.contentComponent, object : Activatable {
+            override fun showNotify() {
+                if (viewportRestoreRegistration !== registration) return
+                viewportRestoreRegistration = null
+                try {
+                    restorePendingViewport()
+                } finally {
+                    registration.disposeConnector()
+                }
+            }
+        }, true)
+        if (viewportRestoreRegistration === registration) {
+            registration.connector = connector
+        } else {
+            // The initial notification consumed or superseded this registration.
+            // Do not retain or register a completed connector after setup returns.
+            Disposer.dispose(connector)
+        }
+    }
+
+    private fun cancelViewportRestoreRegistration() {
+        val registration = viewportRestoreRegistration
+        viewportRestoreRegistration = null
+        registration?.disposeConnector()
     }
 
     private fun restorePendingViewport() {
@@ -208,7 +244,7 @@ internal class MarkFlowOwnedNativeFileEditor(
         ApplicationManager.getApplication().assertIsDispatchThread()
         disposed = true
         pendingVerticalScrollOffset = null
-        Disposer.dispose(viewportRestoreLifetime)
+        cancelViewportRestoreRegistration()
         NativeImagePasteOwner.unregister(editor)
         try {
             if (presentationAttached) {
