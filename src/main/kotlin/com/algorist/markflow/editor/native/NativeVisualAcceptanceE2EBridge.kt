@@ -17,6 +17,7 @@ import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.ex.EditorEx
 import com.intellij.openapi.editor.ex.EditorMarkupModel
 import com.intellij.openapi.editor.ex.EditorSettingsExternalizable
+import com.intellij.openapi.editor.impl.DocumentMarkupModel
 import com.intellij.openapi.editor.colors.EditorColors
 import com.intellij.openapi.editor.colors.EditorColorsManager
 import com.intellij.openapi.editor.markup.HighlighterLayer
@@ -46,6 +47,7 @@ internal object NativeVisualAcceptanceE2EBridge {
         "org.intellij.plugins.markdown.editor.tables.ui.MarkdownTableInlayProvider"
     private const val PLATFORM_MARKDOWN_TABLE_INLAY_KEY_NAME = "MarkdownDisableTableInlaysKey"
     private const val PLATFORM_MARKDOWN_CODE_FENCE_BACKGROUND_KEY_NAME = "MARKDOWN_CODE_FENCE_BACKGROUND"
+    private const val PLATFORM_MARKDOWN_BLOCK_QUOTE_KEY_NAME = "MARKDOWN_BLOCK_QUOTE"
     private var platformMarkdownTableInlayListenerInstalled = false
     private val platformMarkdownTableInlayKey: Key<Boolean> by lazy {
         Class.forName(
@@ -414,6 +416,7 @@ internal object NativeVisualAcceptanceE2EBridge {
         val rawHtml = controller.rawHtmlEvidenceSnapshot()
         val linkSemantic = linkSemanticEvidence(editor, controller)
         val platformFenceBackground = platformFenceBackgroundEvidence(editor, controller)
+        val platformQuoteBackground = platformQuoteBackgroundEvidence(editor, controller)
 
         return listOf(
             "headingModels=${ordinary.headingModels}",
@@ -428,6 +431,12 @@ internal object NativeVisualAcceptanceE2EBridge {
             "linkMaintainedAttributes=${linkSemantic.maintainedAttributes}",
             "linkSemanticReady=${linkSemantic.ready}",
             "blockquoteInlays=${ordinary.blockQuoteInlays}",
+            "platformQuoteBackgroundModels=${platformQuoteBackground.models}",
+            "platformQuoteBackgroundModelStartOffset=${platformQuoteBackground.modelStartOffset}",
+            "platformQuoteBackgroundModelEndOffset=${platformQuoteBackground.modelEndOffset}",
+            "platformQuoteBackgroundExactBody=${platformQuoteBackground.exactBody}",
+            "platformQuoteBackgroundExactLineBreak=${platformQuoteBackground.exactLineBreak}",
+            "platformQuoteBackgroundReady=${platformQuoteBackground.ready}",
             "fencedInlays=${ordinary.fencedCodeInlays}",
             "indentedInlays=${ordinary.indentedCodeInlays}",
             "platformFenceBackgroundModels=${platformFenceBackground.models}",
@@ -528,6 +537,45 @@ internal object NativeVisualAcceptanceE2EBridge {
         )
     }
 
+    private fun platformQuoteBackgroundEvidence(
+        editor: Editor,
+        controller: NativePresentationController,
+    ): VisualPlatformBlockQuoteEvidence {
+        val source = editor.document.immutableCharSequence.toString()
+        val plan = controller.currentPlan
+        val quotes = plan
+            ?.takeIf { it.identity.source == source }
+            ?.projections
+            ?.filter { it.kind == NativeProjectionKind.BLOCK_QUOTE }
+            ?.map { it.sourceRange }
+            .orEmpty()
+        // IDEA 263 MarkdownHighlightingAnnotator asynchronously paints both the
+        // quote body and its trailing LF. That one-character annotation is what
+        // extends the native quote background across the folded line. Reading
+        // only editor-owned inlays cannot prove the platform daemon has arrived.
+        // Observe the existing document markup; do not create or refresh it.
+        val semanticRanges = if (quotes.size == 1) {
+            DocumentMarkupModel.forDocument(editor.document, editor.project, false)
+                ?.allHighlighters.orEmpty()
+                .mapNotNull { highlighter ->
+                    val key = highlighter.textAttributesKey
+                    val background = key?.let { editor.colorsScheme.getAttributes(it)?.backgroundColor }
+                    if (highlighter.isValid &&
+                        key?.externalName == PLATFORM_MARKDOWN_BLOCK_QUOTE_KEY_NAME &&
+                        highlighter.layer == HighlighterLayer.ADDITIONAL_SYNTAX &&
+                        highlighter.targetArea == HighlighterTargetArea.EXACT_RANGE &&
+                        background != null &&
+                        highlighter.getTextAttributes(editor.colorsScheme)?.backgroundColor == background &&
+                        highlighter.startOffset >= 0 && highlighter.endOffset > highlighter.startOffset &&
+                        highlighter.endOffset <= source.length
+                    ) {
+                        ProjectionRange(highlighter.startOffset, highlighter.endOffset)
+                    } else null
+                }
+        } else emptyList()
+        return visualPlatformBlockQuoteReadiness(source, quotes, semanticRanges)
+    }
+
     private data class VisualPlatformFenceBackgroundEvidence(
         val models: Int,
         val highlighters: Int,
@@ -589,6 +637,42 @@ internal object NativeVisualAcceptanceE2EBridge {
     }
 
     private fun format(value: Double): String = String.format(Locale.ROOT, "%.3f", value)
+}
+
+/** Readiness for the single-line blockquote in the structure visual fixture. */
+internal data class VisualPlatformBlockQuoteEvidence(
+    val models: Int,
+    val modelStartOffset: Int,
+    val modelEndOffset: Int,
+    val exactBody: Int,
+    val exactLineBreak: Int,
+    val ready: Int,
+)
+
+internal fun visualPlatformBlockQuoteReadiness(
+    source: String,
+    quotes: List<ProjectionRange>,
+    semanticRanges: List<ProjectionRange>,
+): VisualPlatformBlockQuoteEvidence {
+    val quote = quotes.singleOrNull()
+    val valid = quote != null &&
+        quote.endOffset < source.length &&
+        source[quote.startOffset] == '>' &&
+        source[quote.endOffset] == '\n' &&
+        '\n' !in source.substring(quote.startOffset, quote.endOffset)
+    val body = if (valid) semanticRanges.count { it == quote } else 0
+    val lineBreak = if (valid) {
+        val end = checkNotNull(quote).endOffset
+        semanticRanges.count { it.startOffset == end && it.endOffset == end + 1 }
+    } else 0
+    return VisualPlatformBlockQuoteEvidence(
+        models = quotes.size,
+        modelStartOffset = quote?.startOffset ?: -1,
+        modelEndOffset = quote?.endOffset ?: -1,
+        exactBody = body,
+        exactLineBreak = lineBreak,
+        ready = if (valid && body == 1 && lineBreak == 1) 1 else 0,
+    )
 }
 
 /**

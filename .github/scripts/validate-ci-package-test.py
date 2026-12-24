@@ -81,21 +81,58 @@ with tempfile.TemporaryDirectory() as directory:
         raise SystemExit("canonical producer accepted missing SDK property")
 print("canonical producer platform resolution: two controls passed")
 
-native_guard = workflow_step(native_workflow, "Require canonical package when primary probes are routed")
-for package_id, platform, accepted in (
-    ("123", "2026.3", True),
-    ("", "2026.3", False),
-    ("abc", "2026.3", False),
-    ("0", "2026.3", False),
-    ("123", "", False),
-    ("123", "invalid", False),
+native_guard = workflow_step(native_workflow, "Require canonical package when native probes are routed")
+for event, allow_local, package_id, platform, accepted in (
+    ("pull_request", "false", "123", "2026.3", True),
+    ("pull_request", "false", "", "2026.3", False),
+    ("pull_request", "false", "abc", "2026.3", False),
+    ("pull_request", "false", "0", "2026.3", False),
+    ("pull_request", "false", "123", "", False),
+    ("pull_request", "false", "123", "invalid", False),
+    ("pull_request", "false", "123", "2026.2.3", False),
+    ("pull_request", "true", "", "", True),
+    ("pull_request", "true", "", "2026.3", False),
+    ("pull_request", "true", "123", "2026.2.3", False),
+    ("push", "false", "", "", False),
+    ("push", "false", "123", "2026.3", True),
+    ("workflow_dispatch", "false", "", "", True),
+    ("workflow_dispatch", "false", "123", "2026.3", True),
+    ("workflow_dispatch", "false", "", "2026.3", False),
 ):
     result = subprocess.run(["bash", "-c", native_guard], env={
-        **os.environ, "PRIMARY_ID": package_id, "PRIMARY_PLATFORM": platform,
+        **os.environ, "GITHUB_EVENT_NAME": event, "ALLOW_LOCAL_PRIMARY": allow_local,
+        "PRIMARY_ID": package_id, "PRIMARY_PLATFORM": platform, "NATIVE_FLOOR_PLATFORM": "2026.3",
     }, capture_output=True, text=True, check=False)
     if (result.returncode == 0) != accepted:
-        raise SystemExit(f"Native shared package identity guard failed: {package_id}/{platform}")
-print("Native shared package identity: six controls passed")
+        raise SystemExit(f"Native shared package guard failed: {event}/{allow_local}/{package_id}/{platform}")
+print("Native shared package identity: fifteen controls passed")
+
+route = workflow_step(native_workflow, "Route native evidence by changed files")
+with tempfile.TemporaryDirectory() as directory:
+    root = Path(directory)
+    for event, force, path, expected_count in (
+        ("pull_request", "false", "README.md", 0),
+        ("pull_request", "false", "gradle.properties", 8),
+        ("pull_request", "false", "src/main/kotlin/com/algorist/markflow/renderer/Example.kt", 2),
+        ("pull_request", "true", "README.md", 8),
+        ("push", "false", "README.md", 8),
+    ):
+        output = root / "output"
+        output.unlink(missing_ok=True)
+        result = subprocess.run(["bash", "-c", 'gh() { printf "%s\\n" "$CHANGED_PATH"; }\n' + route],
+                                cwd=root, env={**os.environ, "EVENT_NAME": event,
+                                    "FORCE_ALL_PROBES": force, "CHANGED_PATH": path,
+                                    "GITHUB_REPOSITORY": "fixture/fixture", "PR_NUMBER": "123",
+                                    "GITHUB_OUTPUT": str(output), "RUNNER_TEMP": str(root)},
+                                capture_output=True, text=True, check=False)
+        if result.returncode:
+            raise SystemExit(f"Native route fixture failed: {result.stdout} {result.stderr}")
+        flags = dict(line.split("=", 1) for line in output.read_text().splitlines())
+        aggregate = flags.pop("run_any_native", None)
+        if (len(flags) != 8 or sum(value == "true" for value in flags.values()) != expected_count
+                or aggregate != ("true" if expected_count else "false")):
+            raise SystemExit(f"Native route aggregate mismatch: {event}/{force}/{path}: {flags}/{aggregate}")
+print("Native route aggregation: five controls passed")
 
 # The manual-only Starter fallback retains its explicit SDK build.
 producer = workflow_step(starter_workflow, "Build exact plugin artifact once")
@@ -153,7 +190,22 @@ with tempfile.TemporaryDirectory() as directory:
                                 capture_output=True, text=True, check=False)
         if (result.returncode == 0) != accepted:
             raise SystemExit(f"Native checkout identity control failed: {expected}")
+    runtime = workflow_step(native_workflow, "Require the maintained IDE runtime at the exact source")
+    for expected, props, accepted in (
+        (sha, "platformVersion = 2026.3\n", True),
+        (sha, "platformVersion = 2026.2.3\n", False),
+        (sha, "platformVersion = 2026.3\nplatformVersion = 2026.3\n", False),
+        (sha, "otherProperty = 2026.3\n", False),
+        ("b" * 40, "platformVersion = 2026.3\n", False),
+    ):
+        (root / "gradle.properties").write_text(props)
+        result = subprocess.run(["bash", "-c", runtime], cwd=root,
+                                env={**os.environ, "SOURCE_SHA": expected, "NATIVE_FLOOR_PLATFORM": "2026.3"},
+                                capture_output=True, text=True, check=False)
+        if (result.returncode == 0) != accepted:
+            raise SystemExit(f"Native current SDK/checkout guard failed: {expected}/{props}")
 print("Native checkout identity: three controls passed")
+print("Native maintained runtime: five controls passed")
 
 dispatch_command = workflow_step(workflow, "Validate canonical package")
 with tempfile.TemporaryDirectory() as directory:

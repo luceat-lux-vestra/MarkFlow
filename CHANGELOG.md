@@ -10,7 +10,7 @@ The unreleased line describes the current native-editor implementation. Browser-
 - Completed the Architecture Leap to IntelliJ-native authoritative `Document`/`Editor` editing with source-neutral projection; the superseded browser editor/session/protocol stack is removed.
 - Preserved original Markdown formatting during save by keeping the raw source text stable.
 - Performance optimizations.
-- Raised the minimum IDE to IntelliJ IDEA 2026.2 (`pluginSinceBuild` from `252` to `262`) and aligned the platform target and the Java toolchain (21 to 25) with it.
+- Raised the minimum IDE to IntelliJ IDEA 2026.3 (`pluginSinceBuild` from `252` to `263`) and aligned the platform target and the Java toolchain (21 to 25) with it. IDEA 2026.2 and earlier are not eligible for this release.
 - IDE_SYNC now sends the captured IDE background, foreground, selection, and border palette through the runtime-settings contract; `LIGHT` and `DARK` remain explicit overrides.
 - IDE_SYNC Mermaid appearance now derives arrow, node, and label colors from the captured palette and invalidates only when Mermaid-relevant palette values change.
 
