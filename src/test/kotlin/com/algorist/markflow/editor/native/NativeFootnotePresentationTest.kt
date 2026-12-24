@@ -3,20 +3,167 @@ package com.algorist.markflow.editor.native
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.command.undo.UndoManager
 import com.intellij.openapi.editor.DefaultLanguageHighlighterColors
+import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.EditorFactory
+import com.intellij.openapi.editor.FoldRegion
 import com.intellij.openapi.editor.colors.EditorColors
 import com.intellij.openapi.editor.colors.EditorColorsManager
 import com.intellij.openapi.editor.colors.EditorColorsScheme
 import com.intellij.openapi.editor.ex.EditorEx
+import com.intellij.openapi.editor.ex.FoldingModelEx
 import com.intellij.openapi.editor.markup.TextAttributes
 import com.intellij.openapi.editor.event.EditorMouseEvent
 import com.intellij.openapi.editor.event.EditorMouseEventArea
 import com.intellij.openapi.fileEditor.impl.text.TextEditorProvider
+import com.intellij.testFramework.EditorTestUtil
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import java.awt.event.MouseEvent
 
 class NativeFootnotePresentationTest : BasePlatformTestCase() {
+    fun testNeverExpandingForeignFoldBlocksOverlappingFootnoteAndRecovers() {
+        verifyNeverExpandingForeignFold(
+            fixtureName = "footnote-foreign-never-expand.md",
+            expectedRange = { _, reference ->
+                ProjectionRange(reference.startOffset - 1, reference.endOffset + 1)
+            },
+        ) { editor, range ->
+            val folding = editor.foldingModel as FoldingModelEx
+            var region: FoldRegion? = null
+            folding.runBatchFoldingOperationDoNotCollapseCaret {
+                region = folding.createFoldRegion(range.startOffset, range.endOffset, "Foreign", null, true)
+            }
+            checkNotNull(region)
+        }
+    }
+
+    fun testForeignCustomLineFoldBlocksOverlappingFootnoteAndRecovers() {
+        verifyNeverExpandingForeignFold(
+            fixtureName = "footnote-foreign-custom-line.md",
+            expectedRange = { editor, reference ->
+                val document = editor.document
+                val line = document.getLineNumber(reference.startOffset)
+                ProjectionRange(document.getLineStartOffset(line), document.getLineEndOffset(line))
+            },
+        ) { editor, range ->
+            val line = editor.document.getLineNumber(range.startOffset)
+            // The pinned SDK's public test helper creates the real whole-line
+            // custom region through the editor's folding model. Keep assertions
+            // on the stable FoldRegion contract, not the experimental renderer type.
+            checkNotNull(EditorTestUtil.addCustomFoldRegion(editor, line, line, 32, 24))
+        }
+    }
+
+    private fun verifyNeverExpandingForeignFold(
+        fixtureName: String,
+        expectedRange: (Editor, ProjectionRange) -> ProjectionRange,
+        createForeign: (Editor, ProjectionRange) -> FoldRegion,
+    ) {
+        val source = """Text before [^one] after.
+
+[^one]: Definition.
+
+Tail
+"""
+        myFixture.configureByText(fixtureName, source)
+        val editor = myFixture.editor
+        val document = editor.document
+        val folding = editor.foldingModel
+        val tail = source.indexOf("Tail") + 1
+        editor.caretModel.moveToOffset(tail)
+        editor.selectionModel.removeSelection()
+        val stamp = document.modificationStamp
+        val plan = NativeMarkdownProjectionPlanner.plan(ProjectionSnapshot.capture(document, 0L))
+        val reference = plan.projections.single { it.kind == NativeProjectionKind.FOOTNOTE_REFERENCE }.sourceRange
+        val foreignRange = expectedRange(editor, reference)
+        val controller = NativeFootnotePresentationController(editor)
+        var foreign: FoldRegion? = null
+
+        fun verifySourceAndCaret() {
+            assertEquals(source, document.text)
+            assertEquals(stamp, document.modificationStamp)
+            assertEquals(tail, editor.caretModel.primaryCaret.offset)
+            assertFalse(editor.selectionModel.hasSelection())
+        }
+
+        fun verifyPresented(vararg expected: FootnoteRole) {
+            val markers = editor.inlayModel.getInlineElementsInRange(0, document.textLength)
+                .mapNotNull { it.renderer as? NativeFootnoteMarkerRenderer }
+            assertEquals(expected.size, markers.size)
+            assertEquals(expected.toSet(), markers.map { it.role }.toSet())
+            assertEquals(expected.size, controller.evidenceSnapshot().fullyPresented)
+            assertEquals(expected.size, controller.evidenceSnapshot().ownedFolds)
+            verifySourceAndCaret()
+        }
+
+        fun verifyForeign(region: FoldRegion) {
+            assertTrue(region.isValid)
+            assertTrue(region.shouldNeverExpand())
+            assertFalse(region.isExpanded)
+            assertTrue(region.startOffset < reference.endOffset && reference.startOffset < region.endOffset)
+            assertTrue(folding.allFoldRegions.any { it === region })
+            verifySourceAndCaret()
+        }
+
+        fun installForeign(): FoldRegion = createForeign(editor, foreignRange).also { region ->
+            foreign = region
+            assertEquals(foreignRange.startOffset, region.startOffset)
+            assertEquals(foreignRange.endOffset, region.endOffset)
+            verifyForeign(region)
+            folding.runBatchFoldingOperationDoNotCollapseCaret {
+                region.isExpanded = true
+            }
+            verifyForeign(region)
+        }
+
+        fun removeForeign(region: FoldRegion) {
+            folding.runBatchFoldingOperationDoNotCollapseCaret {
+                folding.removeFoldRegion(region)
+            }
+            assertFalse(region.isValid)
+            foreign = null
+        }
+
+        try {
+            controller.applyPlan(plan, true)
+            verifyPresented(FootnoteRole.REFERENCE, FootnoteRole.DEFINITION)
+            controller.applyPlan(plan, false)
+            verifyPresented()
+
+            val first = installForeign()
+            controller.applyPlan(plan, true)
+            verifyPresented(FootnoteRole.DEFINITION)
+            verifyForeign(first)
+
+            removeForeign(first)
+            controller.refreshActivity(plan, true)
+            verifyPresented(FootnoteRole.REFERENCE, FootnoteRole.DEFINITION)
+
+            controller.applyPlan(plan, false)
+            verifyPresented()
+            val second = installForeign()
+            controller.applyPlan(plan, true)
+            verifyPresented(FootnoteRole.DEFINITION)
+            verifyForeign(second)
+            controller.dispose()
+            verifyForeign(second)
+            assertTrue(editor.inlayModel.getInlineElementsInRange(0, document.textLength)
+                .none { it.renderer is NativeFootnoteMarkerRenderer })
+            removeForeign(second)
+            verifySourceAndCaret()
+        } finally {
+            try {
+                controller.dispose()
+            } finally {
+                foreign?.takeIf { it.isValid }?.let { region ->
+                    folding.runBatchFoldingOperationDoNotCollapseCaret {
+                        folding.removeFoldRegion(region)
+                    }
+                }
+            }
+        }
+    }
+
     fun testParentPresentationControllerWiresFootnoteOwner() {
         val source = """Reference.[^one]
 
