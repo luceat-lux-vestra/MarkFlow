@@ -8,6 +8,7 @@ import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import java.awt.BorderLayout
 import java.awt.Color
+import java.awt.Dimension
 import java.awt.Font
 import java.awt.FontMetrics
 import java.awt.Graphics
@@ -17,6 +18,7 @@ import java.awt.image.BufferedImage
 import java.util.concurrent.TimeUnit
 import javax.swing.JComponent
 import javax.swing.JFrame
+import javax.swing.JPanel
 
 class NativeTablePresentationControllerTest : BasePlatformTestCase() {
     fun testParserProvenRowsBecomeStructuredTableModelWithoutSourceReconstruction() {
@@ -163,21 +165,36 @@ After
         editor.caretModel.moveToOffset(document.textLength)
         val originalParent = editor.component.parent
         val window = JFrame("MarkFlow table viewport relayout")
+        val reserve = JPanel().apply { preferredSize = Dimension(0, 0) }
         var controller: NativePresentationController? = null
         try {
             window.contentPane.add(editor.component, BorderLayout.CENTER)
+            window.contentPane.add(reserve, BorderLayout.EAST)
+            val chrome = NativePresentationLayoutPolicy(editor).tableChrome()
+            val expandedViewportTarget = chrome.maximumColumnWidth * 2 + chrome.viewportInset * 2 + 1
+            val naturalSize = editor.component.preferredSize
+            // Pack one broad, showing frame. Resize the real editor viewport through its
+            // sibling layout reserve rather than depending on a second native peer resize
+            // acknowledgement (the Xvfb fixture can retain the preceding narrow frame).
+            window.contentPane.preferredSize = Dimension(
+                expandedViewportTarget + naturalSize.width.coerceAtLeast(1), naturalSize.height.coerceAtLeast(1),
+            )
             window.pack()
             window.isVisible = true
-            awaitTableViewport(window, editor, "packed", window.width) { it > 0 }
+            val fixedFrameWidth = window.width
+            awaitTableViewport(window, editor, reserve, "packed broad", fixedFrameWidth, 0) {
+                it >= expandedViewportTarget
+            }
             assertTrue(editor.contentComponent.isShowing)
-            val chrome = NativePresentationLayoutPolicy(editor).tableChrome()
-            val frameChrome = (window.width - editor.scrollingModel.visibleArea.width).coerceAtLeast(0)
-            val narrowFrameWidth = frameChrome + chrome.minimumColumnWidth
+            val packedViewport = editor.scrollingModel.visibleArea.width
+            val reservedWidth = packedViewport - chrome.minimumColumnWidth
+            assertTrue(reservedWidth > 0)
             val narrowViewportLimit = chrome.gridWidth(listOf(chrome.minimumColumnWidth, chrome.minimumColumnWidth)) +
                 chrome.viewportInset * 2
-            window.setSize(narrowFrameWidth, window.height)
+            reserve.preferredSize = Dimension(reservedWidth, 0)
+            window.contentPane.invalidate()
             window.validate()
-            awaitTableViewport(window, editor, "narrow (below $narrowViewportLimit)", narrowFrameWidth) {
+            awaitTableViewport(window, editor, reserve, "narrow (below $narrowViewportLimit)", fixedFrameWidth, reservedWidth) {
                 it in 1 until narrowViewportLimit
             }
             controller = NativePresentationController(editor = editor, richPresentationEnabled = { true })
@@ -192,11 +209,14 @@ After
                 "Table inlay creation must retain the narrow viewport: actual=$narrowViewport, limit=$narrowViewportLimit",
                 narrowViewport in 1 until narrowViewportLimit,
             )
-            val expandedFrameWidth = frameChrome + chrome.maximumColumnWidth * 2 + chrome.viewportInset * 2 + 1
-            window.setSize(expandedFrameWidth, window.height)
+            // Negative control: the actual narrow geometry must not satisfy the broad oracle.
+            assertTrue(narrowViewport < expandedViewportTarget)
+            assertEquals(reservedWidth, reserve.width)
+            reserve.preferredSize = Dimension(0, 0)
+            window.contentPane.invalidate()
             window.validate()
-            awaitTableViewport(window, editor, "expanded (above $narrowViewport)", expandedFrameWidth) {
-                it > narrowViewport
+            awaitTableViewport(window, editor, reserve, "expanded (above $narrowViewport)", fixedFrameWidth, 0) {
+                it > narrowViewport && it >= expandedViewportTarget
             }
             assertTrue(editor.scrollingModel.visibleArea.width > narrowViewport)
             assertTrue(inlay.isValid)
@@ -228,22 +248,26 @@ After
         assertEquals(stamp, document.modificationStamp)
     }
 
-    // Window peer resize delivery may lag behind a single event-queue drain under Xvfb.
-    // Wait for actual fixture viewport geometry only, never for a renderer/inlay assertion.
+    // Observe actual showing editor and sibling geometry in the fixed frame.
+    // Wait for fixture viewport geometry only, never for a renderer/inlay assertion.
     private fun awaitTableViewport(
         window: JFrame,
         editor: EditorImpl,
+        reserve: JPanel,
         stage: String,
-        requestedFrameWidth: Int,
+        expectedFrameWidth: Int,
+        expectedReserveWidth: Int,
         acceptsWidth: (Int) -> Boolean,
     ) {
         fun geometry(): String =
-            "Table viewport $stage: requestedFrame=$requestedFrameWidth, actualFrame=${window.width}, " +
+            "Table viewport $stage: expectedFrame=$expectedFrameWidth, actualFrame=${window.width}, " +
+                "expectedReserve=$expectedReserveWidth, actualReserve=${reserve.width}, " +
                 "contentPane=${window.contentPane.width}, editor=${editor.component.width}, " +
                 "visibleArea=${editor.scrollingModel.visibleArea.width}, showing=${editor.contentComponent.isShowing}"
 
         fun isReady(): Boolean =
-            editor.contentComponent.isShowing && acceptsWidth(editor.scrollingModel.visibleArea.width)
+            window.width == expectedFrameWidth && reserve.width == expectedReserveWidth &&
+                editor.contentComponent.isShowing && acceptsWidth(editor.scrollingModel.visibleArea.width)
 
         PlatformTestUtil.waitWithEventsDispatching({ geometry() }, { isReady() }, 5)
         // Preserve the normal event drain after resize before checking the production inlays.
