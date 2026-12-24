@@ -1,5 +1,6 @@
 package com.algorist.markflow.editor.native
 
+import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.FoldRegion
 import com.intellij.openapi.editor.impl.EditorImpl
 import com.intellij.openapi.editor.markup.TextAttributes
@@ -7,12 +8,14 @@ import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import java.awt.BorderLayout
 import java.awt.Color
+import java.awt.Font
 import java.awt.FontMetrics
 import java.awt.Graphics
 import java.awt.Rectangle
 import java.awt.RenderingHints
 import java.awt.image.BufferedImage
 import java.util.concurrent.TimeUnit
+import javax.swing.JComponent
 import javax.swing.JFrame
 
 class NativeTablePresentationControllerTest : BasePlatformTestCase() {
@@ -306,11 +309,9 @@ After
         val component = editor.contentComponent
         val font = component.font
         val texts = listOf("escaped | pipe", "code | literal")
-        // Keep real whole-run widths and Graphics2D output; model separately rounded
-        // glyph advances deterministically instead of depending on host fonts/JBR hinting.
-        val measureText: (FontMetrics, String) -> Int = { metrics, text ->
-            metrics.stringWidth(text) + if (text.length == 1) 4 else 0
-        }
+        // Simulate overeager isolated-glyph rounding on the FontMetrics itself,
+        // including the direct measurement path used by the old clipping loop.
+        val measuredEditor = editorWithRoundedGlyphMetrics(editor) { width -> width + maxOf(4, width) }
         val (document, stamp) = editor.document.let { it to it.modificationStamp }
         val plan = NativeMarkdownProjectionPlanner.plan(ProjectionSnapshot.capture(document, 0L))
         val model = NativeTableProjectionPlanner.plan(plan).single()
@@ -319,8 +320,8 @@ After
         try {
             val inlay = editor.inlayModel.getBlockElementsInRange(0, document.textLength)
                 .single { it.renderer is NativeTableInlayRenderer }
-            val renderer = NativeTableInlayRenderer(editor, model, measureText)
-            val chrome = NativePresentationLayoutPolicy(editor).tableChrome()
+            val renderer = NativeTableInlayRenderer(measuredEditor, model)
+            val chrome = NativePresentationLayoutPolicy(measuredEditor).tableChrome()
             val columns = renderer.columnWidths(chrome, Int.MAX_VALUE)
             val width = chrome.gridWidth(columns)
             val height = chrome.gridHeight(2)
@@ -335,7 +336,7 @@ After
                 foregroundColor = Color.BLACK
                 backgroundColor = Color.WHITE
             }
-            val metrics = component.getFontMetrics(font)
+            val metrics = measuredEditor.contentComponent.getFontMetrics(font)
             val baseline = chrome.rowHeight + maxOf(
                 metrics.ascent + chrome.baselineInset,
                 (chrome.rowHeight + metrics.ascent - metrics.descent) / 2,
@@ -346,8 +347,9 @@ After
                 expectedGraphics.font = font
                 var x = 0
                 texts.forEachIndexed { index, text ->
-                    val whole = measureText(metrics, text)
-                    val isolated = text.sumOf { measureText(metrics, it.toString()) }
+                    val whole = metrics.stringWidth(text)
+                    assertEquals(component.getFontMetrics(font).stringWidth(text), whole)
+                    val isolated = text.sumOf { metrics.stringWidth(it.toString()) }
                     val available = chrome.contentWidth(columns[index])
                     assertTrue("fixture must fit the full run but not its separately rounded glyphs: $text",
                         whole <= available && isolated > available)
@@ -394,17 +396,16 @@ After
             val inlay = editor.inlayModel.getBlockElementsInRange(0, document.textLength)
                 .single { it.renderer is NativeTableInlayRenderer }
             val font = editor.contentComponent.font
-            val metrics = editor.contentComponent.getFontMetrics(font)
+            // Model the opposite rounding direction: isolated advances undercount,
+            // whereas complete prefix measurement and ellipsis retain actual widths.
+            val measuredEditor = editorWithRoundedGlyphMetrics(editor) { width -> width / 2 }
+            val metrics = measuredEditor.contentComponent.getFontMetrics(font)
+            val realMetrics = editor.contentComponent.getFontMetrics(font)
             val ellipsis = "…"
             val ellipsisWidth = metrics.stringWidth(ellipsis)
-            // Model the opposite rounding direction from the fitting-run regression.
-            // Drawing and measurement for the whole visible prefix remain real.
-            val measure: (FontMetrics, String) -> Int = { m, run ->
-                val width = m.stringWidth(run)
-                if (run.length == 1 && run != ellipsis) maxOf(0, width - 3) else width
-            }
-            val renderer = NativeTableInlayRenderer(editor, model, measure)
-            val chrome = NativePresentationLayoutPolicy(editor).tableChrome()
+            assertEquals(realMetrics.stringWidth(ellipsis), ellipsisWidth)
+            val renderer = NativeTableInlayRenderer(measuredEditor, model)
+            val chrome = NativePresentationLayoutPolicy(measuredEditor).tableChrome()
             val height = chrome.gridHeight(2)
             val attrs = TextAttributes().apply {
                 foregroundColor = Color.BLACK
@@ -417,8 +418,17 @@ After
             for (width in listOf(433, 664, 720)) {
                 val cols = renderer.columnWidths(chrome, width)
                 val capacity = chrome.contentWidth(cols[1])
-                assertTrue("fixture must overflow at width $width", metrics.stringWidth(text) > capacity)
-                val prefix = (0..text.length).takeWhile { metrics.stringWidth(text.substring(0, it)) <= capacity - ellipsisWidth }
+                assertEquals(realMetrics.stringWidth(text), metrics.stringWidth(text))
+                assertTrue("fixture must overflow at width $width", realMetrics.stringWidth(text) > capacity)
+                val textBudget = capacity - ellipsisWidth
+                var isolatedWidth = 0
+                val isolatedPrefix = text.takeWhile { glyph ->
+                    isolatedWidth += metrics.stringWidth(glyph.toString())
+                    isolatedWidth <= textBudget
+                }
+                assertTrue("fixture must overrun the ellipsis budget with isolated advances at width $width",
+                    realMetrics.stringWidth(isolatedPrefix) > textBudget)
+                val prefix = (0..text.length).takeWhile { realMetrics.stringWidth(text.substring(0, it)) <= textBudget }
                     .last().let { text.substring(0, it) }
                 val x = cols[0] + chrome.cellPadding
                 val actual = BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB)
@@ -434,7 +444,7 @@ After
                     ge.color = Color.BLACK
                     ge.font = font
                     ge.drawString(prefix, x, y)
-                    ge.drawString(ellipsis, x + metrics.stringWidth(prefix), y)
+                    ge.drawString(ellipsis, x + realMetrics.stringWidth(prefix), y)
                 } finally {
                     ga.dispose()
                     ge.dispose()
@@ -507,6 +517,35 @@ After
             assertSame(display, cell.displayText)
         }
         assertTrue("Measured outside the clipping bracket: $measured", measured < 5 * 512)
+    }
+
+    /** Keep the real editor/inlay and Graphics2D drawing; only the renderer's isolated glyph measurements vary. */
+    private fun editorWithRoundedGlyphMetrics(editor: Editor, adjustGlyphWidth: (Int) -> Int): Editor {
+        val original = editor.contentComponent
+        val component = object : JComponent() {
+            override fun getFontMetrics(font: Font): FontMetrics {
+                val measured = original.getFontMetrics(font)
+                return object : FontMetrics(font) {
+                    override fun getFontRenderContext() = measured.fontRenderContext
+                    override fun getAscent() = measured.ascent
+                    override fun getDescent() = measured.descent
+                    override fun getLeading() = measured.leading
+                    override fun getHeight() = measured.height
+                    override fun charWidth(ch: Char) = measured.charWidth(ch)
+                    override fun charWidth(codePoint: Int) = measured.charWidth(codePoint)
+                    override fun stringWidth(str: String): Int {
+                        val width = measured.stringWidth(str)
+                        return if (str.length == 1 && str != "…") adjustGlyphWidth(width) else width
+                    }
+                }
+            }
+        }.apply {
+            font = original.font
+            size = original.size
+        }
+        return object : Editor by editor {
+            override fun getContentComponent() = component
+        }
     }
 
     private fun blackPixels(image: BufferedImage, bounds: Rectangle): Set<Pair<Int, Int>> = buildSet {
