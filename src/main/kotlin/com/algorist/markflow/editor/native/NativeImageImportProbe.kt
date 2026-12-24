@@ -60,6 +60,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.CRC32
 import javax.imageio.ImageIO
 import kotlin.coroutines.resume
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 
 /** Production-independent real-IDE evidence for the accepted #150 / implemented #151 image-import contract. */
 internal object NativeImageImportProbe {
@@ -389,7 +391,9 @@ internal object NativeImageImportProbe {
                     ),
                 )
                 withContext(Dispatchers.IO) {
-                    listOf(primaryPath to pixel, secondaryPath to (pixel xor 0x00FFFFFF)).forEach { (path, color) ->
+                    listOf(primaryPath to pixel, secondaryPath to (pixel xor 0x00FFFFFF)).forEach { entry ->
+                        val path = entry.first
+                        val color = entry.second
                         val png = ImageIO.read(path.toFile())
                         check(png.width == 7 && png.height == 6 && png.getRGB(1, 2) == color) {
                             "disk clipboard PNG dimensions or pixels differ: ${path.fileName}"
@@ -445,7 +449,7 @@ internal object NativeImageImportProbe {
                     val before = fixture.document.text
                     editor.caretModel.moveToOffset(before.length)
                     executeEditorPaste("stale-source", fixture, editor, transferable) {
-                        WriteCommandAction.writeCommandAction(project).withName("Probe intervening source edit").run<RuntimeException> {
+                        WriteCommandAction.writeCommandAction(project).withName("Probe Intervening Source Edit").run<RuntimeException> {
                             fixture.document.insertString(0, "intervening\n")
                         }
                     }
@@ -462,7 +466,7 @@ internal object NativeImageImportProbe {
                     val sequence = document.modificationSequence
                     editor.caretModel.moveToOffset(before.length)
                     executeEditorPaste("edit-undo-race", fixture, editor, transferable) {
-                        WriteCommandAction.writeCommandAction(project).withName("Probe intervening undoable edit").run<RuntimeException> {
+                        WriteCommandAction.writeCommandAction(project).withName("Probe Intervening Undoable Edit").run<RuntimeException> {
                             document.insertString(0, "intervening\n")
                         }
                         val undo = UndoManager.getInstance(project)
@@ -516,8 +520,11 @@ internal object NativeImageImportProbe {
                     }
                 }
             }
-            val changed = external.resolve("changed.png").also { writeImage(it, "png", 3, 4) }
-            val modified = Files.getLastModifiedTime(changed)
+            val changed = external.resolve("changed.png")
+            val modified = withContext(Dispatchers.IO) {
+                writeImage(changed, "png", 3, 4)
+                Files.getLastModifiedTime(changed)
+            }
             withFixture("stale-file\n") { fixture ->
                 withMarkFlowEditor(fixture) { owned ->
                     val editor = owned.editor
@@ -639,7 +646,7 @@ internal object NativeImageImportProbe {
                 withMarkFlowEditor(fixture) { owned ->
                     val editor = owned.editor
                     val initial = fixture.document.text
-                    WriteCommandAction.writeCommandAction(project).withName("Probe preceding source edit").run<RuntimeException> {
+                    WriteCommandAction.writeCommandAction(project).withName("Probe Preceding Source Edit").run<RuntimeException> {
                         fixture.document.insertString(0, "edit\n")
                     }
                     val beforePaste = "edit\n$initial"
@@ -672,9 +679,9 @@ internal object NativeImageImportProbe {
             // normal Save action; do not use a test-only flush or treat cached VFS bytes as disk proof.
             withContext(Dispatchers.IO) {
                 var pending = expected.entries.filterNot { (path, bytes) -> diskMatches(path, bytes) }
-                val matched = withTimeoutOrNull(5_000) {
+                val matched = withTimeoutOrNull(5.seconds) {
                     while (pending.isNotEmpty()) {
-                        delay(25)
+                        delay(25.milliseconds)
                         pending = expected.entries.filterNot { (path, bytes) -> diskMatches(path, bytes) }
                     }
                     true
@@ -721,9 +728,9 @@ internal object NativeImageImportProbe {
             // Both the real provider's post-command transaction and this FIFO barrier are
             // scheduled on EDT in the same modality. Do not poll or manufacture source edits.
             milestone("$label paste queue START")
-            val drained = withTimeoutOrNull(10_000) {
+            val drained = withTimeoutOrNull(10.seconds) {
                 suspendCancellableCoroutine<Unit> { continuation ->
-                    ApplicationManager.getApplication().invokeLater(Runnable {
+                    ApplicationManager.getApplication().invokeLater({
                         if (continuation.isActive) continuation.resume(Unit)
                     }, ModalityState.current())
                 }

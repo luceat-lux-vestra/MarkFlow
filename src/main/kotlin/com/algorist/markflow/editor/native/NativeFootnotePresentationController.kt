@@ -2,7 +2,6 @@ package com.algorist.markflow.editor.native
 
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
-import com.intellij.openapi.editor.CustomFoldRegion
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.EditorCustomElementRenderer
 import com.intellij.openapi.editor.FoldRegion
@@ -23,7 +22,6 @@ import java.awt.Rectangle
 import java.awt.event.MouseEvent
 import java.util.LinkedHashMap
 import kotlin.math.max
-import kotlin.math.roundToInt
 
 internal sealed interface NativeFootnotePresentationModel {
     val sourceRange: ProjectionRange
@@ -180,14 +178,6 @@ internal class NativeFootnotePresentationController(
             val key = FootnoteKey.of(model)
             if (isActive(model)) removeOwned(key) else installIfCurrent(plan.identity, model, getForeignFolds)
         }
-    }
-
-    fun clearPresentation() {
-        if (disposed) return
-        ApplicationManager.getApplication().assertIsDispatchThread()
-        clearOwned()
-        currentModels = emptyList()
-        currentPlanIdentity = null
     }
 
     fun evidenceSnapshot(): NativeFootnotePresentationEvidence =
@@ -347,7 +337,9 @@ internal class NativeFootnotePresentationController(
             val end = fold.endOffset
             if (end <= start) return@forEach
             val range = ProjectionRange(start, end)
-            if (fold.isExpanded && fold !is CustomFoldRegion) {
+            // Never-expanding regions are foreign presentation owners, including custom
+            // line folds. Use the stable FoldRegion contract rather than its renderer type.
+            if (fold.isExpanded && !fold.shouldNeverExpand()) {
                 expandedExact += range
                 expandedStartsList += start
                 expandedEndsList += end

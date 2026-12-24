@@ -168,7 +168,7 @@ internal object NativeFootnoteSemanticParser {
         val colonIndex = children
             .withIndex()
             .drop(firstIndex + 1)
-            .firstOrNull { (_, child) -> !child.isLayoutToken() }
+            .firstOrNull { indexed -> !indexed.value.isLayoutToken() }
             ?.index
             ?: return null
         val colon = children[colonIndex]
