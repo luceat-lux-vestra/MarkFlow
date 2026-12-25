@@ -139,6 +139,85 @@ class NativeHostResourceProjectionTest {
     }
 
     @Test
+    fun parserReferencesUseDefinitionsInBlockQuotesAndListsWithoutScannerAuthority() {
+        val source = """> [quote]: https://example.invalid/quoted
+> [asset]: images/quoted.png
+> [duplicate]: https://example.invalid/first
+
+- [item]: <https://example.invalid/item>
+
+[quote]
+
+[visible][ITEM]
+
+[item][]
+
+![asset]
+
+[duplicate]
+
+[duplicate]: https://example.invalid/later
+
+[inline](https://example.invalid/inline)
+"""
+        val resources = plan(source)
+        assertEquals(
+            listOf("[quote]", "[visible][ITEM]", "[item][]", "![asset]", "[duplicate]",
+                "[inline](https://example.invalid/inline)"),
+            resources.map { source.substring(it.sourceRange.startOffset, it.sourceRange.endOffset) },
+        )
+        assertEquals(
+            listOf("https://example.invalid/quoted", "https://example.invalid/item", "https://example.invalid/item",
+                "images/quoted.png", "https://example.invalid/first", "https://example.invalid/inline"),
+            resources.map { it.target },
+        )
+        assertEquals(listOf("quote", "visible", "item", null, "duplicate", "inline"), resources.map { resource ->
+            resource.activationRange?.let { source.substring(it.startOffset, it.endOffset) }
+        })
+    }
+
+    @Test
+    fun parserReferenceAuthorityPreservesLiteralAndNestedOwnershipControls() {
+        val source = """> [guide]: https://example.invalid/quoted
+> [asset]: images/quoted.png
+> [relative]: /relative
+> [remote]: https://example.invalid/image.png
+
+[ guide ]
+
+[`code`][guide]
+
+[relative]
+
+![remote]
+
+[unresolved]
+
+[![alt][asset]](https://example.invalid/outer-inline)
+
+[![alt][asset]][guide]
+
+[outer][guide](https://example.invalid/adjacent)
+
+`[guide]` and `![asset]`
+
+```markdown
+[guide]
+![asset]
+```
+"""
+        val resources = plan(source)
+        assertEquals(
+            listOf("[![alt][asset]](https://example.invalid/outer-inline)", "[![alt][asset]][guide]",
+                "[guide](https://example.invalid/adjacent)"),
+            resources.map { source.substring(it.sourceRange.startOffset, it.sourceRange.endOffset) },
+        )
+        assertEquals(listOf("https://example.invalid/outer-inline", "https://example.invalid/quoted",
+            "https://example.invalid/adjacent"), resources.map { it.target })
+        assertTrue(resources.all { it.kind == NativeHostResourceKind.EXTERNAL_LINK })
+    }
+
+    @Test
     fun unresolvedImageReferencesCannotAcquireLocalImagesFromParagraphText() {
         val source = """Introductory paragraph
 [asset]: images/literal.png

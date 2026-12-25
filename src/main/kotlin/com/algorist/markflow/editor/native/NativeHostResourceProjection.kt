@@ -17,7 +17,8 @@ internal data class NativeHostResourceProjection(
 )
 
 /**
- * Conservative #147 scanner layered on the parser-proven #145 plan.
+ * Conservative #147 scanner layered on the parser-proven #145 plan. References use the
+ * parser-owned source range and destination before scanning explicit inline targets.
  *
  * Code spans/fences and reference-definition lines are excluded. Supported host intents are
  * limited to document-relative image targets and explicit HTTP(S) links. Unsupported/ambiguous
@@ -42,13 +43,25 @@ internal object NativeHostResourceProjectionPlanner {
         val definitions = collectDefinitions(source, parserExcluded)
         val excluded = (parserExcluded + definitions.ranges).sortedBy { it.startOffset }
         val output = mutableListOf<NativeHostResourceProjection>()
-        val referenceDestinations by lazy(LazyThreadSafetyMode.NONE) {
+        // Index exact parser-owned reference syntax by start. Reference authority does not require
+        // the legacy line scanner to recognize the definition (e.g. inside block quotes or list
+        // items). The left-to-right host walk still owns consumption/precedence: a nested image
+        // inside an outer link must not acquire a second overlapping resource.
+        val referencesByStart = buildMap<Int, ParserReference> {
             basePlan.projections.asSequence()
                 .filter { it.kind == NativeProjectionKind.LINK }
-                .mapNotNull { link ->
-                    link.resolvedReferenceDestination?.let { destination -> link.sourceRange to destination }
+                .forEach { link ->
+                    val destination = link.resolvedReferenceDestination ?: return@forEach
+                    val activation = link.contentRanges.singleOrNull() ?: return@forEach
+                    if (!link.sourceRange.isInside(source) || !activation.isInside(source) ||
+                        activation.startOffset < link.sourceRange.startOffset ||
+                        activation.endOffset > link.sourceRange.endOffset
+                    ) return@forEach
+                    put(link.sourceRange.startOffset, ParserReference(link.sourceRange, destination, activation))
                 }
-                .toMap()
+            basePlan.imageReferenceDestinations.forEach { (range, destination) ->
+                if (range.isInside(source)) put(range.startOffset, ParserReference(range, destination, null))
+            }
         }
 
         var index = 0
@@ -60,6 +73,27 @@ internal object NativeHostResourceProjectionPlanner {
             }
             if (isEscaped(source, index)) {
                 index += 1
+                continue
+            }
+
+            val reference = referencesByStart[index]
+            if (reference != null) {
+                // Preserve the conservative host context restrictions and exact source ownership.
+                // No text-scanned definition or reinterpreted label can grant a reference target.
+                if (excluded.none { it.intersects(reference.range.startOffset, reference.range.endOffset) }) {
+                    val image = reference.activation == null
+                    val target = exactReferenceDestination(source, reference.destination, image)
+                    val kind = when {
+                        target == null -> null
+                        image && isPotentialDocumentRelativeImage(target) -> NativeHostResourceKind.LOCAL_IMAGE
+                        !image && ExternalNavigationPolicy.validateHttpUrl(target) != null -> NativeHostResourceKind.EXTERNAL_LINK
+                        else -> null
+                    }
+                    if (target != null && kind != null) {
+                        output += NativeHostResourceProjection(kind, reference.range, reference.activation, target)
+                    }
+                }
+                index = reference.range.endOffset
                 continue
             }
 
@@ -85,28 +119,18 @@ internal object NativeHostResourceProjectionPlanner {
             }
 
             val resourceRange = ProjectionRange(sourceStart, parsed.syntaxEnd)
-            // A text-scanned reference definition grants neither navigation nor local-image
-            // authority. The ordinary LINK or separate IMAGE reference metadata must prove
-            // this exact source range and its parser-selected destination. Explicit inline
-            // targets retain their existing scanner and host policy.
-            val target = if (parsed.referenceLabel != null) {
-                val destination = if (image) {
-                    basePlan.imageReferenceDestinations[resourceRange]
-                } else {
-                    referenceDestinations[resourceRange]
-                }
-                destination?.let { exactReferenceDestination(source, it, image) } ?: run {
-                    index = parsed.syntaxEnd
-                    continue
-                }
-            } else {
-                parsed.target
+            // The legacy scanner still consumes recognized reference-like syntax exactly as
+            // before, but never grants it host authority. Only explicit inline targets reach
+            // this policy branch; parser-owned references were handled above.
+            if (parsed.referenceLabel != null) {
+                index = parsed.syntaxEnd
+                continue
             }
+            val target = parsed.target
             val kind = when {
                 image && isPotentialDocumentRelativeImage(target) -> NativeHostResourceKind.LOCAL_IMAGE
                 !image &&
                     label.isNotEmpty() &&
-                    parsed.referenceLabel?.startsWith("^") != true &&
                     ExternalNavigationPolicy.validateHttpUrl(target) != null ->
                     NativeHostResourceKind.EXTERNAL_LINK
                 else -> null
@@ -356,6 +380,12 @@ internal object NativeHostResourceProjectionPlanner {
     private data class Definitions(
         val targets: Map<String, String>,
         val ranges: List<ProjectionRange>,
+    )
+
+    private data class ParserReference(
+        val range: ProjectionRange,
+        val destination: ProjectionRange,
+        val activation: ProjectionRange?,
     )
 
     private data class ParsedTarget(

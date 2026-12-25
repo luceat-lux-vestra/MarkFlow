@@ -1264,6 +1264,11 @@ jobs:
               'imageReferenceAuthority=true',
               'imageReferenceTargets=3',
               'unresolvedImageTargets=0',
+              'containerReferenceParserAuthority=true',
+              'containerReferenceNavigationAccepted=2',
+              'containerReferenceNavigationRejected=3',
+              'containerReferenceImageTargets=1',
+              'containerReferenceSourceStable=true',
           ):
               if marker not in navigation_tokens:
                   raise SystemExit(f'navigation proof missing {marker}: {navigation}')

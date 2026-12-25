@@ -207,7 +207,8 @@ internal object NativeHostResourcesProbe {
                     check(evidence.navigationRejected == 5L)
                     checkSourceStable()
                     val referenceNavigation = referenceNavigationEvidence()
-                    "httpAccepted=2 implicitGestureRejected=true javascriptRejected=true relativeRejected=true bareGfmRejected=true footnoteRejected=true sourceStable=true $referenceNavigation"
+                    val containerReference = containerReferenceNavigationEvidence()
+                    "httpAccepted=2 implicitGestureRejected=true javascriptRejected=true relativeRejected=true bareGfmRejected=true footnoteRejected=true sourceStable=true $referenceNavigation $containerReference"
                 }
 
                 case("split-editor-presentation-isolation") {
@@ -614,6 +615,63 @@ Plain body line for inactive caret state.
                 check(document.text == source && document.modificationStamp == stamp)
                 return "referenceNavigationAccepted=1 referenceNavigationRejected=3 exactParserTarget=true " +
                     "imageReferenceAuthority=true imageReferenceTargets=3 unresolvedImageTargets=0"
+            } finally {
+                disposeController(controller)
+                disposeEditor(handle)
+            }
+        }
+
+        private fun containerReferenceNavigationEvidence(): String {
+            val source = "> [quote]: https://example.invalid/quoted\n" +
+                "> [asset]: images/container.png\n\n" +
+                "- [item]: <https://example.invalid/item>\n\n" +
+                "[quote]\n\n[list label][ITEM]\n\n![asset]\n\n[missing]\n\n[ quote ]\n\nTail.\n"
+            val path = fixture.root.resolve("container-reference-navigation-proof.md")
+            Files.writeString(path, source, StandardCharsets.UTF_8)
+            val file = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(path)
+                ?: error("container reference fixture VirtualFile unavailable")
+            val document = FileDocumentManager.getInstance().getDocument(file)
+                ?: error("container reference fixture Document unavailable")
+            val stamp = document.modificationStamp
+            val handle = createPlatformTextEditor(provider, file)
+            val navigations = mutableListOf<String>()
+            val host = NativeHostResourcePresentationController(
+                editor = handle.editor,
+                documentPathProvider = { path },
+                // Capability assertions only; the existing image decode case handles actual loads.
+                richPresentationEnabled = { false },
+                externalNavigator = { uri -> navigations += uri.toString() },
+            )
+            val controller = createController(handle, host)
+            try {
+                handle.editor.caretModel.moveToOffset(source.indexOf("Tail."))
+                val plan = requireNotNull(controller.currentPlan)
+                check(handle.editor.document === document && plan.identity.source == source)
+                val resources = NativeHostResourceProjectionPlanner.plan(plan)
+                check(resources.map { source.substring(it.sourceRange.startOffset, it.sourceRange.endOffset) } ==
+                    listOf("[quote]", "[list label][ITEM]", "![asset]"))
+                check(resources.map { it.target } == listOf(
+                    "https://example.invalid/quoted", "https://example.invalid/item", "images/container.png"))
+                check(resources.map { it.activationRange?.let { range -> source.substring(range.startOffset, range.endOffset) } } ==
+                    listOf("quote", "list label", null))
+                val initial = host.evidenceSnapshot()
+                check(initial.planIdentity == plan.identity && initial.externalLinks == 2 && initial.localImages == 1 &&
+                    initial.pendingImageLoads == 0 && initial.accessibilityFallbacks == 1L)
+                val quote = source.indexOf("\n[quote]\n") + 3
+                val item = source.indexOf("[list label]") + 2
+                val missing = source.indexOf("[missing]") + 2
+                val padded = source.indexOf("[ quote ]") + 2
+                check(!host.activateExternalLinkAt(quote, explicitUserGesture = false))
+                check(host.activateExternalLinkAt(quote, explicitUserGesture = true))
+                check(host.activateExternalLinkAt(item, explicitUserGesture = true))
+                check(!host.activateExternalLinkAt(missing, explicitUserGesture = true))
+                check(!host.activateExternalLinkAt(padded, explicitUserGesture = true))
+                check(navigations == listOf("https://example.invalid/quoted", "https://example.invalid/item"))
+                val evidence = host.evidenceSnapshot()
+                check(evidence.navigationAccepted == 2L && evidence.navigationRejected == 3L)
+                check(document.text == source && document.modificationStamp == stamp)
+                return "containerReferenceParserAuthority=true containerReferenceNavigationAccepted=2 " +
+                    "containerReferenceNavigationRejected=3 containerReferenceImageTargets=1 containerReferenceSourceStable=true"
             } finally {
                 disposeController(controller)
                 disposeEditor(handle)
