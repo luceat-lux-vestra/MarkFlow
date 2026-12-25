@@ -148,7 +148,7 @@
       "owner": "luceat-lux-vestra/MarkFlow#658",
       "validation": "Canonical resolver, exact direct and all local reusable caller bindings, fresh patches, product compatibility class gate and real IDE evidence, plus negative controls.",
       "provenance": {
-        "resolver": "azul-lts/v2",
+        "resolver": "azul-lts/v3",
         "resolver_path": ".github/workflows/java-lts.yml"
       }
     },

@@ -56,11 +56,11 @@ LTS_OUTPUT = "$" + "{{ needs.java-lts.outputs.major }}"
 
 
 def verify_resolver(source):
-    # Canonical resolver is identical to the reviewed EG azul-lts/v2 contract;
+    # Canonical resolver is identical to the reviewed EG azul-lts/v3 contract;
     # Git blob identity binds all permissions, trigger, output and shell content.
     raw = source.encode("utf-8")
     blob = hashlib.sha1(f"blob {len(raw)}\0".encode("ascii") + raw).hexdigest()
-    require(blob == "86c673e1d3d0aa27e07a99add594ffc98fdbb6ba", "canonical Java LTS resolver drift")
+    require(blob == "d2a799a78d2b672fdce554fc2690a9476555c93a", "canonical Java LTS resolver drift")
 
 
 LTS_INPUT = "$" + "{{ inputs.java_lts }}"
@@ -196,7 +196,7 @@ def local():
     channel = entries["java-build-lts-channel"]
     require(channel["strategy"] == "CHANNEL" and channel["source"] == RESOLVER
             and channel["authority"] == JAVA_LTS_AUTHORITY
-            and channel["provenance"] == {"resolver": "azul-lts/v2", "resolver_path": RESOLVER},
+            and channel["provenance"] == {"resolver": "azul-lts/v3", "resolver_path": RESOLVER},
             "Java LTS channel owner drift")
     verify_resolver(read(RESOLVER))
     gradle = read("build.gradle.kts")
@@ -259,18 +259,18 @@ def fetch(url):
 
 
 # The local opt-in check executes the same immutable parser bytes that the
-# canonical v2 workflow embeds. Never load a second module or cached bytecode.
-AZUL_LTS_V2_PARSER_SHA256 = "9a09800d0485429d5fecc78ef9c2b0a1c59341aa10987260ae6c9ede47ac3331"
+# canonical v3 workflow embeds. Never load a second module or cached bytecode.
+AZUL_LTS_V3_PARSER_SHA256 = "7a0fb177eaf255dddf1dd0e174e42614e530e6d9a81d2ddcf33f57cbea853289"
 
-def verified_azul_lts_v2_source(raw):
-    require(hashlib.sha256(raw).hexdigest() == AZUL_LTS_V2_PARSER_SHA256,
-            "immutable azul-lts/v2 parser bytes changed")
+def verified_azul_lts_v3_source(raw):
+    require(hashlib.sha256(raw).hexdigest() == AZUL_LTS_V3_PARSER_SHA256,
+            "immutable azul-lts/v3 parser bytes changed")
     return raw.decode("utf-8")
 
 
-_azul_parser_path = Path(__file__).with_name("azul_lts_v2.py").resolve()
-_azul_source = verified_azul_lts_v2_source(_azul_parser_path.read_bytes())
-_azul_namespace = {"__name__": "_markflow_azul_lts_v2_verified", "__file__": str(_azul_parser_path)}
+_azul_parser_path = Path(__file__).with_name("azul_lts_v3.py").resolve()
+_azul_source = verified_azul_lts_v3_source(_azul_parser_path.read_bytes())
+_azul_namespace = {"__name__": "_markflow_azul_lts_v3_verified", "__file__": str(_azul_parser_path)}
 exec(compile(_azul_source, str(_azul_parser_path), "exec"), _azul_namespace)
 MAX_RESPONSE_BYTES = _azul_namespace["MAX_RESPONSE_BYTES"]
 
@@ -346,12 +346,21 @@ class _AzulChunkLineStream:
             return data
         raise HTTPException("unexpected Azul chunk body read")
 
+    def readinto(self, buffer):
+        # CPython 3.9 may decode chunks via readinto rather than read.
+        # Reuse the same bounded payload/delimiter state and accounting.
+        data = self.read(len(buffer))
+        buffer[:len(data)] = data
+        return len(data)
+
     def __getattr__(self, name):
         return getattr(self.stream, name)
 
 
 def read_azul_body(response, limit=MAX_RESPONSE_BYTES):
-    """Bound payload reads and reject ambiguous or incomplete declared body framing."""
+    """Require successful metadata status and complete bounded body framing."""
+    if response.status != 200:
+        raise AzulMetadataError("Azul metadata HTTP status is not 200")
     # HTTPResponse may produce a partial header map without raising; do not
     # treat a lost/malformed declaration as a valid EOF-delimited response.
     if response.headers.defects:
@@ -547,13 +556,33 @@ def self_test():
         else:
             assert expected is not None and observed == expected
     try:
-        verified_azul_lts_v2_source(_azul_parser_path.read_bytes() + b"# altered\n")
+        verified_azul_lts_v3_source(_azul_parser_path.read_bytes() + b"# altered\n")
     except ValueError:
         pass
     else:
         raise AssertionError("altered Azul parser bytes accepted")
     # Exercise the real stdlib HTTP response framing, not just a mock read.
     from io import BytesIO
+
+    # Exercise the readinto adapter even on runtimes whose HTTPResponse
+    # normally reads via read(). CPython 3.9 uses this path for actual chunks.
+    guard = _AzulChunkLineStream(BytesIO(b"3\r\nabc\r\n0\r\n\r\n"))
+    assert guard.readline() == b"3\r\n"
+    payload = bytearray(3)
+    assert guard.readinto(memoryview(payload)[:2]) == 2
+    assert guard.readinto(memoryview(payload)[2:]) == 1
+    assert payload == b"abc" and guard.state == "delimiter"
+    assert guard.read(2) == b"\r\n"
+    assert guard.readline() == b"0\r\n" and guard.readline() == b"\r\n"
+    assert guard.state == "done"
+    guard = _AzulChunkLineStream(BytesIO(b"2\r\nab\r\n"))
+    guard.readline()
+    try:
+        guard.readinto(bytearray(3))
+    except HTTPException:
+        pass
+    else:
+        raise AssertionError("oversized Azul readinto accepted")
 
     class FixtureSocket:
         def __init__(self, raw):
@@ -562,8 +591,8 @@ def self_test():
         def makefile(self, *args, **kwargs):
             return BytesIO(self.raw)
 
-    def framed(headers, body):
-        wire = b"HTTP/1.1 200 OK\r\n" + headers + b"\r\n" + body
+    def framed(headers, body, status=b"200 OK"):
+        wire = b"HTTP/1.1 " + status + b"\r\n" + headers + b"\r\n" + body
         response = HTTPResponse(FixtureSocket(wire))
         response.begin()
         return response
@@ -582,6 +611,30 @@ def self_test():
     ):
         with framed(headers, payload) as response:
             assert parse_azul_lts(read_azul_body(response, len(body))) == 25
+    for status in (b"201 Created", b"204 No Content", b"206 Partial Content",
+                   b"302 Found", b"307 Temporary Redirect"):
+        with framed(length, body, status=status) as response:
+            try:
+                read_azul_body(response, len(body))
+            except AzulMetadataError:
+                pass
+            else:
+                raise AssertionError("non-200 Azul metadata response accepted")
+    # The standalone v3 CLI requires a transport-owned status trailer. The
+    # local HTTP reader separately checks response.status before raw parsing.
+    parse_curl_azul_lts = _azul_namespace["parse_curl_azul_lts"]
+    assert parse_curl_azul_lts(body + b"\n200\n") == "25"
+    assert parse_curl_azul_lts(body.ljust(MAX_RESPONSE_BYTES, b" ") + b"\n200\n") == "25"
+    for invalid in (body, body + b"\n206\n", body + b"\n302\n", body + b"\n307\n",
+                    body + b"\n404\n", body + b"\n000\n",
+                    body + b"\n200\n\n", body + b"200",
+                    b" " * (MAX_RESPONSE_BYTES + 1) + b"\n200\n"):
+        try:
+            parse_curl_azul_lts(invalid)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("invalid Azul curl status record accepted")
     # Header parser defects must not silently turn a malformed declared
     # response into accepted EOF framing.
     malformed_headers = b"Invalid-Header-Without-Colon\r\n" + f"Content-Length: {len(body) + 10}\r\n".encode()

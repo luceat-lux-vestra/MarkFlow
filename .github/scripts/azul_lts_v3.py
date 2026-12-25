@@ -52,9 +52,21 @@ def parse_azul_lts(data):
     return str(max(majors))
 
 
+def parse_curl_azul_lts(data):
+    """Require curl's exact trailing status record and parse only bounded raw JSON."""
+    trailer = b"\n200\n"
+    if (not isinstance(data, bytes)
+            or len(data) > MAX_RESPONSE_BYTES + len(trailer)
+            or not data.endswith(trailer)):
+        raise ValueError("Azul metadata HTTP status is not 200 or response is oversized")
+    return parse_azul_lts(data[:-len(trailer)])
+
+
 if __name__ == "__main__":
     try:
-        print(parse_azul_lts(sys.stdin.buffer.read(MAX_RESPONSE_BYTES + 1)))
+        # curl writes one five-byte status record after the response body.
+        # Read at most the payload cap, that record, and one overflow byte.
+        print(parse_curl_azul_lts(sys.stdin.buffer.read(MAX_RESPONSE_BYTES + 6)))
     except (ValueError, RecursionError, UnicodeError) as exc:
         print(f"invalid Java LTS metadata: {exc}", file=sys.stderr)
         sys.exit(1)

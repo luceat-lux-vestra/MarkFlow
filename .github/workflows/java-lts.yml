@@ -19,7 +19,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          major="$(curl --disable --fail --silent --show-error --proto '=https' --connect-timeout 10 --max-time 30 'https://api.azul.com/metadata/v1/zulu/packages/?support_term=lts&release_status=ga&availability_types=CA&java_package_type=jdk&os=linux&arch=x86&archive_type=tar.gz&javafx_bundled=false&latest=true&page_size=100' | python3 -c '"""Strict, read-only Azul GA/LTS/CA package-metadata parser (standard library only)."""
+          major="$(curl --disable --fail --silent --show-error --proto '=https' --connect-timeout 10 --max-time 30 --write-out '\n%{http_code}\n' 'https://api.azul.com/metadata/v1/zulu/packages/?support_term=lts&release_status=ga&availability_types=CA&java_package_type=jdk&os=linux&arch=x86&archive_type=tar.gz&javafx_bundled=false&latest=true&page_size=100' | python3 -c '"""Strict, read-only Azul GA/LTS/CA package-metadata parser (standard library only)."""
           import json
           import re
           import sys
@@ -73,9 +73,21 @@ jobs:
               return str(max(majors))
 
 
+          def parse_curl_azul_lts(data):
+              """Require curl'"'"'s exact trailing status record and parse only bounded raw JSON."""
+              trailer = b"\n200\n"
+              if (not isinstance(data, bytes)
+                      or len(data) > MAX_RESPONSE_BYTES + len(trailer)
+                      or not data.endswith(trailer)):
+                  raise ValueError("Azul metadata HTTP status is not 200 or response is oversized")
+              return parse_azul_lts(data[:-len(trailer)])
+
+
           if __name__ == "__main__":
               try:
-                  print(parse_azul_lts(sys.stdin.buffer.read(MAX_RESPONSE_BYTES + 1)))
+                  # curl writes one five-byte status record after the response body.
+                  # Read at most the payload cap, that record, and one overflow byte.
+                  print(parse_curl_azul_lts(sys.stdin.buffer.read(MAX_RESPONSE_BYTES + 6)))
               except (ValueError, RecursionError, UnicodeError) as exc:
                   print(f"invalid Java LTS metadata: {exc}", file=sys.stderr)
                   sys.exit(1)
