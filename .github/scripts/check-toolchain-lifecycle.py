@@ -283,6 +283,24 @@ class NoAzulRedirect(HTTPRedirectHandler):
         raise ValueError("unexpected Azul metadata redirect")
 
 
+def read_azul_body(response, limit):
+    lengths = response.headers.get_all("Content-Length", [])
+    expected = None
+    if lengths:
+        require(len(lengths) == 1 and not response.headers.get_all("Transfer-Encoding"),
+                "ambiguous Azul metadata response length")
+        value = lengths[0].strip(" \t")
+        require(re.fullmatch(r"[0-9]+", value), "invalid Azul metadata response length")
+        expected = int(value)
+        require(expected <= limit, "Azul metadata response too large")
+    data = response.read(limit + 1)
+    require(len(data) <= limit, "Azul metadata response too large")
+    # HTTPResponse.read(amount) can return a short read without raising
+    # IncompleteRead even if Content-Length promises more bytes.
+    require(expected is None or len(data) == expected, "incomplete Azul metadata response")
+    return data
+
+
 def fetch_azul_lts():
     # Keep the opt-in upstream check bound to the same official query as CI.
     # The CI resolver does not follow redirects; do not accept redirected
@@ -290,8 +308,7 @@ def fetch_azul_lts():
     limit = 8 * 1024 * 1024
     with build_opener(NoAzulRedirect()).open(JAVA_LTS_AUTHORITY, timeout=25) as response:
         require(response.geturl() == JAVA_LTS_AUTHORITY, "unexpected Azul metadata redirect")
-        data = response.read(limit + 1)
-    require(len(data) <= limit, "Azul metadata response too large")
+        data = read_azul_body(response, limit)
     return parse_azul_lts(json.loads(data))
 
 
@@ -404,6 +421,49 @@ def self_test():
             pass
         else:
             raise AssertionError("invalid Azul LTS package fixture accepted")
+    # Exercise the real stdlib HTTP response framing, not just a mock read.
+    from http.client import HTTPResponse, IncompleteRead
+    from io import BytesIO
+
+    class FixtureSocket:
+        def __init__(self, raw):
+            self.raw = raw
+
+        def makefile(self, *args, **kwargs):
+            return BytesIO(self.raw)
+
+    def framed(headers, body):
+        wire = b"HTTP/1.1 200 OK\r\n" + headers + b"\r\n" + body
+        response = HTTPResponse(FixtureSocket(wire))
+        response.begin()
+        return response
+
+    body = json.dumps([package]).encode("utf-8")
+    length = f"Content-Length: {len(body)}\r\n".encode("ascii")
+    chunk = f"{len(body):x}\r\n".encode("ascii") + body + b"\r\n"
+    for headers, payload in (
+        (length, body),
+        (b"", body),
+        (b"Transfer-Encoding: chunked\r\n", chunk + b"0\r\n\r\n"),
+    ):
+        with framed(headers, payload) as response:
+            assert parse_azul_lts(json.loads(read_azul_body(response, len(body)))) == 25
+    for headers, payload, limit in (
+        (f"Content-Length: {len(body) + 10}\r\n".encode("ascii"), body, len(body) + 10),
+        (b"Content-Length: not-a-number\r\n", body, len(body)),
+        (length + length, body, len(body)),
+        (length + b"Transfer-Encoding: chunked\r\n", chunk + b"0\r\n\r\n", len(body)),
+        (length, body, len(body) - 1),
+        (b"", body, len(body) - 1),
+        (b"Transfer-Encoding: chunked\r\n", chunk, len(body)),
+    ):
+        try:
+            with framed(headers, payload) as response:
+                read_azul_body(response, limit)
+        except (ValueError, IncompleteRead):
+            pass
+        else:
+            raise AssertionError("invalid Azul metadata response framing accepted")
     assert parse_node_lts([{"version":"v27.0.0","lts":False},
                            {"version":"v26.13.1","lts":"LTS"},
                            {"version":"v24.99.0","lts":"older"}]) == "26.13.1"
