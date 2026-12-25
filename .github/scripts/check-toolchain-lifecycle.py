@@ -6,7 +6,7 @@ from datetime import date
 import json
 import re
 from pathlib import Path
-from urllib.request import urlopen
+from urllib.request import HTTPRedirectHandler, build_opener, urlopen
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -45,16 +45,21 @@ def parse_runner_catalog(data):
 
 
 RESOLVER = ".github/workflows/java-lts.yml"
+JAVA_LTS_AUTHORITY = ("https://api.azul.com/metadata/v1/zulu/packages/"
+                      "?support_term=lts&release_status=ga&availability_types=CA"
+                      "&java_package_type=jdk&os=linux&arch=x86&archive_type=tar.gz"
+                      "&javafx_bundled=false&latest=true&page_size=100")
+
 RESOLVER_CALL = "  java-lts:\n    uses: $/.github/workflows/java-lts.yml\n    permissions: {}\n"
 LTS_OUTPUT = "$" + "{{ needs.java-lts.outputs.major }}"
 
 
 def verify_resolver(source):
-    # Canonical versioned resolver is identical to the reviewed EG v1 contract;
+    # Canonical resolver is identical to the reviewed EG azul-lts/v1 contract;
     # Git blob identity binds all permissions, trigger, output and shell content.
     raw = source.encode("utf-8")
     blob = hashlib.sha1(f"blob {len(raw)}\0".encode("ascii") + raw).hexdigest()
-    require(blob == "00f2397d37f525d56e73bf16a537f9b6df02af60", "canonical Java LTS resolver drift")
+    require(blob == "66091eacb5d7871e1e9e89a100e5408ab65891f2", "canonical Java LTS resolver drift")
 
 
 LTS_INPUT = "$" + "{{ inputs.java_lts }}"
@@ -189,8 +194,8 @@ def local():
             "ARM64 runner owner drift")
     channel = entries["java-build-lts-channel"]
     require(channel["strategy"] == "CHANNEL" and channel["source"] == RESOLVER
-            and channel["authority"] == "https://api.adoptium.net/v3/info/available_releases"
-            and channel["provenance"] == {"resolver": "adoptium-lts/v1", "resolver_path": RESOLVER},
+            and channel["authority"] == JAVA_LTS_AUTHORITY
+            and channel["provenance"] == {"resolver": "azul-lts/v1", "resolver_path": RESOLVER},
             "Java LTS channel owner drift")
     verify_resolver(read(RESOLVER))
     gradle = read("build.gradle.kts")
@@ -252,11 +257,49 @@ def fetch(url):
         return response.read().decode("utf-8")
 
 
+def parse_azul_lts(data):
+    # Match the reviewed azul-lts/v1 contract, including strict integer
+    # components and explicit community availability. Never accept a truncated
+    # listing or infer LTS from an unfiltered Java version.
+    require(isinstance(data, list) and 0 < len(data) < 100,
+            "invalid or potentially truncated Azul LTS package listing")
+    majors = []
+    for row in data:
+        version = row.get("java_version") if isinstance(row, dict) else None
+        require(isinstance(version, list) and version
+                and all(type(part) is int and part >= 0 for part in version)
+                and version[0] >= 1,
+                "invalid Azul Java version")
+        require(row.get("availability_type") == "CA"
+                and row.get("release_status", "ga") == "ga"
+                and row.get("support_term", "lts") == "lts",
+                "Azul response contradicts GA/LTS/CA query")
+        majors.append(version[0])
+    return max(majors)
+
+
+class NoAzulRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise ValueError("unexpected Azul metadata redirect")
+
+
+def fetch_azul_lts():
+    # Keep the opt-in upstream check bound to the same official query as CI.
+    # The CI resolver does not follow redirects; do not accept redirected
+    # metadata or an unbounded response here.
+    limit = 8 * 1024 * 1024
+    with build_opener(NoAzulRedirect()).open(JAVA_LTS_AUTHORITY, timeout=25) as response:
+        require(response.geturl() == JAVA_LTS_AUTHORITY, "unexpected Azul metadata redirect")
+        data = response.read(limit + 1)
+    require(len(data) <= limit, "Azul metadata response too large")
+    return parse_azul_lts(json.loads(data))
+
+
 def upstream(current):
     actual = (
         parse_node_lts(json.loads(fetch("https://nodejs.org/dist/index.json"))),
         parse_runner_catalog(fetch("https://raw.githubusercontent.com/actions/runner-images/main/README.md")),
-        json.loads(fetch("https://api.adoptium.net/v3/info/available_releases"))["most_recent_lts"],
+        fetch_azul_lts(),
     )
     print(json.dumps({"observed": current, "upstream_targets": actual}))
     node, runner, java = actual
@@ -327,6 +370,40 @@ def self_test():
             pass
         else:
             raise AssertionError("unsafe Java LTS fixture accepted")
+    try:
+        NoAzulRedirect().redirect_request(None, None, 302, "Found", {}, JAVA_LTS_AUTHORITY)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Azul metadata redirect accepted")
+    package = {"java_version": [25, 0, 1], "availability_type": "CA"}
+    assert parse_azul_lts([
+        package, {"java_version": [21], "availability_type": "CA",
+                  "release_status": "ga", "support_term": "lts"}
+    ]) == 25
+    assert parse_azul_lts([{"java_version": [1], "availability_type": "CA"}]) == 1
+    for unsafe in (
+        {}, [], [package] * 100, [package, None], [{}],
+        [{"java_version": [25]}],
+        [{**package, "java_version": []}],
+        [{**package, "java_version": [0]}],
+        [{**package, "java_version": [True]}],
+        [{**package, "java_version": [25.0]}],
+        [{**package, "java_version": [25, -1]}],
+        [{**package, "java_version": [25, "0"]}],
+        [{**package, "java_version": [25, 0.5]}],
+        [{**package, "availability_type": "SA"}],
+        [{**package, "availability_type": None}],
+        [{**package, "release_status": "ea"}],
+        [{**package, "support_term": "sts"}],
+        [{**package, "support_term": None}],
+    ):
+        try:
+            parse_azul_lts(unsafe)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("invalid Azul LTS package fixture accepted")
     assert parse_node_lts([{"version":"v27.0.0","lts":False},
                            {"version":"v26.13.1","lts":"LTS"},
                            {"version":"v24.99.0","lts":"older"}]) == "26.13.1"

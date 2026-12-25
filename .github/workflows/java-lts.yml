@@ -19,13 +19,22 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          major="$(curl --disable --fail --silent --show-error --proto '=https' --connect-timeout 10 --max-time 30 https://api.adoptium.net/v3/info/available_releases | jq -er '
-            if (.most_recent_lts | type) == "number"
-               and (.available_lts_releases | type) == "array"
-               and (.available_lts_releases | length) > 0
-               and all(.available_lts_releases[]; type == "number" and . > 0 and floor == .)
-               and .most_recent_lts == (.available_lts_releases | max)
-            then .most_recent_lts else error("invalid Java LTS metadata") end
+          major="$(curl --disable --fail --silent --show-error --proto '=https' --connect-timeout 10 --max-time 30 'https://api.azul.com/metadata/v1/zulu/packages/?support_term=lts&release_status=ga&availability_types=CA&java_package_type=jdk&os=linux&arch=x86&archive_type=tar.gz&javafx_bundled=false&latest=true&page_size=100' | jq -er '
+            if type == "array"
+               and length > 0
+               and length < 100
+               and all(.[];
+                 type == "object"
+                 and (.java_version | type) == "array"
+                 and (.java_version | length) > 0
+                 and all(.java_version[]; type == "number" and . >= 0 and floor == . and (tojson | test("^(0|[1-9][0-9]*)$")))
+                 and .java_version[0] >= 1
+                 and .availability_type == "CA"
+                 and ((has("release_status") | not) or .release_status == "ga")
+                 and ((has("support_term") | not) or .support_term == "lts")
+               )
+            then ([.[].java_version[0]] | max)
+            else error("invalid Java LTS metadata") end
           ')"
           [[ "$major" =~ ^[1-9][0-9]*$ ]]
           printf 'major=%s\n' "$major" >> "$GITHUB_OUTPUT"

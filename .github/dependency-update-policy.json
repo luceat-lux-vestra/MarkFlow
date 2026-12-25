@@ -143,12 +143,12 @@
         ".github/workflows/release-candidate-starter-e2e.yml"
       ],
       "strategy": "CHANNEL",
-      "authority": "https://api.adoptium.net/v3/info/available_releases",
-      "mechanism": "One exact canonical official LTS resolver per top-level Java consumer workflow. Direct jobs and pure reusable evidence jobs receive its output; manual entrypoints forward existing diagnostic inputs, never a numeric Java override. Fresh patch setup; no tracked static Java selector.",
+      "authority": "https://api.azul.com/metadata/v1/zulu/packages/?support_term=lts&release_status=ga&availability_types=CA&java_package_type=jdk&os=linux&arch=x86&archive_type=tar.gz&javafx_bundled=false&latest=true&page_size=100",
+      "mechanism": "One exact canonical official Azul Zulu LTS resolver per top-level Java consumer workflow, aligned with setup-java's Zulu distribution. Direct jobs and pure reusable evidence jobs receive its output; manual entrypoints forward existing diagnostic inputs, never a numeric Java override. Fresh patch setup; no tracked static Java selector.",
       "owner": "luceat-lux-vestra/MarkFlow#658",
       "validation": "Canonical resolver, exact direct and all local reusable caller bindings, fresh patches, product compatibility class gate and real IDE evidence, plus negative controls.",
       "provenance": {
-        "resolver": "adoptium-lts/v1",
+        "resolver": "azul-lts/v1",
         "resolver_path": ".github/workflows/java-lts.yml"
       }
     },
