@@ -46,6 +46,9 @@ if [[ "$GITHUB_EVENT_NAME" = workflow_dispatch ]]; then
   if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e '"reference-link-resolution-editor-lifecycle"' "$SOURCE_SHA" -- "$probe_source_path"; then
     fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires reference-link-resolution-editor-lifecycle evidence; the historical producer is missing that case or could not be inspected"
   fi
+  if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e '"empty-ragged-table-editor-lifecycle"' "$SOURCE_SHA" -- "$probe_source_path"; then
+    fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires empty-ragged-table-editor-lifecycle evidence; the historical producer is missing that case or could not be inspected"
+  fi
 fi
 
 root="$RUNNER_TEMP/markflow-owned-native"
@@ -225,6 +228,7 @@ required = {
     'ime-undo-redo-save',
     'save-close-reopen',
     'reference-link-resolution-editor-lifecycle',
+    'empty-ragged-table-editor-lifecycle',
     'history-state-reopen',
     'provider-selection-persistence-finding',
     'lazy-derived-runtime-boundary',
@@ -261,6 +265,15 @@ if not all(marker in reference_tokens for marker in (
     'automaticRefresh=true', 'saveReopen=true', 'sourceStable=true',
 )):
     raise SystemExit(f'owned FileEditor reference-resolution evidence incomplete: {references}')
+tables = str(by_id['empty-ragged-table-editor-lifecycle'].get('detail', ''))
+table_tokens = set(tables.split())
+if not all(marker in table_tokens for marker in (
+    'tableRows=5', 'tableColumns=3', 'alignment=true', 'explicitEmptyAnchors=true', 'virtualPadding=true', 'overflowIgnored=true',
+    'unrelatedMarkdown=true', 'parserReferencePreserved=true', 'activeReveal=true', 'halfOpenEnd=true', 'independentEditors=true',
+    'realWideNarrowViewport=true', 'editorSchemes=light,dark', 'gridPaint=true', 'editUndoRedo=true', 'automaticRefresh=true',
+    'tableSaveReopen=true', 'tableSourceStable=true',
+)):
+    raise SystemExit(f'owned FileEditor empty/ragged table evidence incomplete: {tables}')
 history = str(by_id['history-state-reopen'].get('detail', ''))
 if not all(marker in history for marker in (
     'platformHistoryXml=true', 'caretSelectionRestored=true', 'persistedScroll=true', 'sourceStable=true',

@@ -102,6 +102,18 @@ internal data class NativeFootnoteProjectionMetadata(
     val bodyRange: ProjectionRange? = null,
 )
 
+/** A table cell ordinal has either an exact nonempty range or a parser-proven empty anchor. */
+internal data class NativeTableCellSlot(
+    val sourceRange: ProjectionRange?,
+    val sourceAnchorOffset: Int,
+)
+
+/** Parser-owned table structure, separate from ordinary nonempty projection ranges. */
+internal sealed interface NativeTableProjectionMetadata {
+    data class Table(val rowRanges: List<ProjectionRange>) : NativeTableProjectionMetadata
+    data class Row(val cells: List<NativeTableCellSlot>) : NativeTableProjectionMetadata
+}
+
 internal data class NativeProjection(
     val kind: NativeProjectionKind,
     val sourceRange: ProjectionRange,
@@ -114,6 +126,7 @@ internal data class NativeProjection(
     // For an ordinary reference LINK, the parser-selected definition's exact destination range.
     // Unlike presentation ranges, this may reside outside sourceRange in the same snapshot.
     val resolvedReferenceDestination: ProjectionRange? = null,
+    val tableMetadata: NativeTableProjectionMetadata? = null,
 )
 
 internal enum class ProjectionPlanStatus {
@@ -175,7 +188,7 @@ internal object NativeMarkdownProjectionPlanner {
                 parserSource,
                 parseInlines = true,
             )
-            validateTree(root, source.length)
+            validateTree(root, source)
 
             // Recognition of a reference-shaped node is not proof of a resolved reference.
             // Use the same definition/label authority as the bundled Markdown renderer, at most
@@ -386,6 +399,7 @@ internal object NativeMarkdownProjectionPlanner {
             headingLevel = if (kind == NativeProjectionKind.HEADING) headingLevelFor(node.type) else null,
             referenceDefinitionRanges = definitionRanges,
             resolvedReferenceDestination = resolvedReferenceDestinationRange(resolvedReference, source),
+            tableMetadata = tableMetadataFor(kind, node, source, sourceRange),
         )
     }
 
@@ -493,6 +507,73 @@ internal object NativeMarkdownProjectionPlanner {
         -> directChildRanges(node, setOf(GFMTokenTypes.CELL), source, sourceRange)
         NativeProjectionKind.LINK -> linkVisibleRange(node, source, sourceRange)?.let(::listOf).orEmpty()
         else -> emptyList()
+    }
+
+    private fun tableMetadataFor(
+        kind: NativeProjectionKind,
+        node: ASTNode,
+        source: String,
+        sourceRange: ProjectionRange,
+    ): NativeTableProjectionMetadata? = when (kind) {
+        NativeProjectionKind.TABLE -> {
+            val rows = node.children.filter { it.type == GFMElementTypes.HEADER || it.type == GFMElementTypes.ROW }
+            val ranges = rows.mapNotNull { row -> projectionRangeOrNull(row.startOffset, row.endOffset, source) }
+            if (ranges.size != rows.size || ranges.isEmpty() || ranges.any {
+                    it.startOffset < sourceRange.startOffset || it.endOffset > sourceRange.endOffset
+                }) {
+                null
+            } else {
+                NativeTableProjectionMetadata.Table(ranges)
+            }
+        }
+        NativeProjectionKind.TABLE_HEADER,
+        NativeProjectionKind.TABLE_ROW,
+        -> tableCellSlotsFor(node, source, sourceRange)?.let { NativeTableProjectionMetadata.Row(it) }
+        else -> null
+    }
+
+    private fun tableCellSlotsFor(
+        row: ASTNode,
+        source: String,
+        rowRange: ProjectionRange,
+    ): List<NativeTableCellSlot>? {
+        // Keep parser child order. A 0:0 CELL is an ordinal, not a source range.
+        return row.children.mapIndexedNotNull { index, child ->
+            if (child.type != GFMTokenTypes.CELL) return@mapIndexedNotNull null
+            if (child.startOffset == child.endOffset) {
+                val anchor = emptyTableCellAnchor(row, index, source) ?: return null
+                NativeTableCellSlot(null, anchor)
+            } else {
+                val range = projectionRangeOrNull(child.startOffset, child.endOffset, source) ?: return null
+                if (range.startOffset < rowRange.startOffset || range.endOffset > rowRange.endOffset) return null
+                NativeTableCellSlot(range, range.startOffset)
+            }
+        }
+    }
+
+    /**
+     * Markdown 0.7.16 uses an empty CompositeASTNode (0:0) for an explicit zero-width CELL.
+     * Accept this exact shape only as a direct table-row cell between two adjacent parser-proven
+     * pipe tokens. The shared offset is a caret anchor, never a fabricated ProjectionRange.
+     */
+    private fun emptyTableCellAnchor(row: ASTNode, index: Int, source: String): Int? {
+        if (row.type != GFMElementTypes.HEADER && row.type != GFMElementTypes.ROW) return null
+        if (row.parent?.type != GFMElementTypes.TABLE) return null
+        val cell = row.children.getOrNull(index) ?: return null
+        if (cell.type != GFMTokenTypes.CELL || cell.children.isNotEmpty() || cell.startOffset != cell.endOffset) {
+            return null
+        }
+        val previous = row.children.getOrNull(index - 1) ?: return null
+        val next = row.children.getOrNull(index + 1) ?: return null
+        fun isExactPipe(separator: ASTNode): Boolean =
+            separator.type == GFMTokenTypes.TABLE_SEPARATOR &&
+                separator.startOffset >= row.startOffset && separator.startOffset >= 0 &&
+                separator.endOffset <= row.endOffset && separator.endOffset <= source.length &&
+                separator.endOffset - separator.startOffset == 1 && source[separator.startOffset] == '|'
+
+        if (!isExactPipe(previous) || !isExactPipe(next) || previous.endOffset != next.startOffset) return null
+        val anchor = next.startOffset
+        return anchor.takeIf { cell.startOffset == 0 || cell.startOffset == anchor }
     }
 
     private fun headingLevelFor(type: IElementType): Int? = when (type) {
@@ -740,18 +821,25 @@ internal object NativeMarkdownProjectionPlanner {
         return ranges.distinct().sortedBy(ProjectionRange::startOffset)
     }
 
-    private fun validateTree(root: ASTNode, sourceLength: Int) {
-        fun validate(node: ASTNode, parent: ASTNode?) {
+    private fun validateTree(root: ASTNode, source: String) {
+        fun validate(node: ASTNode, parent: ASTNode?, index: Int) {
             check(node.startOffset >= 0)
             check(node.endOffset >= node.startOffset)
-            check(node.endOffset <= sourceLength)
+            check(node.endOffset <= source.length)
             if (parent != null) {
+                // This is the only known out-of-parent sentinel. All other AST ranges, including
+                // nonempty table cells and unproven empty nodes, retain the original strict checks.
+                if (node.startOffset == 0 && node.endOffset == 0 &&
+                    emptyTableCellAnchor(parent, index, source) != null
+                ) {
+                    return
+                }
                 check(node.startOffset >= parent.startOffset)
                 check(node.endOffset <= parent.endOffset)
             }
-            node.children.forEach { child -> validate(child, node) }
+            node.children.forEachIndexed { childIndex, child -> validate(child, node, childIndex) }
         }
-        validate(root, null)
+        validate(root, null, -1)
     }
 
     private val BLOCK_KINDS = setOf(

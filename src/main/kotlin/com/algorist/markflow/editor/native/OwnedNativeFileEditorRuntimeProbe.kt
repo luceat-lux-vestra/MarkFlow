@@ -15,6 +15,7 @@ import com.intellij.openapi.editor.EditorFactory
 import com.intellij.openapi.editor.VisualPosition
 import com.intellij.openapi.editor.colors.EditorColorsManager
 import com.intellij.openapi.editor.markup.HighlighterLayer
+import com.intellij.openapi.editor.markup.TextAttributes
 import com.intellij.openapi.editor.ex.EditorEx
 import com.intellij.openapi.editor.actionSystem.TypedAction
 import com.intellij.openapi.fileEditor.FileDocumentManager
@@ -39,7 +40,11 @@ import com.intellij.ui.ColorUtil
 import com.intellij.util.ui.update.Activatable
 import com.intellij.util.ui.update.UiNotifyConnector
 import org.jdom.Element
+import java.awt.BorderLayout
+import java.awt.Dimension
+import java.awt.Rectangle
 import java.awt.event.InputMethodEvent
+import java.awt.image.BufferedImage
 import java.awt.font.TextHitInfo
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
@@ -52,6 +57,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.swing.JComponent
 import javax.swing.JFrame
+import javax.swing.JPanel
 
 /**
  * Maintained real-IDE runtime evidence for the production MarkFlow-owned native FileEditor.
@@ -493,6 +499,7 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                 }
 
                 case("reference-link-resolution-editor-lifecycle") { referenceResolutionEvidence() }
+                case("empty-ragged-table-editor-lifecycle") { emptyRaggedTableEvidence() }
 
                 case("history-state-reopen") {
                     val source = plainSource()
@@ -822,6 +829,260 @@ internal object OwnedNativeFileEditorRuntimeProbe {
             check(Files.readString(path, StandardCharsets.UTF_8) == source)
             Files.writeString(historyExpectedPath(), gson.toJson(expected), StandardCharsets.UTF_8, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
             return "seedPid=${expected.pid} platformBackForward=true nearbyCoalesced=true sourceStable=true"
+        }
+
+        private fun emptyRaggedTableEvidence(): String {
+            val longLeft = "left column text long enough to flex"
+            val longMiddle = "middle column text long enough to flex"
+            val longRight = "right column text long enough to flex"
+            val source = """# Before table
+
+A *rich* paragraph.
+
+||B|C|
+|:---|:---:|---:|
+|left||right|
+|one|two|
+|$longLeft|$longMiddle|$longRight|overflow|
+|a\|b| |**strong**|
+
+**Tail** [known].
+
+[known]: https://example.invalid/table-control
+""".trimIndent() + "\n"
+            val filledSource = source.replace("|left||right|", "|left|filled|right|")
+            check(filledSource != source)
+            val fixture = createFixture("owned-runtime-empty-ragged-table.md", source)
+            val provider = requireNotNull(onEdt {
+                FileEditorProviderManager.getInstance().getProvider(MarkFlowOwnedNativeFileEditorProvider.EDITOR_TYPE_ID)
+            })
+            val primary = openFile(fixture.file).filterIsInstance<MarkFlowOwnedNativeFileEditor>().single()
+            val manager = project.getService(FileEditorManager::class.java)
+            fun select(editor: MarkFlowOwnedNativeFileEditor) = onEdt {
+                manager.setSelectedEditor(fixture.file, MarkFlowOwnedNativeFileEditorProvider.EDITOR_TYPE_ID)
+                check(manager.getSelectedEditor(fixture.file) === editor)
+            }
+            select(primary)
+            val split = onEdt { provider.createEditor(project, fixture.file) }
+            check(split is MarkFlowOwnedNativeFileEditor)
+            directEditors += provider to split
+            val frame = onEdt { JFrame("MarkFlow Table Width and Paint Proof") }
+            val reserve = onEdt { JPanel().apply { preferredSize = Dimension(0, 0) } }
+            fun controller(owned: MarkFlowOwnedNativeFileEditor) =
+                requireNotNull(NativeMarkFlowProductionLifecycle.ownedController(owned.editor))
+            fun modelFor(owned: MarkFlowOwnedNativeFileEditor): NativeTableModel =
+                NativeTableProjectionPlanner.plan(requireNotNull(controller(owned).currentPlan)).single()
+            fun verifyInactive(editors: List<MarkFlowOwnedNativeFileEditor>, filled: Boolean) = onEdt {
+                val expected = if (filled) filledSource else source
+                val stamp = fixture.document.modificationStamp
+                check(fixture.document.text == expected)
+                editors.forEach { owned ->
+                    val editor = owned.editor
+                    check(editor.document === fixture.document)
+                    // Read the document listener's exact plan before changing caret/activity.
+                    val plan = requireNotNull(controller(owned).currentPlan)
+                    check(plan.status == ProjectionPlanStatus.READY && plan.identity.source == expected &&
+                        plan.identity.modificationStamp == stamp) { "table projection is stale" }
+                    val model = NativeTableProjectionPlanner.plan(plan).single()
+                    check(model.rows.map { row -> row.cells.map { it.displayText } } == listOf(
+                        listOf("", "B", "C"),
+                        listOf("left", if (filled) "filled" else "", "right"),
+                        listOf("one", "two", ""),
+                        listOf(longLeft, longMiddle, longRight),
+                        listOf("a|b", "", "strong"),
+                    ))
+                    check(model.alignments == listOf(NativeTableAlignment.LEFT, NativeTableAlignment.CENTER, NativeTableAlignment.RIGHT))
+                    val leading = model.rows[0].cells[0]
+                    check(leading.sourceRange == null && leading.sourceAnchorOffset == expected.indexOf("||B|C|") + 1 &&
+                        model.firstContentOffset == leading.sourceAnchorOffset)
+                    val middle = model.rows[1].cells[1]
+                    if (filled) {
+                        val range = requireNotNull(middle.sourceRange)
+                        check(expected.substring(range.startOffset, range.endOffset) == "filled")
+                    } else {
+                        check(middle.sourceRange == null && middle.sourceAnchorOffset == expected.indexOf("|left||right|") + 6)
+                    }
+                    val padding = model.rows[2].cells[2]
+                    check(padding.sourceRange == null && padding.sourceAnchorOffset == null)
+                    check(model.rows[4].cells[1].sourceRange != null &&
+                        model.rows[4].cells[2].displayRuns.single().style == NativeTableInlineStyle.STRONG)
+                    check(expected.substring(model.rows[3].sourceRange.startOffset, model.rows[3].sourceRange.endOffset).contains("|overflow|"))
+                    check(plan.projections.any { it.kind == NativeProjectionKind.HEADING } &&
+                        plan.projections.any { it.kind == NativeProjectionKind.EMPHASIS } &&
+                        plan.projections.any { it.kind == NativeProjectionKind.STRONG })
+                    // Exercise the independently adopted #741 reference contract across the table plan.
+                    check(NativeHostResourceProjectionPlanner.plan(plan).single { it.kind == NativeHostResourceKind.EXTERNAL_LINK }
+                        .target == "https://example.invalid/table-control")
+                    editor.selectionModel.removeSelection()
+                    editor.caretModel.moveToOffset(expected.indexOf("**Tail**") + 3)
+                    val evidence = controller(owned).tableEvidenceSnapshot()
+                    check(evidence.planIdentity == plan.identity && evidence.tableModels == 1 &&
+                        evidence.ownedInlays == 1 && evidence.ownedFolds == 2)
+                    val inlay = editor.inlayModel.getBlockElementsInRange(0, editor.document.textLength)
+                        .single { it.renderer is NativeTableInlayRenderer }
+                    val renderer = inlay.renderer as NativeTableInlayRenderer
+                    check(renderer.sourceRange == model.sourceRange && renderer.firstContentOffset == model.firstContentOffset)
+                }
+                check(fixture.document.text == expected && fixture.document.modificationStamp == stamp)
+            }
+            fun awaitViewport(predicate: (Int) -> Boolean): Int {
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+                while (System.nanoTime() < deadline) {
+                    val width = onEdt { split.editor.scrollingModel.visibleArea.width }
+                    if (predicate(width)) return width
+                    // Wait for actual native layout delivery in this private proof window.
+                    val barrier = CountDownLatch(1)
+                    onEdt { ApplicationManager.getApplication().invokeLater({ barrier.countDown() }, ModalityState.current()) }
+                    check(barrier.await(1, TimeUnit.SECONDS)) { "table viewport layout barrier did not drain" }
+                    Thread.sleep(20)
+                }
+                error("table viewport did not reach the requested geometry")
+            }
+            fun paintAndMeasure(): Int = onEdt {
+                val editor = split.editor
+                check(editor.contentComponent.isShowing && editor.scrollingModel.visibleArea.width > 0)
+                val inlay = editor.inlayModel.getBlockElementsInRange(0, editor.document.textLength)
+                    .single { it.renderer is NativeTableInlayRenderer }
+                inlay.update()
+                val renderer = inlay.renderer as NativeTableInlayRenderer
+                val chrome = NativePresentationLayoutPolicy(editor).tableChrome()
+                val columns = renderer.columnWidths()
+                val width = inlay.widthInPixels
+                val height = inlay.heightInPixels
+                check(columns.size == 3 && columns.all { it >= chrome.minimumColumnWidth } &&
+                    width == chrome.gridWidth(columns) && height == chrome.gridHeight(5))
+                check(renderer.columnWidths(chrome, width) == columns)
+                // Invoke the actual installed inlay renderer with the editor's live scheme and
+                // measured geometry. This is deterministic paint evidence, not a screen capture.
+                val image = BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB)
+                val graphics = image.createGraphics()
+                try {
+                    renderer.paint(inlay, graphics as java.awt.Graphics, Rectangle(0, 0, width, height), TextAttributes())
+                    check(image.getRGB(0, 0) == editor.colorsScheme.defaultForeground.rgb)
+                    check(image.getRGB(columns.first() / 2, chrome.rowHeight / 2) == editor.colorsScheme.defaultBackground.rgb)
+                } finally {
+                    graphics.dispose()
+                }
+                width
+            }
+            var splitDisposed = false
+            try {
+                val pair = listOf(primary, split)
+                check(primary.editor !== split.editor && primary.editor.document === split.editor.document)
+                val initialStamp = fixture.document.modificationStamp
+                verifyInactive(pair, false)
+                onEdt {
+                    val table = modelFor(primary)
+                    primary.editor.caretModel.moveToOffset(table.firstContentOffset)
+                    val active = controller(primary).tableEvidenceSnapshot()
+                    check(active.ownedInlays == 0 && active.ownedFolds == 0)
+                    val inactive = controller(split).tableEvidenceSnapshot()
+                    check(inactive.ownedInlays == 1 && inactive.ownedFolds == 2)
+                    primary.editor.caretModel.moveToOffset(table.sourceRange.endOffset)
+                    check(controller(primary).tableEvidenceSnapshot().ownedInlays == 1) { "half-open table end must be inactive" }
+                    check(fixture.document.text == source && fixture.document.modificationStamp == initialStamp)
+                }
+                verifyInactive(pair, false)
+                onEdt {
+                    val chrome = NativePresentationLayoutPolicy(split.editor).tableChrome()
+                    frame.setAutoRequestFocus(false)
+                    frame.contentPane.add(split.getComponent(), BorderLayout.CENTER)
+                    frame.contentPane.add(reserve, BorderLayout.EAST)
+                    frame.contentPane.preferredSize = Dimension(chrome.maximumColumnWidth * 3 + 100, 500)
+                    frame.pack()
+                    frame.isVisible = true
+                    frame.validate()
+                }
+                val colors = EditorColorsManager.getInstance()
+                val light = requireNotNull(colors.getScheme(EditorColorsManager.getDefaultSchemeName()))
+                val dark = colors.allSchemes.first { ColorUtil.isDark(it.defaultBackground) }
+                check(!ColorUtil.isDark(light.defaultBackground))
+                val originalScheme = onEdt { split.editor.colorsScheme }
+                try {
+                    listOf(light, dark).forEachIndexed { index, scheme ->
+                        val broadFloor = onEdt {
+                            (split.editor as EditorEx).setColorsScheme(scheme)
+                            check(ColorUtil.isDark(split.editor.colorsScheme.defaultBackground) == (index == 1))
+                            reserve.preferredSize = Dimension(0, 0)
+                            frame.contentPane.invalidate()
+                            frame.validate()
+                            check(controller(split).refreshNow() == ProjectionApplyResult.APPLIED)
+                            val chrome = NativePresentationLayoutPolicy(split.editor).tableChrome()
+                            chrome.minimumColumnWidth * 3 + chrome.viewportInset * 2 + 100
+                        }
+                        val broadViewport = awaitViewport { it >= broadFloor }
+                        verifyInactive(pair, false)
+                        val broadWidth = paintAndMeasure()
+                        val narrowLimit = onEdt {
+                            val chrome = NativePresentationLayoutPolicy(split.editor).tableChrome()
+                            val reserved = broadViewport - chrome.minimumColumnWidth * 2
+                            check(reserved > 0)
+                            reserve.preferredSize = Dimension(reserved, 0)
+                            frame.contentPane.invalidate()
+                            frame.validate()
+                            chrome.minimumColumnWidth * 3 + chrome.viewportInset * 2
+                        }
+                        val narrowViewport = awaitViewport { it in 1 until narrowLimit }
+                        val narrowWidth = paintAndMeasure()
+                        check(broadViewport > narrowViewport && broadWidth > narrowWidth)
+                        check(fixture.document.text == source && fixture.document.modificationStamp == initialStamp)
+                    }
+                } finally {
+                    onEdt {
+                        (split.editor as EditorEx).setColorsScheme(originalScheme)
+                        check(controller(split).refreshNow() == ProjectionApplyResult.APPLIED)
+                    }
+                }
+                select(primary)
+                val anchor = onEdt { requireNotNull(modelFor(primary).rows[1].cells[1].sourceAnchorOffset) }
+                onEdt {
+                    primary.editor.caretModel.moveToOffset(anchor)
+                    check(controller(primary).tableEvidenceSnapshot().ownedInlays == 0)
+                    WriteCommandAction.writeCommandAction(project).withName("MarkFlow empty table cell edit")
+                        .run<RuntimeException> { fixture.document.insertString(anchor, "filled") }
+                }
+                verifyInactive(pair, true)
+                val undo = UndoManager.getInstance(project)
+                check(onEdt { undo.isUndoAvailable(primary) })
+                onEdt { undo.undo(primary) }
+                verifyInactive(pair, false)
+                check(onEdt { undo.isRedoAvailable(primary) })
+                onEdt { undo.redo(primary) }
+                verifyInactive(pair, true)
+                onEdt { undo.undo(primary) }
+                verifyInactive(pair, false)
+                onEdt { FileDocumentManager.getInstance().saveDocument(fixture.document) }
+                check(!FileDocumentManager.getInstance().isDocumentUnsaved(fixture.document))
+                check(Files.readString(fixture.path, StandardCharsets.UTF_8) == source)
+                onEdt {
+                    frame.contentPane.remove(split.getComponent())
+                    frame.dispose()
+                    provider.disposeEditor(split)
+                }
+                directEditors.remove(provider to split)
+                splitDisposed = true
+                closeFile(fixture.file)
+                val reopened = openFile(fixture.file).filterIsInstance<MarkFlowOwnedNativeFileEditor>().single()
+                check(reopened.editor !== primary.editor && reopened.editor.document === fixture.document)
+                select(reopened)
+                verifyInactive(listOf(reopened), false)
+                check(Files.readString(fixture.path, StandardCharsets.UTF_8) == source)
+                return "tableRows=5 tableColumns=3 alignment=true explicitEmptyAnchors=true virtualPadding=true overflowIgnored=true " +
+                    "unrelatedMarkdown=true parserReferencePreserved=true activeReveal=true halfOpenEnd=true independentEditors=true " +
+                    "realWideNarrowViewport=true editorSchemes=light,dark gridPaint=true editUndoRedo=true automaticRefresh=true tableSaveReopen=true tableSourceStable=true"
+            } finally {
+                if (!splitDisposed) onEdt {
+                    try {
+                        frame.contentPane.remove(split.getComponent())
+                    } finally {
+                        try { frame.dispose() } finally {
+                            provider.disposeEditor(split)
+                            directEditors.remove(provider to split)
+                        }
+                    }
+                }
+                closeFile(fixture.file)
+            }
         }
 
         private fun referenceResolutionEvidence(): String {
