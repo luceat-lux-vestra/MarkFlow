@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 from datetime import date
+from http.client import HTTPException, HTTPResponse
 import json
 import re
 from pathlib import Path
@@ -55,11 +56,11 @@ LTS_OUTPUT = "$" + "{{ needs.java-lts.outputs.major }}"
 
 
 def verify_resolver(source):
-    # Canonical resolver is identical to the reviewed EG azul-lts/v1 contract;
+    # Canonical resolver is identical to the reviewed EG azul-lts/v2 contract;
     # Git blob identity binds all permissions, trigger, output and shell content.
     raw = source.encode("utf-8")
     blob = hashlib.sha1(f"blob {len(raw)}\0".encode("ascii") + raw).hexdigest()
-    require(blob == "66091eacb5d7871e1e9e89a100e5408ab65891f2", "canonical Java LTS resolver drift")
+    require(blob == "86c673e1d3d0aa27e07a99add594ffc98fdbb6ba", "canonical Java LTS resolver drift")
 
 
 LTS_INPUT = "$" + "{{ inputs.java_lts }}"
@@ -195,7 +196,7 @@ def local():
     channel = entries["java-build-lts-channel"]
     require(channel["strategy"] == "CHANNEL" and channel["source"] == RESOLVER
             and channel["authority"] == JAVA_LTS_AUTHORITY
-            and channel["provenance"] == {"resolver": "azul-lts/v1", "resolver_path": RESOLVER},
+            and channel["provenance"] == {"resolver": "azul-lts/v2", "resolver_path": RESOLVER},
             "Java LTS channel owner drift")
     verify_resolver(read(RESOLVER))
     gradle = read("build.gradle.kts")
@@ -257,25 +258,25 @@ def fetch(url):
         return response.read().decode("utf-8")
 
 
+# The local opt-in check executes the same immutable parser bytes that the
+# canonical v2 workflow embeds. Never load a second module or cached bytecode.
+AZUL_LTS_V2_PARSER_SHA256 = "9a09800d0485429d5fecc78ef9c2b0a1c59341aa10987260ae6c9ede47ac3331"
+
+def verified_azul_lts_v2_source(raw):
+    require(hashlib.sha256(raw).hexdigest() == AZUL_LTS_V2_PARSER_SHA256,
+            "immutable azul-lts/v2 parser bytes changed")
+    return raw.decode("utf-8")
+
+
+_azul_parser_path = Path(__file__).with_name("azul_lts_v2.py").resolve()
+_azul_source = verified_azul_lts_v2_source(_azul_parser_path.read_bytes())
+_azul_namespace = {"__name__": "_markflow_azul_lts_v2_verified", "__file__": str(_azul_parser_path)}
+exec(compile(_azul_source, str(_azul_parser_path), "exec"), _azul_namespace)
+MAX_RESPONSE_BYTES = _azul_namespace["MAX_RESPONSE_BYTES"]
+
+
 def parse_azul_lts(data):
-    # Match the reviewed azul-lts/v1 contract, including strict integer
-    # components and explicit community availability. Never accept a truncated
-    # listing or infer LTS from an unfiltered Java version.
-    require(isinstance(data, list) and 0 < len(data) < 100,
-            "invalid or potentially truncated Azul LTS package listing")
-    majors = []
-    for row in data:
-        version = row.get("java_version") if isinstance(row, dict) else None
-        require(isinstance(version, list) and version
-                and all(type(part) is int and part >= 0 for part in version)
-                and version[0] >= 1,
-                "invalid Azul Java version")
-        require(row.get("availability_type") == "CA"
-                and row.get("release_status", "ga") == "ga"
-                and row.get("support_term", "lts") == "lts",
-                "Azul response contradicts GA/LTS/CA query")
-        majors.append(version[0])
-    return max(majors)
+    return int(_azul_namespace["parse_azul_lts"](data))
 
 
 class NoAzulRedirect(HTTPRedirectHandler):
@@ -283,39 +284,133 @@ class NoAzulRedirect(HTTPRedirectHandler):
         raise ValueError("unexpected Azul metadata redirect")
 
 
-def read_azul_body(response, limit):
+class AzulMetadataError(ValueError):
+    pass
+
+
+class _AzulChunkLineStream:
+    """Observe stdlib HTTPResponse payload reads and validate chunk delimiters.
+
+    The standard decoder tolerates a missing trailer terminator and discards
+    the two bytes following a chunk without checking CRLF. This narrow guard
+    tracks its already-open Azul stream's size/line and payload-read boundaries;
+    it does not implement another decoder, opener, redirect, or TLS policy.
+    Unexpected decoder behavior fails closed.
+    """
+    def __init__(self, stream):
+        self.stream = stream
+        self.state = "size"
+        self.remaining = 0
+        self.line_bytes = 0
+
+    def readline(self, size=-1):
+        if self.state not in {"size", "trailers"}:
+            raise HTTPException("unexpected Azul chunk line")
+        # Enforce a line cap even if a future decoder passes an unlimited
+        # readline size; default HTTPResponse's own limit remains in effect.
+        size = 65537 if size < 0 else min(size, 65537)
+        line = self.stream.readline(size)
+        if len(line) > 65536:
+            raise HTTPException("Azul chunk line exceeds cap")
+        self.line_bytes += len(line)
+        if self.line_bytes > MAX_RESPONSE_BYTES:
+            raise HTTPException("Azul chunk framing exceeds cap")
+        if not line.endswith(b"\r\n"):
+            raise HTTPException("Azul chunk or trailer line lacks CRLF")
+        if self.state == "size":
+            token = line[:-2].partition(b";")[0]
+            if not re.fullmatch(rb"[0-9A-Fa-f]+", token):
+                raise HTTPException("invalid Azul chunk size")
+            self.remaining = int(token, 16)
+            if self.remaining > MAX_RESPONSE_BYTES:
+                raise HTTPException("Azul metadata chunk too large")
+            self.state = "payload" if self.remaining else "trailers"
+        elif line == b"\r\n":
+            self.state = "done"
+        return line
+
+    def read(self, size=-1):
+        if self.state == "payload":
+            if size < 0 or size > self.remaining:
+                raise HTTPException("unexpected Azul chunk payload read")
+            data = self.stream.read(size)
+            self.remaining -= len(data)
+            if not self.remaining:
+                self.state = "delimiter"
+            return data
+        if self.state == "delimiter" and size == 2:
+            data = self.stream.read(size)
+            if data != b"\r\n":
+                raise HTTPException("Azul chunk payload lacks final CRLF")
+            self.state = "size"
+            return data
+        raise HTTPException("unexpected Azul chunk body read")
+
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
+
+
+def read_azul_body(response, limit=MAX_RESPONSE_BYTES):
+    """Bound payload reads and reject ambiguous or incomplete declared body framing."""
+    # HTTPResponse may produce a partial header map without raising; do not
+    # treat a lost/malformed declaration as a valid EOF-delimited response.
+    if response.headers.defects:
+        raise AzulMetadataError("invalid Azul metadata HTTP response headers")
     lengths = response.headers.get_all("Content-Length", [])
-    codings = response.headers.get_all("Transfer-Encoding", [])
-    # The stdlib response parser handles only a single chunked coding.
-    # Reject unsupported or duplicate codings before decoding a body.
-    require(not codings or (len(codings) == 1 and codings[0].strip(" \t").lower() == "chunked"
-                            and response.chunked),
-            "unsupported or ambiguous Azul metadata transfer encoding")
+    transfers = response.headers.get_all("Transfer-Encoding", [])
     expected = None
+    if transfers and (len(transfers) != 1
+                      or transfers[0].strip(" \t").lower() != "chunked"
+                      or not response.chunked):
+        raise AzulMetadataError("unsupported or ambiguous Azul metadata transfer encoding")
     if lengths:
-        require(len(lengths) == 1 and not codings,
-                "ambiguous Azul metadata response length")
+        if len(lengths) != 1 or transfers:
+            raise AzulMetadataError("ambiguous Azul metadata response length")
         value = lengths[0].strip(" \t")
-        require(re.fullmatch(r"[0-9]+", value), "invalid Azul metadata response length")
-        expected = int(value)
-        require(expected <= limit, "Azul metadata response too large")
-    data = response.read(limit + 1)
-    require(len(data) <= limit, "Azul metadata response too large")
-    # HTTPResponse.read(amount) can return a short read without raising
-    # IncompleteRead even if Content-Length promises more bytes.
-    require(expected is None or len(data) == expected, "incomplete Azul metadata response")
+        if not re.fullmatch(r"[0-9]+", value):
+            raise AzulMetadataError("invalid Azul metadata response length")
+        try:
+            expected = int(value)
+        except ValueError as exc:
+            raise AzulMetadataError("invalid Azul metadata response length") from exc
+        if expected > limit:
+            raise AzulMetadataError("Azul metadata response too large")
+    chunk_lines = None
+    if transfers:
+        # Keep HTTPResponse's existing chunk payload decoder/size checks.
+        # The final trailer delimiter must actually have been read, not
+        # inferred from EOF after a syntactically valid JSON payload.
+        if not isinstance(response, HTTPResponse) or response.fp is None:
+            raise AzulMetadataError("Azul chunk framing cannot be verified")
+        chunk_lines = _AzulChunkLineStream(response.fp)
+        response.fp = chunk_lines
+    try:
+        data = response.read(limit + 1)
+    except HTTPException as exc:
+        raise AzulMetadataError("incomplete Azul metadata response") from exc
+    if len(data) > limit:
+        raise AzulMetadataError("Azul metadata response too large")
+    if chunk_lines is not None and (chunk_lines.state != "done" or not response.isclosed()):
+        raise AzulMetadataError("incomplete Azul metadata chunk terminator")
+    # HTTPResponse.read(amount) can return a short read without IncompleteRead.
+    # A valid JSON prefix is not a complete declared HTTP response.
+    if expected is not None and len(data) != expected:
+        raise AzulMetadataError("incomplete Azul metadata response")
     return data
 
 
 def fetch_azul_lts():
-    # Keep the opt-in upstream check bound to the same official query as CI.
-    # The CI resolver does not follow redirects; do not accept redirected
-    # metadata or an unbounded response here.
-    limit = 8 * 1024 * 1024
-    with build_opener(NoAzulRedirect()).open(JAVA_LTS_AUTHORITY, timeout=25) as response:
-        require(response.geturl() == JAVA_LTS_AUTHORITY, "unexpected Azul metadata redirect")
-        data = read_azul_body(response, limit)
-    return parse_azul_lts(json.loads(data))
+    # The canonical CI lookup does not follow redirects. The optional local
+    # check keeps this exact authority and reads only its bounded raw bytes.
+    try:
+        with build_opener(NoAzulRedirect()).open(JAVA_LTS_AUTHORITY, timeout=25) as response:
+            require(response.geturl() == JAVA_LTS_AUTHORITY, "unexpected Azul metadata redirect")
+            data = read_azul_body(response)
+    except AzulMetadataError:
+        raise
+    except (HTTPException, ValueError) as exc:
+        raise AzulMetadataError("invalid Azul metadata HTTP response") from exc
+    return parse_azul_lts(data)
 
 
 def upstream(current):
@@ -400,11 +495,11 @@ def self_test():
     else:
         raise AssertionError("Azul metadata redirect accepted")
     package = {"java_version": [25, 0, 1], "availability_type": "CA"}
-    assert parse_azul_lts([
+    assert parse_azul_lts(json.dumps([
         package, {"java_version": [21], "availability_type": "CA",
                   "release_status": "ga", "support_term": "lts"}
-    ]) == 25
-    assert parse_azul_lts([{"java_version": [1], "availability_type": "CA"}]) == 1
+    ]).encode()) == 25
+    assert parse_azul_lts(b'[{"java_version":[1],"availability_type":"CA"}]') == 1
     for unsafe in (
         {}, [], [package] * 100, [package, None], [{}],
         [{"java_version": [25]}],
@@ -422,13 +517,42 @@ def self_test():
         [{**package, "support_term": None}],
     ):
         try:
-            parse_azul_lts(unsafe)
+            parse_azul_lts(json.dumps(unsafe).encode())
         except ValueError:
             pass
         else:
             raise AssertionError("invalid Azul LTS package fixture accepted")
+    for metadata, expected in (
+        (b'[{"java_version":[25,0,5],"availability_type":"CA","other":2.5e1}]', 25),
+        (b'[{"java_version":[25e0],"availability_type":"CA"}]', None),
+        (b'[{"java_version":[25,0e0],"availability_type":"CA"}]', None),
+        (b'[{"java_version":[25,-0],"availability_type":"CA"}]', None),
+        (b'[{"java_version":[25,-0e0],"availability_type":"CA"}]', None),
+        (b'[{"java_version":[25,0.0],"availability_type":"CA"}]', None),
+        (b'[{"java_version":[25,true],"availability_type":"CA"}]', None),
+        (b'[{"java_version":[25,NaN],"availability_type":"CA"}]', None),
+        (b'[{"java_version":[25,01],"availability_type":"CA"}]', None),
+        (b'[{"java_version":[25],"availability_type":"CA"}] extra', None),
+        (b'[{"java_version":[25e0],"java_version":[25],"availability_type":"CA"}]', None),
+        (b'[{"java_version":[25],"availability_type":"CA","release_status":"ea","release_status":"ga"}]', None),
+        (b'[{"java_version":[25],"availability_type":"CA","other":{"k":1,"k":1}}]', None),
+        (b"", None),
+        (b" " * (MAX_RESPONSE_BYTES + 1), None),
+    ):
+        try:
+            observed = parse_azul_lts(metadata)
+        except ValueError:
+            if expected is not None:
+                raise
+        else:
+            assert expected is not None and observed == expected
+    try:
+        verified_azul_lts_v2_source(_azul_parser_path.read_bytes() + b"# altered\n")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("altered Azul parser bytes accepted")
     # Exercise the real stdlib HTTP response framing, not just a mock read.
-    from http.client import HTTPResponse, IncompleteRead
     from io import BytesIO
 
     class FixtureSocket:
@@ -447,14 +571,36 @@ def self_test():
     body = json.dumps([package]).encode("utf-8")
     length = f"Content-Length: {len(body)}\r\n".encode("ascii")
     chunk = f"{len(body):x}\r\n".encode("ascii") + body + b"\r\n"
+    multi_chunk = b"2;x=y\r\n" + body[:2] + b"\r\n" + f"{len(body)-2:x}\r\n".encode() + body[2:] + b"\r\n"
     for headers, payload in (
         (length, body),
         (b"", body),
         (b"Transfer-Encoding: chunked\r\n", chunk + b"0\r\n\r\n"),
         (b"transfer-encoding: ChUnKeD\r\n", chunk + b"0\r\n\r\n"),
+        (b"Transfer-Encoding: chunked\r\n", chunk + b"0\r\nX-Example: complete\r\n\r\n"),
+        (b"Transfer-Encoding: chunked\r\n", multi_chunk + b"0\r\n\r\n"),
     ):
         with framed(headers, payload) as response:
-            assert parse_azul_lts(json.loads(read_azul_body(response, len(body)))) == 25
+            assert parse_azul_lts(read_azul_body(response, len(body))) == 25
+    # Header parser defects must not silently turn a malformed declared
+    # response into accepted EOF framing.
+    malformed_headers = b"Invalid-Header-Without-Colon\r\n" + f"Content-Length: {len(body) + 10}\r\n".encode()
+    with framed(malformed_headers, body) as response:
+        assert response.headers.defects and response.headers.get("Content-Length") is None
+        try:
+            read_azul_body(response, len(body) + 10)
+        except AzulMetadataError:
+            pass
+        else:
+            raise AssertionError("malformed Azul headers accepted")
+    with framed(length, body) as response:
+        response.headers.replace_header("Content-Length", "9" * 5000)
+        try:
+            read_azul_body(response, len(body))
+        except AzulMetadataError:
+            pass
+        else:
+            raise AssertionError("oversized Azul response length accepted")
     for headers, payload, limit in (
         (f"Content-Length: {len(body) + 10}\r\n".encode("ascii"), body, len(body) + 10),
         (b"Content-Length: not-a-number\r\n", body, len(body)),
@@ -463,6 +609,15 @@ def self_test():
         (length, body, len(body) - 1),
         (b"", body, len(body) - 1),
         (b"Transfer-Encoding: chunked\r\n", chunk, len(body)),
+        (b"Transfer-Encoding: chunked\r\n", chunk + b"0\r\n", len(body)),
+        (b"Transfer-Encoding: chunked\r\n", chunk + b"0\r\n\n", len(body)),
+        (b"Transfer-Encoding: chunked\r\n", chunk + b"0\r\nX-Example: partial\r\n", len(body)),
+        (b"Transfer-Encoding: chunked\r\n", chunk + b"0\n\r\n", len(body)),
+        (b"Transfer-Encoding: chunked\r\n", chunk[:-2] + b"xx0\r\n\r\n", len(body)),
+        (b"Transfer-Encoding: chunked\r\n", chunk + b"+0\r\n\r\n", len(body)),
+        (b"Transfer-Encoding: chunked\r\n", chunk + b"0\r\nX-Long: " + b"x" * 65536 + b"\r\n\r\n", len(body)),
+        (b"Transfer-Encoding: chunked\r\n", multi_chunk[:-2] + b"xx0\r\n\r\n", len(body)),
+        (b"Transfer-Encoding: chunked\r\n", b"f" * 5000 + b"\r\n", len(body)),
         (b"Transfer-Encoding: gzip\r\n", body, len(body)),
         # Trailing whitespace can leave stdlib's chunked flag false despite
         # the normalized header token: do not then parse raw bytes as JSON.
@@ -476,7 +631,7 @@ def self_test():
         try:
             with framed(headers, payload) as response:
                 read_azul_body(response, limit)
-        except (ValueError, IncompleteRead):
+        except AzulMetadataError:
             pass
         else:
             raise AssertionError("invalid Azul metadata response framing accepted")
