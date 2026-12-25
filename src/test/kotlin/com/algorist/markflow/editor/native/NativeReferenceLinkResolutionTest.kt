@@ -156,6 +156,31 @@ A **strong** paragraph.
     }
 
     @Test
+    fun caretPrefixedImageReferencesAreNotOrdinaryLinksOrFootnoteReferences() {
+        val source = """![^shortcut]
+
+![alt][^full]
+
+![^collapsed][]
+
+[^shortcut]: images/shortcut.png
+[^full]: images/full.png
+[^collapsed]: images/collapsed.png
+"""
+        val plan = plan(source)
+        assertEquals(emptyList<String>(), linkTexts(plan))
+        assertTrue(plan.projections.none { it.kind == NativeProjectionKind.FOOTNOTE_REFERENCE })
+        assertEquals(
+            listOf("![^shortcut]", "![alt][^full]", "![^collapsed][]"),
+            plan.imageReferenceDestinations.keys.map { raw(source, it) },
+        )
+        assertEquals(
+            listOf("images/shortcut.png", "images/full.png", "images/collapsed.png"),
+            plan.imageReferenceDestinations.values.map { raw(source, it) },
+        )
+    }
+
+    @Test
     fun reservedFootnoteReferencesRemainSeparateFromOrdinaryLinks() {
         val source = """Ordinary [reference][target] and footnote.[^note]
 

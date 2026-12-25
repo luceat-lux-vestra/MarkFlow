@@ -195,6 +195,35 @@ class NativeHostResourceProjectionTest {
     }
 
     @Test
+    fun caretPrefixedResolvedImageReferencesRetainImageCapability() {
+        val source = """![^shortcut]
+
+![alt][^full]
+
+![^collapsed][]
+
+[^shortcut]: images/shortcut.png
+[^full]: images/full.png
+[^collapsed]: images/collapsed.png
+"""
+        val resources = plan(source)
+        assertEquals(listOf("images/shortcut.png", "images/full.png", "images/collapsed.png"), resources.map { it.target })
+        assertTrue(resources.all { it.kind == NativeHostResourceKind.LOCAL_IMAGE && it.activationRange == null })
+    }
+
+    @Test
+    fun repeatedOversizedReferenceDestinationsFailClosedWithoutChangingNormalTargets() {
+        val tooLongImage = "images/" + "a".repeat(4096)
+        val tooLongLink = "https://example.invalid/" + "a".repeat(4096)
+        val source = List(16) { "![image][large-image] [link][large-link]" }.joinToString("\n\n") +
+            "\n\n[small](https://example.invalid/small)\n\n" +
+            "[large-image]: <$tooLongImage>\n[large-link]: $tooLongLink\n"
+        val resources = plan(source)
+        assertEquals(listOf("https://example.invalid/small"), resources.map { it.target })
+        assertEquals(NativeHostResourceKind.EXTERNAL_LINK, resources.single().kind)
+    }
+
+    @Test
     fun keepsEmptyAltLocalImageButDoesNotInventNavigationActivation() {
         val source = "![](images/empty-alt.png)\n"
         val projection = plan(source).single()

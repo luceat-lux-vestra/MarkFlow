@@ -95,7 +95,7 @@ internal object NativeHostResourceProjectionPlanner {
                 } else {
                     referenceDestinations[resourceRange]
                 }
-                destination?.let { exactReferenceDestination(source, it) } ?: run {
+                destination?.let { exactReferenceDestination(source, it, image) } ?: run {
                     index = parsed.syntaxEnd
                     continue
                 }
@@ -135,12 +135,18 @@ internal object NativeHostResourceProjectionPlanner {
         )
     }
 
-    private fun exactReferenceDestination(source: String, destination: ProjectionRange): String? {
+    internal fun exactReferenceDestination(source: String, destination: ProjectionRange, image: Boolean): String? {
         if (!destination.isInside(source)) return null
-        val raw = source.substring(destination.startOffset, destination.endOffset)
-        // Remove only the explicit angle destination delimiters. The existing raw HTTP(S)
-        // allowlist remains authoritative; do not decode, normalize, or invent a URL.
-        return if (raw.startsWith('<') && raw.endsWith('>')) raw.substring(1, raw.lastIndex) else raw
+        // Remove only the explicit angle destination delimiters, without allocating a raw copy.
+        // Bound the extracted range by the existing kind-specific host limit before substring;
+        // repeated references must not allocate arbitrarily large destination copies on the EDT.
+        val bracketed = source[destination.startOffset] == '<' && source[destination.endOffset - 1] == '>'
+        val start = destination.startOffset + if (bracketed) 1 else 0
+        val end = destination.endOffset - if (bracketed) 1 else 0
+        val limit = if (image) MAX_TARGET_LENGTH else ExternalNavigationPolicy.MAX_URL_LENGTH
+        if (end - start > limit) return null
+        // The existing raw image/HTTP(S) allowlists remain authoritative.
+        return source.substring(start, end)
     }
 
     /**

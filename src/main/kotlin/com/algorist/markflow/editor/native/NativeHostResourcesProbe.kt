@@ -564,8 +564,8 @@ Plain body line for inactive caret state.
                 "Paragraph with literal definition-like text\n[missing-image]: images/literal.png\n" +
                 "[image-asset]: images/literal-conflict.png\n\n" +
                 "![missing image][missing-image]\n\n![valid image][image-asset]\n\n" +
-                "![inline image](images/inline.png)\n\n" +
-                "[image-asset]: images/parser-selected.png\n\nTail.\n"
+                "![inline image](images/inline.png)\n\n![^caret-asset]\n\n" +
+                "[image-asset]: images/parser-selected.png\n[^caret-asset]: images/caret.png\n\nTail.\n"
             val path = fixture.root.resolve("reference-navigation-proof.md")
             Files.writeString(path, source, StandardCharsets.UTF_8)
             val file = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(path)
@@ -593,12 +593,12 @@ Plain body line for inactive caret state.
                 val imageResources = NativeHostResourceProjectionPlanner.plan(plan)
                     .filter { resource -> resource.kind == NativeHostResourceKind.LOCAL_IMAGE }
                 check(imageResources.map { it.target } ==
-                    listOf("images/parser-selected.png", "images/inline.png"))
+                    listOf("images/parser-selected.png", "images/inline.png", "images/caret.png"))
                 check(imageResources.map { source.substring(it.sourceRange.startOffset, it.sourceRange.endOffset) } ==
-                    listOf("![valid image][image-asset]", "![inline image](images/inline.png)"))
+                    listOf("![valid image][image-asset]", "![inline image](images/inline.png)", "![^caret-asset]"))
                 val imageEvidence = host.evidenceSnapshot()
-                check(imageEvidence.planIdentity == plan.identity && imageEvidence.localImages == 2 &&
-                    imageEvidence.pendingImageLoads == 0 && imageEvidence.accessibilityFallbacks == 2L)
+                check(imageEvidence.planIdentity == plan.identity && imageEvidence.localImages == 3 &&
+                    imageEvidence.pendingImageLoads == 0 && imageEvidence.accessibilityFallbacks == 3L)
                 val unresolved = source.indexOf("[unresolved]") + 2
                 val resolved = source.indexOf("[valid]") + 2
                 val relative = source.indexOf("[relative]") + 2
@@ -613,7 +613,7 @@ Plain body line for inactive caret state.
                 check(evidence.navigationAccepted == 1L && evidence.navigationRejected == 3L)
                 check(document.text == source && document.modificationStamp == stamp)
                 return "referenceNavigationAccepted=1 referenceNavigationRejected=3 exactParserTarget=true " +
-                    "imageReferenceAuthority=true imageReferenceTargets=2 unresolvedImageTargets=0"
+                    "imageReferenceAuthority=true imageReferenceTargets=3 unresolvedImageTargets=0"
             } finally {
                 disposeController(controller)
                 disposeEditor(handle)

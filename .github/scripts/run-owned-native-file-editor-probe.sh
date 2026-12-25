@@ -254,7 +254,8 @@ bidirectional = str(by_id['bidirectional-native-editing'].get('detail', ''))
 if 'customSyncProtocol=false' not in bidirectional:
     raise SystemExit(f'owned FileEditor source-authority evidence incomplete: {bidirectional}')
 references = str(by_id['reference-link-resolution-editor-lifecycle'].get('detail', ''))
-if not all(marker in references for marker in (
+reference_tokens = set(references.split())
+if not all(marker in reference_tokens for marker in (
     'resolvedControls=4', 'literalControls=6', 'literalCodeContexts=true', 'hostReferenceAuthority=true', 'activeReveal=true',
     'independentSplit=true', 'editorSchemes=light,dark', 'definitionAddRemove=true', 'undoRedo=true',
     'automaticRefresh=true', 'saveReopen=true', 'sourceStable=true',

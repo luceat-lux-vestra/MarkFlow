@@ -270,7 +270,9 @@ internal object NativeMarkdownProjectionPlanner {
             }
             if (reference != null) {
                 val referenceRange = projectionRangeOrNull(reference.startOffset, reference.endOffset, source)
-                if (referenceRange != null && !hasFootnoteLikeReferenceLabel(reference, source, referenceRange)) {
+                // Image labels beginning with a caret are still image syntax; only ordinary
+                // link/footnote presentation reserves those labels.
+                if (referenceRange != null) {
                     resolvedReferenceDestinationRange(resolvedReferenceLinkInfo(reference, source, linkMap), source)
                         ?.let { destination -> imageReferenceDestinations[range] = destination }
                 }
