@@ -2,8 +2,11 @@ package com.algorist.markflow.editor.native
 
 import com.google.gson.GsonBuilder
 import com.intellij.codeInsight.editorActions.CopyPastePreProcessor
+import com.intellij.openapi.actionSystem.ActionManager
+import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.actionSystem.DataContext
 import com.intellij.openapi.actionSystem.IdeActions
+import com.intellij.openapi.actionSystem.impl.SimpleDataContext
 import com.intellij.openapi.application.ApplicationInfo
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ReadAction
@@ -12,7 +15,9 @@ import com.intellij.openapi.command.undo.UndoManager
 import com.intellij.openapi.editor.CaretStateTransferableData
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.EditorFactory
+import com.intellij.openapi.editor.actionSystem.EditorAction
 import com.intellij.openapi.editor.actionSystem.EditorActionManager
+import com.intellij.openapi.editor.actions.PasteAction
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.fileEditor.FileEditorPolicy
 import com.intellij.openapi.fileEditor.FileEditorProvider
@@ -24,6 +29,7 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.ui.jcef.JBCefApp
+import com.intellij.util.Producer
 import java.awt.datatransfer.DataFlavor
 import java.awt.datatransfer.Transferable
 import java.nio.charset.StandardCharsets
@@ -120,9 +126,8 @@ internal object NativeEditingProbe {
                 case("ordinary-sibling-paste-delegates-to-platform") {
                     val ordinaryProvider = FileEditorProviderManager.getInstance().getProvider("text-editor")
                         ?: error("registered ordinary text editor provider is unavailable")
-                    // The same maintained platform text provider used by the image import probe.
-                    // Bundled Markdown can hide it from the filtered provider list; its own accept
-                    // contract still governs creation of the non-MarkFlow sibling here.
+                    // Use the same maintained platform text provider and acceptance contract as
+                    // the image import probe. This constructs a sibling without relying on tab UI.
                     val accepts = if (ordinaryProvider.acceptRequiresReadAction()) {
                         ReadAction.computeBlocking<Boolean, RuntimeException> { ordinaryProvider.accept(project, fixture.file) }
                     } else ordinaryProvider.accept(project, fixture.file)
@@ -142,7 +147,7 @@ internal object NativeEditingProbe {
                         resetCarets(editor)
                         editor.caretModel.moveToOffset(firstOffset)
                         val singleExpected = before.substring(0, firstOffset) + plain + before.substring(firstOffset)
-                        paste(editor, MarkdownTransferable(markdown, plain))
+                        registeredPaste(editor, MarkdownTransferable(markdown, plain))
                         check(fixture.document.text == singleExpected) { "ordinary single-caret paste did not remain literal" }
                         proveUndoRedo(created, before, singleExpected)
                         restoreAndSave(before)
@@ -153,12 +158,12 @@ internal object NativeEditingProbe {
                         val carets = CaretStateTransferableData(intArrayOf(0), intArrayOf(plain.length))
                         val multiExpected = before.substring(0, firstOffset) + plain +
                             before.substring(firstOffset, secondOffset) + plain + before.substring(secondOffset)
-                        paste(editor, MarkdownTransferable(markdown, plain, carets), expectedSourceCarets = 1)
+                        registeredPaste(editor, MarkdownTransferable(markdown, plain, carets), expectedSourceCarets = 1)
                         check(fixture.document.text == multiExpected) { "ordinary multicaret paste did not retain platform duplication" }
                         check(editor.caretModel.caretCount == 2)
                         proveUndoRedo(created, before, multiExpected)
                         restoreAndSave(before)
-                        "sharedDocument=true ordinarySingleLiteral=true ordinaryMulticaretLiteral=true sourceCarets=1 undoRedo=true sourceStable=true"
+                        "sharedDocument=true ordinarySingleLiteral=true ordinaryMulticaretLiteral=true sourceCarets=1 editorPasteAction=true undoRedo=true sourceStable=true"
                     } finally {
                         ordinaryProvider.disposeEditor(created)
                     }
@@ -473,17 +478,8 @@ internal object NativeEditingProbe {
             handle.provider.disposeEditor(handle.fileEditor)
         }
 
-        private fun paste(editor: Editor, transferable: Transferable, expectedSourceCarets: Int? = null) {
-            val clipboard = CopyPasteManager.getInstance()
-            clipboard.setContents(transferable)
-            if (expectedSourceCarets != null) {
-                val active = checkNotNull(clipboard.getContents())
-                check(CaretStateTransferableData.getFrom(active)?.caretCount == expectedSourceCarets) {
-                    "active clipboard lost the source-caret metadata required by the ownership counterexample"
-                }
-                check(active.getTransferData(DataFlavor.stringFlavor) == transferable.getTransferData(DataFlavor.stringFlavor))
-                check(active.getTransferData(MARKDOWN_FLAVOR) == transferable.getTransferData(MARKDOWN_FLAVOR))
-            }
+        private fun paste(editor: Editor, transferable: Transferable) {
+            CopyPasteManager.getInstance().setContents(transferable)
             WriteCommandAction.writeCommandAction(project)
                 .withName("MarkFlow Native Paste Proof")
                 .run<RuntimeException> {
@@ -491,6 +487,29 @@ internal object NativeEditingProbe {
                         .getActionHandler(IdeActions.ACTION_EDITOR_PASTE)
                         .execute(editor, null, DataContext.EMPTY_CONTEXT)
                 }
+        }
+
+        private fun registeredPaste(editor: Editor, transferable: Transferable, expectedSourceCarets: Int? = null) {
+            val clipboard = CopyPasteManager.getInstance()
+            clipboard.setContents(transferable)
+            val active = checkNotNull(clipboard.getContents())
+            check(active.getTransferData(DataFlavor.stringFlavor) == transferable.getTransferData(DataFlavor.stringFlavor))
+            check(active.getTransferData(MARKDOWN_FLAVOR) == transferable.getTransferData(MARKDOWN_FLAVOR))
+            if (expectedSourceCarets != null) {
+                check(CaretStateTransferableData.getFrom(active)?.caretCount == expectedSourceCarets) {
+                    "active clipboard lost the source-caret metadata required by the ownership counterexample"
+                }
+            }
+            val context = SimpleDataContext.builder()
+                .add(CommonDataKeys.PROJECT, project)
+                .add(CommonDataKeys.EDITOR, editor)
+                .add(CommonDataKeys.VIRTUAL_FILE, fixture.file)
+                .add(PasteAction.TRANSFERABLE_PROVIDER, Producer { active })
+                .build()
+            val action = ActionManager.getInstance().getAction(IdeActions.ACTION_EDITOR_PASTE) as? EditorAction
+                ?: error("registered EditorPaste action is unavailable")
+            // The platform action, not a synthetic WriteCommandAction, owns the edit and Undo.
+            action.actionPerformed(editor, context)
         }
 
         private fun proveUndoRedo(fileEditor: TextEditor, before: String, after: String) {

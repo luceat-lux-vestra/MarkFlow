@@ -777,24 +777,50 @@ internal object NativeImageImportProbe {
                 val files = listOf(source.toFile())
                 val transferable = FileListTransferable(files)
                 val before = fixture.document.text
-                fixture.editor.caretModel.moveToOffset(insertion)
                 val handler = NativeImageFileDropHandler()
-                check(!handler.handleDrop(FileDropEvent(project, transferable, files, fixture.editor))) {
-                    "MarkFlow must decline automatic drop in the sibling ordinary editor"
-                }
-                check(fixture.document.text == before && fixture.file.parent.findChild("assets") == null)
                 withMarkFlowEditor(fixture) { owned ->
+                    check(NativeOwnedEditor.owns(owned.editor) && !NativeOwnedEditor.owns(fixture.editor))
+                    fixture.editor.caretModel.moveToOffset(insertion)
+                    check(!handler.handleDrop(FileDropEvent(project, transferable, files, fixture.editor))) {
+                        "MarkFlow must decline automatic drop in the live sibling ordinary editor"
+                    }
+                    check(fixture.document.text == before && fixture.file.parent.findChild("assets") == null)
+                    owned.editor.caretModel.moveToOffset(insertion)
+                    // Deterministically separate accepted target capture from processing, then edit
+                    // through the live sibling's shared Document before the transaction starts.
+                    val stale = checkNotNull(NativeImageDropTarget.capture(owned.editor))
+                    val edited = "X$before"
+                    WriteCommandAction.writeCommandAction(project).withName("Probe Intervening Drop Edit").run<RuntimeException> {
+                        fixture.editor.document.insertString(0, "X")
+                    }
+                    check(fixture.document.text == edited)
+                    val inputs = listOf(NativeImageImportInput.LocalFile(source))
+                    fun proveStaleDropRejected(expectedSource: String) {
+                        val rejection = NativeImageImportService.importDrop(stale, inputs)
+                        check(rejection is NativeImageImportResult.Failure && rejection.code == NativeImageImportFailureCode.SOURCE_CHANGED)
+                        check(fixture.document.text == expectedSource && fixture.file.parent.findChild("assets") == null) {
+                            "a stale accepted drop changed source or created assets"
+                        }
+                    }
+                    proveStaleDropRejected(edited)
+                    val undo = UndoManager.getInstance(project)
+                    check(undo.isUndoAvailable(owned))
+                    undo.undo(owned)
+                    check(fixture.document.text == before && stale.document.modificationStamp == stale.modificationStamp)
+                    check(stale.document.modificationSequence > stale.modificationSequence) {
+                        "intervening drop edit/Undo did not advance the monotonic sequence"
+                    }
+                    proveStaleDropRejected(before)
                     owned.editor.caretModel.moveToOffset(insertion)
                     check(handler.handleDrop(FileDropEvent(project, transferable, files, owned.editor)))
                     check(fixture.document.text == "LEFT\n![dropped](assets/dropped.png)RIGHT\n") {
                         "owned drop handler did not insert at the platform-resolved current caret"
                     }
-                    val undo = UndoManager.getInstance(project)
                     check(undo.isUndoAvailable(owned))
                     undo.undo(owned)
                     check(fixture.document.text == before)
                 }
-                "handled=true platformCaretOffset=$insertion insertedAtResolvedCaret=true sameDocumentOtherEditorDelegates=true ownedDropUndo=true"
+                "handled=true platformCaretOffset=$insertion insertedAtResolvedCaret=true sameDocumentOtherEditorDelegates=true staleDropRejected=true editUndoDropRejected=true ownedDropUndo=true"
             }
         }
 

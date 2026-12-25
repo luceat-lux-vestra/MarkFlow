@@ -15,6 +15,7 @@ import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.FileDropEvent
 import com.intellij.openapi.editor.FileDropHandler
 import com.intellij.openapi.editor.actions.PasteAction
+import com.intellij.openapi.editor.ex.DocumentEx
 import com.intellij.openapi.fileChooser.FileChooser
 import com.intellij.openapi.fileChooser.FileChooserDescriptor
 import com.intellij.openapi.fileEditor.FileDocumentManager
@@ -57,25 +58,58 @@ class NativeImageImportPasteProvider : PasteProvider {
             editor.caretModel.caretCount == 1 && isSupportedEditor(editor)
 }
 
-/** Maintained IntelliJ 2026.2 file-drop extension. The platform's current caret is the drop offset. */
+/** Coherent ownership and source coordinates captured under the drop preflight read action. */
+internal data class NativeImageDropTarget(
+    val editor: Editor,
+    val document: DocumentEx,
+    val modificationStamp: Long,
+    val modificationSequence: Int,
+    val insertionOffset: Int,
+) {
+    // Undo can restore a Document's original stamp. The monotonic sequence also rejects an
+    // intervening edit followed by Undo, matching the existing clipboard target contract.
+    fun matches(): Boolean = NativeOwnedEditor.owns(editor) && editor.document === document &&
+        document.modificationStamp == modificationStamp && document.modificationSequence == modificationSequence
+
+    companion object {
+        fun capture(editor: Editor): NativeImageDropTarget? {
+            val document = editor.document as? DocumentEx ?: return null
+            return NativeImageDropTarget(
+                editor, document, document.modificationStamp, document.modificationSequence, editor.caretModel.offset,
+            )
+        }
+    }
+}
+
+/** Maintained IntelliJ file-drop extension. The platform's current caret is the drop offset. */
 class NativeImageFileDropHandler : FileDropHandler {
     override suspend fun handleDrop(e: FileDropEvent): Boolean {
         val editor = e.editor ?: return false
         if (!NativeOwnedEditor.owns(editor)) return false
-        val dropOffset = editor.caretModel.offset
         val droppedFiles = e.files.toList()
-        val applicable = readAction {
-            NativeOwnedEditor.owns(editor) && isSupportedEditor(editor) && droppedFiles.isNotEmpty() &&
+        val target = readAction {
+            if (NativeOwnedEditor.owns(editor) && isSupportedEditor(editor) && droppedFiles.isNotEmpty() &&
                 droppedFiles.all { file -> NativeImageImportTransferable.isSupportedImageFilename(file.name) }
-        }
-        if (!applicable) return false
+            ) NativeImageDropTarget.capture(editor) else null
+        } ?: return false
 
         return withContext(Dispatchers.EDT) {
-            if (!NativeOwnedEditor.owns(editor) || !isSupportedEditor(editor)) return@withContext false
-            val inputs = droppedFiles.map { file -> NativeImageImportInput.LocalFile(file.toPath()) }
-            showFailure(editor, NativeImageImportService.import(editor, inputs, dropOffset))
-            true
+            completeAcceptedDrop(target, droppedFiles)
         }
+    }
+
+    internal fun completeAcceptedDrop(target: NativeImageDropTarget, droppedFiles: List<File>): Boolean {
+        val editor = target.editor
+        // An accepted drop whose target has closed must not propagate to other platform handlers.
+        // The default fallback may open the files even though no editor remains available.
+        if (editor.isDisposed) return true
+        if (!NativeOwnedEditor.owns(editor) || !isSupportedEditor(editor)) return false
+        // A stale source target is a handled failure, not a request for the platform to insert
+        // an image link at a different position. The service checks the captured stamp before I/O.
+        val inputs = droppedFiles.map { file -> NativeImageImportInput.LocalFile(file.toPath()) }
+        val result = NativeImageImportService.importDrop(target, inputs)
+        if (NativeOwnedEditor.owns(editor)) showFailure(editor, result)
+        return true
     }
 }
 

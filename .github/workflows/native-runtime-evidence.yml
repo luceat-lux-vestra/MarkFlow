@@ -838,7 +838,7 @@ jobs:
               if flag not in mime_detail:
                   raise SystemExit(f'Markdown MIME paste contract incomplete: {mime_detail}')
           sibling_detail = str(by_id['ordinary-sibling-paste-delegates-to-platform'].get('detail', ''))
-          for flag in ('sharedDocument=true', 'ordinarySingleLiteral=true', 'ordinaryMulticaretLiteral=true', 'sourceCarets=1', 'undoRedo=true', 'sourceStable=true'):
+          for flag in ('sharedDocument=true', 'ordinarySingleLiteral=true', 'ordinaryMulticaretLiteral=true', 'sourceCarets=1', 'editorPasteAction=true', 'undoRedo=true', 'sourceStable=true'):
               if flag not in sibling_detail:
                   raise SystemExit(f'ordinary sibling paste contract incomplete: {sibling_detail}')
           code_detail = str(by_id['code-block-paste-delegates-literal'].get('detail', ''))
@@ -1456,7 +1456,7 @@ jobs:
               'contained-link-and-unrepresentable-copy': ('containedLinked=true', 'copiedWhenDecoderRejects=true', 'finalTargetRoundTrip=true'),
               'collision-no-overwrite': ('overwrite=false', 'preexistingBytesStable=true'),
               'clipboard-file-and-image-transferables': ('activeFileTransferable=true', 'activeImageTransferable=true', 'plainTextAuthority=false', 'sameDocumentOtherEditorDelegates=true', 'editorPasteAction=true', 'multicaretCreatesNothing=true', 'selectionReplaced=true', 'collisionNoOverwrite=true', 'rasterEofPaste=true', 'clipboardUndoRedoPreservesAsset=true', 'savedSourceAndPngPixelsVerified=true', 'plainEditorReopenedExact=true', 'commandBoundaryDeferred=true', 'clipboardSnapshotPreserved=true', 'staleCaretRejected=true', 'staleSourceRejected=true', 'staleOwnerRejected=true', 'staleClipboardFileRejected=true', 'queuedStalePasteRejected=true', 'priorUndoPreserved=true', 'editUndoRejected=true', 'guardedSelectionRejected=true', 'guardedInsertionRejected=true', 'guardAddedBeforeCommitRejected=true', 'guardedBoundaryPreserved=true', 'queuedReadOnlyRejected=true'),
-              'file-drop-platform-caret-position': ('insertedAtResolvedCaret=true', 'sameDocumentOtherEditorDelegates=true', 'ownedDropUndo=true'),
+              'file-drop-platform-caret-position': ('insertedAtResolvedCaret=true', 'sameDocumentOtherEditorDelegates=true', 'staleDropRejected=true', 'editUndoDropRejected=true', 'ownedDropUndo=true'),
               'validation-failures-source-stable': ('unsupported=true', 'mismatch=true', 'oversize=true', 'dimensionBomb=true', 'pixelBomb=true', 'filesCreated=0'),
               'context-rejections-and-multicaret': ('readOnlyRejected=true', 'unsavedRejected=true', 'nonLocalRejected=true', 'multicaretRejected=true'),
               'vfs-and-source-failure-rollback': ('vfsWriteFailureRolledBack=true', 'sourceCommandFailureRolledBack=true', 'partialAssets=false', 'guardedSourceRollback=true'),
