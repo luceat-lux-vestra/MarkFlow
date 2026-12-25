@@ -122,6 +122,40 @@ A **strong** paragraph.
     }
 
     @Test
+    fun imageReferenceAuthorityIsSeparateFromOrdinaryLinkPresentation() {
+        val source = """Paragraph
+[missing]: images/literal.png
+
+![unresolved][missing]
+
+![first][asset]
+
+![second][ASSET]
+
+![shortcut]
+
+![collapsed][]
+
+![inline](images/inline.png)
+
+[asset]: <images/valid.png>
+[ASSET]: images/later.png
+[shortcut]: images/shortcut.png
+[collapsed]: images/collapsed.png
+"""
+        val plan = plan(source)
+        assertEquals(emptyList<String>(), linkTexts(plan))
+        assertEquals(
+            listOf("![first][asset]", "![second][ASSET]", "![shortcut]", "![collapsed][]"),
+            plan.imageReferenceDestinations.keys.map { raw(source, it) },
+        )
+        assertEquals(
+            listOf("<images/valid.png>", "<images/valid.png>", "images/shortcut.png", "images/collapsed.png"),
+            plan.imageReferenceDestinations.values.map { raw(source, it) },
+        )
+    }
+
+    @Test
     fun reservedFootnoteReferencesRemainSeparateFromOrdinaryLinks() {
         val source = """Ordinary [reference][target] and footnote.[^note]
 

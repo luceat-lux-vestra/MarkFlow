@@ -560,7 +560,12 @@ Plain body line for inactive caret state.
                 "\t[unresolved]: https://example.invalid/literal\n" +
                 "\t[guide]: https://example.invalid/literal-conflict\n" +
                 "\t[relative]: https://example.invalid/literal-relative\n\n" +
-                "[guide]: https://example.invalid/parser-selected\n[relative]: /relative\n\nTail.\n"
+                "[guide]: https://example.invalid/parser-selected\n[relative]: /relative\n\n" +
+                "Paragraph with literal definition-like text\n[missing-image]: images/literal.png\n" +
+                "[image-asset]: images/literal-conflict.png\n\n" +
+                "![missing image][missing-image]\n\n![valid image][image-asset]\n\n" +
+                "![inline image](images/inline.png)\n\n" +
+                "[image-asset]: images/parser-selected.png\n\nTail.\n"
             val path = fixture.root.resolve("reference-navigation-proof.md")
             Files.writeString(path, source, StandardCharsets.UTF_8)
             val file = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(path)
@@ -573,6 +578,9 @@ Plain body line for inactive caret state.
             val host = NativeHostResourcePresentationController(
                 editor = handle.editor,
                 documentPathProvider = { path },
+                // Inspect the actual host image capability set without starting any file loads.
+                // The existing independent real image runtime case covers decode/inlay behavior.
+                richPresentationEnabled = { false },
                 // The exact host navigation path is exercised without opening a browser or network.
                 externalNavigator = { uri -> navigations += uri.toString() },
             )
@@ -581,6 +589,16 @@ Plain body line for inactive caret state.
                 handle.editor.caretModel.moveToOffset(source.indexOf("Tail."))
                 check(handle.editor.document === document)
                 check(host.evidenceSnapshot().externalLinks == 1)
+                val plan = requireNotNull(controller.currentPlan)
+                val imageResources = NativeHostResourceProjectionPlanner.plan(plan)
+                    .filter { resource -> resource.kind == NativeHostResourceKind.LOCAL_IMAGE }
+                check(imageResources.map { it.target } ==
+                    listOf("images/parser-selected.png", "images/inline.png"))
+                check(imageResources.map { source.substring(it.sourceRange.startOffset, it.sourceRange.endOffset) } ==
+                    listOf("![valid image][image-asset]", "![inline image](images/inline.png)"))
+                val imageEvidence = host.evidenceSnapshot()
+                check(imageEvidence.planIdentity == plan.identity && imageEvidence.localImages == 2 &&
+                    imageEvidence.pendingImageLoads == 0 && imageEvidence.accessibilityFallbacks == 2L)
                 val unresolved = source.indexOf("[unresolved]") + 2
                 val resolved = source.indexOf("[valid]") + 2
                 val relative = source.indexOf("[relative]") + 2
@@ -594,7 +612,8 @@ Plain body line for inactive caret state.
                 val evidence = host.evidenceSnapshot()
                 check(evidence.navigationAccepted == 1L && evidence.navigationRejected == 3L)
                 check(document.text == source && document.modificationStamp == stamp)
-                return "referenceNavigationAccepted=1 referenceNavigationRejected=3 exactParserTarget=true"
+                return "referenceNavigationAccepted=1 referenceNavigationRejected=3 exactParserTarget=true " +
+                    "imageReferenceAuthority=true imageReferenceTargets=2 unresolvedImageTargets=0"
             } finally {
                 disposeController(controller)
                 disposeEditor(handle)

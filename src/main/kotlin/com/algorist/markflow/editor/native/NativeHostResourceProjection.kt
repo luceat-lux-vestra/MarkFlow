@@ -85,13 +85,17 @@ internal object NativeHostResourceProjectionPlanner {
             }
 
             val resourceRange = ProjectionRange(sourceStart, parsed.syntaxEnd)
-            // A text-scanned reference definition is not navigation authority. The ordinary
-            // parser projection must prove this exact reference and its selected destination.
-            // Leave the separate image scanner and explicit inline target behavior unchanged.
-            val target = if (!image && parsed.referenceLabel != null) {
-                referenceDestinations[resourceRange]?.let { destination ->
-                    exactReferenceDestination(source, destination)
-                } ?: run {
+            // A text-scanned reference definition grants neither navigation nor local-image
+            // authority. The ordinary LINK or separate IMAGE reference metadata must prove
+            // this exact source range and its parser-selected destination. Explicit inline
+            // targets retain their existing scanner and host policy.
+            val target = if (parsed.referenceLabel != null) {
+                val destination = if (image) {
+                    basePlan.imageReferenceDestinations[resourceRange]
+                } else {
+                    referenceDestinations[resourceRange]
+                }
+                destination?.let { exactReferenceDestination(source, it) } ?: run {
                     index = parsed.syntaxEnd
                     continue
                 }

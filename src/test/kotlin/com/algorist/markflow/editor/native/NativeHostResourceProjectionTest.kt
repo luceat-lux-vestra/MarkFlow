@@ -139,6 +139,62 @@ class NativeHostResourceProjectionTest {
     }
 
     @Test
+    fun unresolvedImageReferencesCannotAcquireLocalImagesFromParagraphText() {
+        val source = """Introductory paragraph
+[asset]: images/literal.png
+[missing-short]: images/literal-short.png
+[missing-collapsed]: images/literal-collapsed.png
+
+![image][asset]
+
+![missing-short]
+
+![missing-collapsed][]
+
+![](images/inline.png)
+"""
+        val resources = plan(source)
+        assertEquals(listOf(NativeHostResourceKind.LOCAL_IMAGE), resources.map { it.kind })
+        assertEquals(listOf("images/inline.png"), resources.map { it.target })
+    }
+
+    @Test
+    fun referenceImagesUseParserSelectedFirstDefinitionAndPreserveSupportedForms() {
+        val source = """Introductory paragraph
+[asset]: images/literal.png
+[remote]: images/literal-remote.png
+
+![first][asset]
+
+![second][ASSET]
+
+![shortcut]
+
+![collapsed][]
+
+![remote][remote]
+
+![](images/inline.png)
+
+[asset]: <images/valid.png>
+[ASSET]: images/later.png
+[shortcut]: images/shortcut.png
+[collapsed]: images/collapsed.png
+[remote]: https://example.invalid/remote.png
+"""
+        val resources = plan(source)
+        assertEquals(
+            listOf("images/valid.png", "images/valid.png", "images/shortcut.png", "images/collapsed.png", "images/inline.png"),
+            resources.map { it.target },
+        )
+        assertTrue(resources.all { it.kind == NativeHostResourceKind.LOCAL_IMAGE && it.activationRange == null })
+        assertEquals(
+            listOf("![first][asset]", "![second][ASSET]", "![shortcut]", "![collapsed][]", "![](images/inline.png)"),
+            resources.map { source.substring(it.sourceRange.startOffset, it.sourceRange.endOffset) },
+        )
+    }
+
+    @Test
     fun keepsEmptyAltLocalImageButDoesNotInventNavigationActivation() {
         val source = "![](images/empty-alt.png)\n"
         val projection = plan(source).single()

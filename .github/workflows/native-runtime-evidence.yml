@@ -1260,6 +1260,9 @@ jobs:
               'referenceNavigationAccepted=1',
               'referenceNavigationRejected=3',
               'exactParserTarget=true',
+              'imageReferenceAuthority=true',
+              'imageReferenceTargets=2',
+              'unresolvedImageTargets=0',
           ):
               if marker not in navigation:
                   raise SystemExit(f'navigation proof missing {marker}: {navigation}')
