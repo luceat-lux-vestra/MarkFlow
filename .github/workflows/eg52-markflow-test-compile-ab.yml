@@ -1,0 +1,83 @@
+# Isolated one-push research branch; never merge or reuse as a production gate.
+name: EG52 MarkFlow test compiler optimization A/B (research only)
+'on':
+  push:
+    branches:
+      - exp/eg52-markflow-test-compile-ab-38afe402
+permissions:
+  contents: read
+concurrency:
+  group: eg52-markflow-test-compile-ab-38afe402
+  cancel-in-progress: false
+jobs:
+  screen:
+    if: github.repository == 'luceat-lux-vestra/MarkFlow' && github.actor == github.repository_owner && github.event_name == 'push'
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 20
+    steps:
+      - name: Start one bounded job
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$GITHUB_REF" = refs/heads/exp/eg52-markflow-test-compile-ab-38afe402
+          echo "EG52_DEADLINE_EPOCH=$(( $(date +%s) + 1140 ))" >> "$GITHUB_ENV"
+      - name: Checkout exact one-parent research candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify research-only tree scope and harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show --format=%P -s HEAD)" = 38afe402c78690a4d4d940263f9b02410d7188c4
+          test "$(git rev-parse "HEAD^^{tree}")" = 5371e03d07a51186b8562d81fbf7e8ddc736590a
+          test -z "$(git status --porcelain)"
+          python3 - <<'PY'
+          import subprocess
+          got=set(subprocess.check_output(['git','diff','--name-status','--no-renames','HEAD^','HEAD'],text=True).splitlines())
+          expected={
+              'A\t.github/workflows/eg52-markflow-test-compile-ab.yml',
+              'A\t.github/research/eg52-markflow-test-compile-ab/screen.py',
+              'A\t.github/research/eg52-markflow-test-compile-ab/expected-tests.json'}
+          if got != expected:
+              raise SystemExit('EG52 HOLD reason=RESEARCH_SCOPE_DRIFT')
+          PY
+          sha256sum --check --status <<'CHECKSUMS'
+          ae6e0802f764fd5abb4b15be776c3686e2760ff6f81966dc1a7f1ca0e26be405  .github/research/eg52-markflow-test-compile-ab/screen.py
+          75fe39651e67a0c0762543364ec8b4d4e5a2c7cd266452efb4d788cc6abcb4f8  .github/research/eg52-markflow-test-compile-ab/expected-tests.json
+          CHECKSUMS
+          python3 -B .github/research/eg52-markflow-test-compile-ab/screen.py --selftest
+      - name: Setup observed exact Zulu JDK
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: zulu
+          java-version: '25.0.5+1.2'
+          architecture: arm64
+          java-package: jdk
+          check-latest: false
+          overwrite-settings: false
+      - name: Setup Gradle (ordinary cache read only)
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          cache-read-only: true
+          add-job-summary: never
+          add-job-summary-as-pr-comment: never
+      - name: One gated experimental pair (bounded summary only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset GH_TOKEN GITHUB_TOKEN NPM_TOKEN NODE_AUTH_TOKEN PRIVATE_KEY PRIVATE_KEY_PASSWORD PUBLISH_TOKEN
+          unset ACTIONS_RUNTIME_TOKEN ACTIONS_RUNTIME_URL ACTIONS_CACHE_URL ACTIONS_RESULTS_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
+          unset GRADLE_OPTS JAVA_OPTS _JAVA_OPTIONS JAVA_TOOL_OPTIONS JDK_JAVA_OPTIONS NODE_OPTIONS
+          command -v xvfb-run >/dev/null
+          command -v xauth >/dev/null
+          command -v timeout >/dev/null
+          command -v /usr/bin/time >/dev/null
+          work="$(mktemp -d "$RUNNER_TEMP/eg52-markflow.XXXXXX")"
+          python3 -B .github/research/eg52-markflow-test-compile-ab/screen.py \
+            --source "$GITHUB_WORKSPACE" --work "$work" \
+            --census "$GITHUB_WORKSPACE/.github/research/eg52-markflow-test-compile-ab/expected-tests.json"
