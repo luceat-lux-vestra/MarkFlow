@@ -285,9 +285,15 @@ class NoAzulRedirect(HTTPRedirectHandler):
 
 def read_azul_body(response, limit):
     lengths = response.headers.get_all("Content-Length", [])
+    codings = response.headers.get_all("Transfer-Encoding", [])
+    # The stdlib response parser handles only a single chunked coding.
+    # Reject unsupported or duplicate codings before decoding a body.
+    require(not codings or (len(codings) == 1 and codings[0].strip(" \t").lower() == "chunked"
+                            and response.chunked),
+            "unsupported or ambiguous Azul metadata transfer encoding")
     expected = None
     if lengths:
-        require(len(lengths) == 1 and not response.headers.get_all("Transfer-Encoding"),
+        require(len(lengths) == 1 and not codings,
                 "ambiguous Azul metadata response length")
         value = lengths[0].strip(" \t")
         require(re.fullmatch(r"[0-9]+", value), "invalid Azul metadata response length")
@@ -445,6 +451,7 @@ def self_test():
         (length, body),
         (b"", body),
         (b"Transfer-Encoding: chunked\r\n", chunk + b"0\r\n\r\n"),
+        (b"transfer-encoding: ChUnKeD\r\n", chunk + b"0\r\n\r\n"),
     ):
         with framed(headers, payload) as response:
             assert parse_azul_lts(json.loads(read_azul_body(response, len(body)))) == 25
@@ -456,6 +463,15 @@ def self_test():
         (length, body, len(body) - 1),
         (b"", body, len(body) - 1),
         (b"Transfer-Encoding: chunked\r\n", chunk, len(body)),
+        (b"Transfer-Encoding: gzip\r\n", body, len(body)),
+        # Trailing whitespace can leave stdlib's chunked flag false despite
+        # the normalized header token: do not then parse raw bytes as JSON.
+        (b"Transfer-Encoding: chunked \r\n", body, len(body)),
+        (b"Transfer-Encoding: gzip, chunked\r\n", body, len(body)),
+        (b"Transfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n",
+         chunk + b"0\r\n\r\n", len(body)),
+        (b"Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n",
+         chunk + b"0\r\n\r\n", len(body)),
     ):
         try:
             with framed(headers, payload) as response:
