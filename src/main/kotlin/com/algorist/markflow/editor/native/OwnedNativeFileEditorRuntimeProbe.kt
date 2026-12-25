@@ -13,6 +13,8 @@ import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.actionSystem.EditorActionManager
 import com.intellij.openapi.editor.EditorFactory
 import com.intellij.openapi.editor.VisualPosition
+import com.intellij.openapi.editor.colors.EditorColorsManager
+import com.intellij.openapi.editor.markup.HighlighterLayer
 import com.intellij.openapi.editor.ex.EditorEx
 import com.intellij.openapi.editor.actionSystem.TypedAction
 import com.intellij.openapi.fileEditor.FileDocumentManager
@@ -33,6 +35,7 @@ import com.intellij.openapi.actionSystem.IdeActions
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.util.concurrency.AppExecutorUtil
+import com.intellij.ui.ColorUtil
 import com.intellij.util.ui.update.Activatable
 import com.intellij.util.ui.update.UiNotifyConnector
 import org.jdom.Element
@@ -489,6 +492,8 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                     "sameDocumentAfterReopen=true sourceStable=true save=true"
                 }
 
+                case("reference-link-resolution-editor-lifecycle") { referenceResolutionEvidence() }
+
                 case("history-state-reopen") {
                     val source = plainSource()
                     val fixture = createFixture("owned-runtime-history-state.md", source)
@@ -817,6 +822,239 @@ internal object OwnedNativeFileEditorRuntimeProbe {
             check(Files.readString(path, StandardCharsets.UTF_8) == source)
             Files.writeString(historyExpectedPath(), gson.toJson(expected), StandardCharsets.UTF_8, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
             return "seedPid=${expected.pid} platformBackForward=true nearbyCoalesced=true sourceStable=true"
+        }
+
+        private fun referenceResolutionEvidence(): String {
+            val literal = listOf("[unknown-short]", "[shown][unknown-full]", "[unknown-collapsed][]", "[fenced-only]", "[tab-only]")
+            val known = listOf("[known-short]", "[known-full][KNOWN-TARGET]", "[known-collapsed][]", "[ordinary](https://example.invalid/inline)")
+            val knownTargets = listOf("https://example.invalid/short", "https://example.invalid/full", "https://example.invalid/collapsed", "https://example.invalid/inline")
+            val changing = "[changing-visible][changing]"
+            val source = """
+                [unknown-short]
+
+                [shown][unknown-full]
+
+                [unknown-collapsed][]
+
+                [fenced-only]
+
+                [tab-only]
+
+                [known-short]
+
+                [known-full][KNOWN-TARGET]
+
+                [known-collapsed][]
+
+                [ordinary](https://example.invalid/inline)
+
+                [changing-visible][changing]
+
+                Inline `[code-reference][known-target]`.
+
+                ```text
+                [fenced-only]: /not-a-definition
+                [fenced-reference][known-target]
+                ```
+
+                ${'\t'}[tab-only]: https://example.invalid/literal-tab
+                ${'\t'}[known-target]: https://example.invalid/literal-conflict
+
+                [known-short]: https://example.invalid/short
+                [known-target]: <https://example.invalid/full>
+                [known-collapsed]: https://example.invalid/collapsed
+
+                Tail caret.
+            """.trimIndent() + "\n"
+            val definition = "\n[changing]: https://example.invalid/added\n"
+            val fixture = createFixture("owned-runtime-reference-resolution.md", source)
+            val ownedProvider = requireNotNull(onEdt {
+                FileEditorProviderManager.getInstance().getProvider(
+                    MarkFlowOwnedNativeFileEditorProvider.EDITOR_TYPE_ID
+                )
+            })
+            val primary = openFile(fixture.file).filterIsInstance<MarkFlowOwnedNativeFileEditor>().single()
+            val manager = project.getService(FileEditorManager::class.java)
+            fun select(editor: MarkFlowOwnedNativeFileEditor) = onEdt {
+                manager.setSelectedEditor(fixture.file, MarkFlowOwnedNativeFileEditorProvider.EDITOR_TYPE_ID)
+                check(manager.getSelectedEditor(fixture.file) === editor)
+            }
+            select(primary)
+            val split = onEdt { ownedProvider.createEditor(project, fixture.file) }
+            check(split is MarkFlowOwnedNativeFileEditor)
+            directEditors += ownedProvider to split
+
+            fun controller(editor: MarkFlowOwnedNativeFileEditor) =
+                requireNotNull(NativeMarkFlowProductionLifecycle.ownedController(editor.editor))
+            fun sourceRange(text: String, raw: String): ProjectionRange {
+                val standaloneReference = "$raw\n\n"
+                val start = text.indexOf(standaloneReference)
+                check(start >= 0 && (start == 0 || text[start - 1] == '\n') &&
+                    text.indexOf(standaloneReference, start + standaloneReference.length) == -1) {
+                    "reference fixture must identify exactly one standalone reference for $raw"
+                }
+                return ProjectionRange(start, start + raw.length)
+            }
+            fun collapsedOverlap(editor: Editor, range: ProjectionRange): Boolean =
+                editor.foldingModel.allFoldRegions.any { fold ->
+                    fold.isValid && !fold.isExpanded && fold.startOffset < range.endOffset &&
+                        fold.endOffset > range.startOffset
+                }
+            fun linkOverlay(editor: Editor, range: ProjectionRange): Boolean =
+                editor.markupModel.allHighlighters.any { highlighter ->
+                    highlighter.isValid && highlighter.layer == HighlighterLayer.ADDITIONAL_SYNTAX + 1 &&
+                        highlighter.startOffset < range.endOffset && highlighter.endOffset > range.startOffset
+                }
+            fun rangeText(text: String, range: ProjectionRange) =
+                text.substring(range.startOffset, range.endOffset)
+            fun verifyInactive(editors: List<MarkFlowOwnedNativeFileEditor>, defined: Boolean) = onEdt {
+                val expectedSource = if (defined) source + definition else source
+                val expectedLinks = if (defined) known + changing else known
+                val expectedTargets = if (defined) knownTargets + "https://example.invalid/added" else knownTargets
+                val expectedLiteral = if (defined) literal else literal + changing
+                check(fixture.document.text == expectedSource)
+                val stamp = fixture.document.modificationStamp
+                editors.forEach { owned ->
+                    val editor = owned.editor
+                    check(editor.document === fixture.document)
+                    val plan = requireNotNull(controller(owned).currentPlan)
+                    // Read exact automatic-refresh identity before caret reconciliation.
+                    check(plan.status == ProjectionPlanStatus.READY && plan.identity.source == expectedSource &&
+                        plan.identity.modificationStamp == stamp) { "reference projection is stale" }
+                    editor.selectionModel.removeSelection()
+                    editor.caretModel.moveToOffset(expectedSource.indexOf("Tail caret.") + 2)
+
+                    val links = plan.projections.filter { it.kind == NativeProjectionKind.LINK }
+                    check(links.map { rangeText(expectedSource, it.sourceRange) } == expectedLinks) {
+                        "resolved reference identity differs from the fixture"
+                    }
+                    val hostLinks = NativeHostResourceProjectionPlanner.plan(plan)
+                        .filter { resource -> resource.kind == NativeHostResourceKind.EXTERNAL_LINK }
+                    check(hostLinks.map { resource -> resource.target } == expectedTargets &&
+                        hostLinks.map { resource -> rangeText(expectedSource, resource.sourceRange) } == expectedLinks) {
+                        "reference navigation authority differs from parser-selected definitions"
+                    }
+                    val hostEvidence = requireNotNull(controller(owned).hostResourceEvidenceSnapshot())
+                    check(hostEvidence.planIdentity == plan.identity &&
+                        hostEvidence.externalLinks == expectedTargets.size && hostEvidence.navigationAccepted == 0L) {
+                        "owned host resource authority did not match the current plan"
+                    }
+                    links.forEach { link ->
+                        check(link.syntaxRanges.isNotEmpty() && link.syntaxRanges.all { range ->
+                            editor.foldingModel.getFoldRegion(range.startOffset, range.endOffset)
+                                ?.isExpanded == false
+                        }) { "resolved reference syntax was not concealed" }
+                        val content = link.contentRanges.single()
+                        check(editor.markupModel.allHighlighters.any { highlighter ->
+                            highlighter.isValid && highlighter.layer == HighlighterLayer.ADDITIONAL_SYNTAX + 1 &&
+                                highlighter.startOffset == content.startOffset && highlighter.endOffset == content.endOffset
+                        }) { "resolved link overlay missing" }
+                    }
+                    expectedLiteral.forEach { raw ->
+                        val range = sourceRange(expectedSource, raw)
+                        check(!collapsedOverlap(editor, range) && !linkOverlay(editor, range)) {
+                            "unresolved reference received link concealment or overlay"
+                        }
+                    }
+                    check(plan.projections.any { it.kind == NativeProjectionKind.INLINE_CODE } &&
+                        plan.projections.any { it.kind == NativeProjectionKind.CODE_FENCE }) {
+                        "literal code contexts lost their independent projection"
+                    }
+                }
+                check(fixture.document.text == expectedSource && fixture.document.modificationStamp == stamp) {
+                    "reference presentation changed authoritative source"
+                }
+            }
+
+            var splitDisposed = false
+            try {
+                val pair = listOf(primary, split)
+                check(primary.editor !== split.editor && primary.editor.document === split.editor.document)
+                val initialStamp = fixture.document.modificationStamp
+                verifyInactive(pair, false)
+                onEdt {
+                    val linkRange = sourceRange(source, known.first())
+                    val unresolvedRange = sourceRange(source, literal.first())
+                    primary.editor.caretModel.moveToOffset(linkRange.startOffset + 2)
+                    check(!collapsedOverlap(primary.editor, linkRange) && !linkOverlay(primary.editor, linkRange))
+                    check(collapsedOverlap(split.editor, linkRange) && linkOverlay(split.editor, linkRange)) {
+                        "active source reveal leaked into the second owned editor"
+                    }
+                    primary.editor.caretModel.moveToOffset(unresolvedRange.startOffset + 2)
+                    check(!collapsedOverlap(primary.editor, unresolvedRange) &&
+                        !linkOverlay(primary.editor, unresolvedRange))
+                    check(collapsedOverlap(primary.editor, linkRange))
+                    check(fixture.document.text == source && fixture.document.modificationStamp == initialStamp)
+                }
+                verifyInactive(pair, false)
+
+                // Real light/dark editor schemes, confined to the fixture editor only.
+                onEdt {
+                    val editor = primary.editor as EditorEx
+                    val originalScheme = editor.colorsScheme
+                    val colors = EditorColorsManager.getInstance()
+                    val light = requireNotNull(colors.getScheme(EditorColorsManager.getDefaultSchemeName()))
+                    val dark = colors.allSchemes.first { ColorUtil.isDark(it.defaultBackground) }
+                    check(!ColorUtil.isDark(light.defaultBackground))
+                    try {
+                        listOf(light, dark).forEachIndexed { index, scheme ->
+                            editor.setColorsScheme(scheme)
+                            check(ColorUtil.isDark(editor.colorsScheme.defaultBackground) == (index == 1))
+                            check(controller(primary).refreshNow() == ProjectionApplyResult.APPLIED)
+                            verifyInactive(pair, false)
+                        }
+                    } finally {
+                        editor.setColorsScheme(originalScheme)
+                        check(controller(primary).refreshNow() == ProjectionApplyResult.APPLIED)
+                    }
+                    check(fixture.document.text == source && fixture.document.modificationStamp == initialStamp)
+                }
+
+                // Each subsequent onEdt invocation observes the queued document listener refresh,
+                // not a manually installed projection plan.
+                onEdt {
+                    WriteCommandAction.writeCommandAction(project)
+                        .withName("MarkFlow reference definition add")
+                        .run<RuntimeException> { fixture.document.insertString(fixture.document.textLength, definition) }
+                }
+                verifyInactive(pair, true)
+                val undo = UndoManager.getInstance(project)
+                check(onEdt { undo.isUndoAvailable(primary) })
+                onEdt { undo.undo(primary) }
+                verifyInactive(pair, false)
+                check(onEdt { undo.isRedoAvailable(primary) })
+                onEdt { undo.redo(primary) }
+                verifyInactive(pair, true)
+                onEdt {
+                    WriteCommandAction.writeCommandAction(project)
+                        .withName("MarkFlow reference definition remove")
+                        .run<RuntimeException> {
+                            fixture.document.deleteString(source.length, source.length + definition.length)
+                        }
+                }
+                verifyInactive(pair, false)
+                onEdt { FileDocumentManager.getInstance().saveDocument(fixture.document) }
+                check(!FileDocumentManager.getInstance().isDocumentUnsaved(fixture.document))
+                check(Files.readString(fixture.path, StandardCharsets.UTF_8) == source)
+                onEdt { ownedProvider.disposeEditor(split) }
+                directEditors.remove(ownedProvider to split)
+                splitDisposed = true
+                closeFile(fixture.file)
+                val reopened = openFile(fixture.file).filterIsInstance<MarkFlowOwnedNativeFileEditor>().single()
+                check(reopened.editor !== primary.editor && reopened.editor.document === fixture.document)
+                select(reopened)
+                verifyInactive(listOf(reopened), false)
+                check(Files.readString(fixture.path, StandardCharsets.UTF_8) == source)
+                return "resolvedControls=4 literalControls=6 literalCodeContexts=true hostReferenceAuthority=true activeReveal=true " +
+                    "independentSplit=true editorSchemes=light,dark definitionAddRemove=true undoRedo=true " +
+                    "automaticRefresh=true saveReopen=true sourceStable=true"
+            } finally {
+                if (!splitDisposed) {
+                    onEdt { ownedProvider.disposeEditor(split) }
+                    directEditors.remove(ownedProvider to split)
+                }
+                closeFile(fixture.file)
+            }
         }
 
         @Suppress("DEPRECATION")

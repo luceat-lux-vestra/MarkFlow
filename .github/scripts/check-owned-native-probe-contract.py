@@ -76,6 +76,8 @@ def validate(workflow, helper):
             'retired compatibility SDK package route')
     one(workflow, "  NATIVE_FLOOR_PLATFORM: '2026.3'")
     one(workflow, "  NATIVE_EXPECTED_IDE_BUILD: 'IU-263.7307.200'")
+    one(workflow, "navigation_tokens = set(navigation.split())")
+    one(workflow, "if marker not in navigation_tokens:")
     target = step_blocks(jobs['target'])
     one(target['Require the maintained IDE runtime at the exact source'],
         '[ "$platform" = "$NATIVE_FLOOR_PLATFORM" ] || {')
@@ -231,6 +233,15 @@ def validate(workflow, helper):
         'if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e \'"history-state-reopen"\' "$SOURCE_SHA" -- "$probe_source_path"; then',
         'fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires history-state-reopen evidence; the historical producer is missing that case or could not be inspected"',
         '    \'history-state-reopen\',\n',
+        'if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e \'"reference-link-resolution-editor-lifecycle"\' "$SOURCE_SHA" -- "$probe_source_path"; then',
+        'fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires reference-link-resolution-editor-lifecycle evidence; the historical producer is missing that case or could not be inspected"',
+        "    'reference-link-resolution-editor-lifecycle',\n",
+        "references = str(by_id['reference-link-resolution-editor-lifecycle'].get('detail', ''))",
+        "reference_tokens = set(references.split())",
+        "if not all(marker in reference_tokens for marker in (",
+        "'resolvedControls=4', 'literalControls=6', 'literalCodeContexts=true', 'hostReferenceAuthority=true', 'activeReveal=true',",
+        "'independentSplit=true', 'editorSchemes=light,dark', 'definitionAddRemove=true', 'undoRedo=true',",
+        "'automaticRefresh=true', 'saveReopen=true', 'sourceStable=true',",
         'if set(by_id) != required:',
         'history = str(by_id[\'history-state-reopen\'].get(\'detail\', \'\'))',
         "'platformHistoryXml=true', 'caretSelectionRestored=true', 'persistedScroll=true', 'sourceStable=true',",
@@ -401,6 +412,12 @@ def main():
         (workflow, helper.replace('grep -Fq -e \'"history-state-reopen"\'', 'grep -Fq -e \'"other-case"\'', 1)),
         (workflow, helper.replace('fail "Unsupported manual recovery source $SOURCE_SHA:', ': "Unsupported manual recovery source $SOURCE_SHA:', 1)),
         (workflow, helper.replace("    'history-state-reopen',\n", '', 1)),
+        (workflow, helper.replace('grep -Fq -e \'"reference-link-resolution-editor-lifecycle"\'', 'grep -Fq -e \'"other-case"\'', 1)),
+        (workflow, helper.replace("    'reference-link-resolution-editor-lifecycle',\n", '', 1)),
+        (workflow, helper.replace("'literalControls=6'", "'literalControls=0'", 1)),
+        (workflow, helper.replace("reference_tokens = set(references.split())", "reference_tokens = references", 1)),
+        (workflow.replace("navigation_tokens = set(navigation.split())", "navigation_tokens = navigation", 1), helper),
+        (workflow, helper.replace("'automaticRefresh=true', 'saveReopen=true', 'sourceStable=true',", "'sourceStable=true',", 1)),
         (workflow, helper.replace("'outOfRangeCaretSelectionClamped=true', 'outOfRangeScrollClamped=true',", "'outOfRangeCaretSelectionClamped=true',", 1)),
         (
             workflow.replace(CONSUME, 'true # omitted', 1),

@@ -1250,6 +1250,7 @@ jobs:
               if marker not in hostile:
                   raise SystemExit(f'hostile local-image proof missing {marker}: {hostile}')
           navigation = str(by_id['explicit-host-navigation-allow-deny'].get('detail', ''))
+          navigation_tokens = set(navigation.split())
           for marker in (
               'httpAccepted=2',
               'implicitGestureRejected=true',
@@ -1257,8 +1258,19 @@ jobs:
               'relativeRejected=true',
               'bareGfmRejected=true',
               'footnoteRejected=true',
+              'referenceNavigationAccepted=1',
+              'referenceNavigationRejected=3',
+              'exactParserTarget=true',
+              'imageReferenceAuthority=true',
+              'imageReferenceTargets=3',
+              'unresolvedImageTargets=0',
+              'containerReferenceParserAuthority=true',
+              'containerReferenceNavigationAccepted=2',
+              'containerReferenceNavigationRejected=3',
+              'containerReferenceImageTargets=1',
+              'containerReferenceSourceStable=true',
           ):
-              if marker not in navigation:
+              if marker not in navigation_tokens:
                   raise SystemExit(f'navigation proof missing {marker}: {navigation}')
           moved = str(by_id['document-move-and-reopen-context'].get('detail', ''))
           for marker in ('oldContextRevoked=true', 'movedContextResolved=true', 'reopenedNativeOwner=true'):
