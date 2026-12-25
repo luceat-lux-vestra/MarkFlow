@@ -806,6 +806,7 @@ jobs:
               'owned-file-editor-provider-boundary',
               'native-paste-preprocessor-registered',
               'markdown-mime-preferred-payload-only',
+              'ordinary-sibling-paste-delegates-to-platform',
               'markdown-like-plain-payload-only',
               'code-block-paste-delegates-literal',
               'multicaret-paste-delegates-platform',
@@ -836,6 +837,10 @@ jobs:
           for flag in ('markdownMimePreferred=true', 'surroundingSourceStable=true', 'undoRedo=true'):
               if flag not in mime_detail:
                   raise SystemExit(f'Markdown MIME paste contract incomplete: {mime_detail}')
+          sibling_detail = str(by_id['ordinary-sibling-paste-delegates-to-platform'].get('detail', ''))
+          for flag in ('sharedDocument=true', 'ordinarySingleLiteral=true', 'ordinaryMulticaretLiteral=true', 'sourceCarets=1', 'undoRedo=true', 'sourceStable=true'):
+              if flag not in sibling_detail:
+                  raise SystemExit(f'ordinary sibling paste contract incomplete: {sibling_detail}')
           code_detail = str(by_id['code-block-paste-delegates-literal'].get('detail', ''))
           if 'codeBlockDelegated=true' not in code_detail or 'markdownMimeSuppressed=true' not in code_detail:
               raise SystemExit(f'code-block literal paste contract incomplete: {code_detail}')
@@ -1343,6 +1348,7 @@ jobs:
           files=(
             src/main/kotlin/com/algorist/markflow/editor/native/NativeImageImportService.kt
             src/main/kotlin/com/algorist/markflow/editor/native/NativeImageImportGestures.kt
+            src/main/kotlin/com/algorist/markflow/editor/native/NativeOwnedEditor.kt
             src/main/kotlin/com/algorist/markflow/editor/native/NativeImageImportProbe.kt
             src/main/kotlin/com/algorist/markflow/editor/native/NativeImageImportGestureProbe.kt
             src/main/kotlin/com/algorist/markflow/editor/native/NativeImageImportTransactionProbe.kt
@@ -1450,7 +1456,7 @@ jobs:
               'contained-link-and-unrepresentable-copy': ('containedLinked=true', 'copiedWhenDecoderRejects=true', 'finalTargetRoundTrip=true'),
               'collision-no-overwrite': ('overwrite=false', 'preexistingBytesStable=true'),
               'clipboard-file-and-image-transferables': ('activeFileTransferable=true', 'activeImageTransferable=true', 'plainTextAuthority=false', 'sameDocumentOtherEditorDelegates=true', 'editorPasteAction=true', 'multicaretCreatesNothing=true', 'selectionReplaced=true', 'collisionNoOverwrite=true', 'rasterEofPaste=true', 'clipboardUndoRedoPreservesAsset=true', 'savedSourceAndPngPixelsVerified=true', 'plainEditorReopenedExact=true', 'commandBoundaryDeferred=true', 'clipboardSnapshotPreserved=true', 'staleCaretRejected=true', 'staleSourceRejected=true', 'staleOwnerRejected=true', 'staleClipboardFileRejected=true', 'queuedStalePasteRejected=true', 'priorUndoPreserved=true', 'editUndoRejected=true', 'guardedSelectionRejected=true', 'guardedInsertionRejected=true', 'guardAddedBeforeCommitRejected=true', 'guardedBoundaryPreserved=true', 'queuedReadOnlyRejected=true'),
-              'file-drop-platform-caret-position': ('insertedAtResolvedCaret=true',),
+              'file-drop-platform-caret-position': ('insertedAtResolvedCaret=true', 'sameDocumentOtherEditorDelegates=true', 'ownedDropUndo=true'),
               'validation-failures-source-stable': ('unsupported=true', 'mismatch=true', 'oversize=true', 'dimensionBomb=true', 'pixelBomb=true', 'filesCreated=0'),
               'context-rejections-and-multicaret': ('readOnlyRejected=true', 'unsavedRejected=true', 'nonLocalRejected=true', 'multicaretRejected=true'),
               'vfs-and-source-failure-rollback': ('vfsWriteFailureRolledBack=true', 'sourceCommandFailureRolledBack=true', 'partialAssets=false', 'guardedSourceRollback=true'),

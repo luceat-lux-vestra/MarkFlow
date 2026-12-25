@@ -490,12 +490,12 @@ internal object NativeImageImportProbe {
                     editor.caretModel.moveToOffset(before.length)
                     try {
                         executeEditorPaste("stale-owner", fixture, editor, transferable) {
-                            NativeImagePasteOwner.unregister(editor)
+                            NativeOwnedEditor.unregister(editor)
                         }
                         check(fixture.document.text == before) { "revoked owner paste changed source" }
                         checkNoClipboardAssets(fixture)
                     } finally {
-                        NativeImagePasteOwner.register(editor)
+                        NativeOwnedEditor.register(editor)
                     }
                 }
             }
@@ -774,16 +774,27 @@ internal object NativeImageImportProbe {
             val source = external.resolve("dropped.png").also { writeImage(it, "png", 5, 5) }
             return withFixture("LEFT\nRIGHT\n") { fixture ->
                 val insertion = "LEFT\n".length
+                val files = listOf(source.toFile())
+                val transferable = FileListTransferable(files)
+                val before = fixture.document.text
                 fixture.editor.caretModel.moveToOffset(insertion)
-                val transferable = FileListTransferable(listOf(source.toFile()))
-                val handled = NativeImageFileDropHandler().handleDrop(
-                    FileDropEvent(project, transferable, listOf(source.toFile()), fixture.editor),
-                )
-                check(handled)
-                check(fixture.document.text == "LEFT\n![dropped](assets/dropped.png)RIGHT\n") {
-                    "drop handler did not insert at the platform-resolved current caret"
+                val handler = NativeImageFileDropHandler()
+                check(!handler.handleDrop(FileDropEvent(project, transferable, files, fixture.editor))) {
+                    "MarkFlow must decline automatic drop in the sibling ordinary editor"
                 }
-                "handled=true platformCaretOffset=$insertion insertedAtResolvedCaret=true"
+                check(fixture.document.text == before && fixture.file.parent.findChild("assets") == null)
+                withMarkFlowEditor(fixture) { owned ->
+                    owned.editor.caretModel.moveToOffset(insertion)
+                    check(handler.handleDrop(FileDropEvent(project, transferable, files, owned.editor)))
+                    check(fixture.document.text == "LEFT\n![dropped](assets/dropped.png)RIGHT\n") {
+                        "owned drop handler did not insert at the platform-resolved current caret"
+                    }
+                    val undo = UndoManager.getInstance(project)
+                    check(undo.isUndoAvailable(owned))
+                    undo.undo(owned)
+                    check(fixture.document.text == before)
+                }
+                "handled=true platformCaretOffset=$insertion insertedAtResolvedCaret=true sameDocumentOtherEditorDelegates=true ownedDropUndo=true"
             }
         }
 

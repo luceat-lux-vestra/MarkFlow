@@ -18,15 +18,15 @@ class NativeImagePasteOwnershipTest {
         val markFlow = TestEditor(shared)
         val platform = TestEditor(shared)
         assertSame(markFlow.instance.document, platform.instance.document)
-        NativeImagePasteOwner.register(markFlow.instance)
+        NativeOwnedEditor.register(markFlow.instance)
 
-        assertTrue(NativeImagePasteOwner.owns(markFlow.instance))
-        assertFalse(NativeImagePasteOwner.owns(platform.instance))
+        assertTrue(NativeOwnedEditor.owns(markFlow.instance))
+        assertFalse(NativeOwnedEditor.owns(platform.instance))
         markFlow.disposed = true
-        assertFalse(NativeImagePasteOwner.owns(markFlow.instance))
+        assertFalse(NativeOwnedEditor.owns(markFlow.instance))
         markFlow.disposed = false
-        NativeImagePasteOwner.unregister(markFlow.instance)
-        assertFalse(NativeImagePasteOwner.owns(markFlow.instance))
+        NativeOwnedEditor.unregister(markFlow.instance)
+        assertFalse(NativeOwnedEditor.owns(markFlow.instance))
     }
 
     @Test

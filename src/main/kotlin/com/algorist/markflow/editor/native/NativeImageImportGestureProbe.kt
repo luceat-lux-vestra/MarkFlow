@@ -67,7 +67,7 @@ internal object NativeImageImportGestureProbe {
             val second = external.resolve("second.png").also { writeImage(it, 6, 4) }
             val insertion = "LEFT\n".length
 
-            withFixture("LEFT\nRIGHT\n") { fixture ->
+            withFixture("LEFT\nRIGHT\n", owned = true) { fixture ->
                 fixture.editor.caretModel.moveToOffset(insertion)
                 val files = listOf(first.toFile())
                 val handled = NativeImageFileDropHandler().handleDrop(
@@ -79,7 +79,7 @@ internal object NativeImageImportGestureProbe {
                 }
             }
 
-            withFixture("LEFT\nRIGHT\n") { fixture ->
+            withFixture("LEFT\nRIGHT\n", owned = true) { fixture ->
                 fixture.editor.caretModel.moveToOffset(insertion)
                 val files = listOf(first.toFile(), second.toFile())
                 val handled = NativeImageFileDropHandler().handleDrop(
@@ -111,7 +111,7 @@ internal object NativeImageImportGestureProbe {
                 "mixed file list unexpectedly granted image-import authority"
             }
 
-            return withFixture("mixed\n") { fixture ->
+            return withFixture("mixed\n", owned = true) { fixture ->
                 val before = fixture.document.text
                 fixture.editor.caretModel.moveToOffset(fixture.document.textLength)
                 val handled = NativeImageFileDropHandler().handleDrop(
@@ -164,7 +164,7 @@ internal object NativeImageImportGestureProbe {
             }
         }
 
-        private suspend fun <T> withFixture(source: String, block: suspend (Fixture) -> T): T {
+        private suspend fun <T> withFixture(source: String, owned: Boolean = false, block: suspend (Fixture) -> T): T {
             val root = newRoot("gesture-document-")
             val path = root.resolve("document.md")
             withContext(Dispatchers.IO) {
@@ -177,14 +177,15 @@ internal object NativeImageImportGestureProbe {
                     ?: error("gesture fixture Document unavailable")
             }
             val provider = FileEditorProviderManager.getInstance()
-                .getProvider(PLATFORM_TEXT_EDITOR_TYPE_ID)
+                .getProvider(if (owned) MarkFlowOwnedNativeFileEditorProvider.EDITOR_TYPE_ID else PLATFORM_TEXT_EDITOR_TYPE_ID)
                 ?.takeIf { candidate -> accepts(candidate, file) }
-                ?: error("platform text editor provider did not accept gesture fixture")
+                ?: error("selected editor provider did not accept gesture fixture")
             val created = provider.createEditor(project, file)
-            check(created is TextEditor)
-            val fixture = Fixture(file, document, created)
             return try {
-                block(fixture)
+                check(created is TextEditor)
+                check(created.editor.document === document)
+                check(NativeOwnedEditor.owns(created.editor) == owned)
+                block(Fixture(file, document, created))
             } finally {
                 provider.disposeEditor(created)
             }

@@ -1,6 +1,8 @@
 package com.algorist.markflow.editor.native
 
+import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.ide.CopyPasteManager
+import com.intellij.openapi.util.Disposer
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import java.awt.datatransfer.DataFlavor
 import java.awt.datatransfer.Transferable
@@ -54,7 +56,7 @@ class NativeMarkdownEditTest : BasePlatformTestCase() {
 
     fun testPreprocessorUsesCapturedActiveTransferableInsteadOfMatchingGlobalClipboard() {
         myFixture.configureByText("bridge.md", "target")
-        val editor = myFixture.editor
+        val editor = ownedEditor()
         editor.caretModel.moveToOffset(0)
         val active = TestMarkdownTransferable(markdown = "**active**", plain = "same plain")
         val conflictingGlobal = TestMarkdownTransferable(markdown = "**global**", plain = "same plain")
@@ -76,6 +78,37 @@ class NativeMarkdownEditTest : BasePlatformTestCase() {
         } finally {
             NativePasteTransferableBridge.clear()
         }
+    }
+
+    fun testPreprocessorDeclinesUnownedMarkdownSiblingAndPlainTextWithoutLeavingBridgePayload() {
+        myFixture.configureByText("sibling.md", "target")
+        val ordinary = myFixture.editor
+        val owned = ownedEditor()
+        assertSame(ordinary.document, owned.document)
+        val transfer = TestMarkdownTransferable(markdown = "**rich**", plain = "ordinary")
+        val processor = NativeMarkdownPastePreProcessor()
+        try {
+            NativePasteTransferableCapturePostProcessor().extractTransferableData(transfer)
+            assertEquals("ordinary", processor.preprocessOnPaste(project, myFixture.file, ordinary, "ordinary", null))
+            assertNull(NativePasteTransferableBridge.take())
+            NativePasteTransferableCapturePostProcessor().extractTransferableData(transfer)
+            assertEquals("**rich**", processor.preprocessOnPaste(project, myFixture.file, owned, "ordinary", null))
+            assertNull(NativePasteTransferableBridge.take())
+            assertEquals("target", owned.document.text)
+            myFixture.configureByText("ordinary.txt", "plain")
+            NativePasteTransferableCapturePostProcessor().extractTransferableData(transfer)
+            assertEquals("ordinary", processor.preprocessOnPaste(project, myFixture.file, myFixture.editor, "ordinary", null))
+            assertNull(NativePasteTransferableBridge.take())
+            assertEquals("plain", myFixture.editor.document.text)
+        } finally {
+            NativePasteTransferableBridge.clear()
+        }
+    }
+
+    private fun ownedEditor(): Editor {
+        val owner = MarkFlowOwnedNativeFileEditor(project, checkNotNull(myFixture.file.virtualFile))
+        Disposer.register(testRootDisposable, owner)
+        return owner.editor
     }
 
     fun testClipboardAuxiliaryPayloadsAreBoundedBeforeUse() {
@@ -157,7 +190,7 @@ outside tail
 
     fun testPreprocessorDelegatesUnchangedWhenEditorHasMultipleCarets() {
         myFixture.configureByText("paste-multi.md", "first line\nsecond line\n")
-        val editor = myFixture.editor
+        val editor = ownedEditor()
         editor.caretModel.moveToOffset(1)
         requireNotNull(editor.caretModel.addCaret(editor.offsetToVisualPosition(12)))
         assertEquals(2, editor.caretModel.caretCount)

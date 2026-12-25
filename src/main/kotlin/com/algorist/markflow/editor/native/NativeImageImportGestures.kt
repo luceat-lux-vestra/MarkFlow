@@ -18,7 +18,6 @@ import com.intellij.openapi.editor.actions.PasteAction
 import com.intellij.openapi.fileChooser.FileChooser
 import com.intellij.openapi.fileChooser.FileChooserDescriptor
 import com.intellij.openapi.fileEditor.FileDocumentManager
-import com.intellij.openapi.util.Key
 import com.intellij.openapi.vfs.VirtualFile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -26,20 +25,6 @@ import java.awt.Image
 import java.awt.datatransfer.DataFlavor
 import java.awt.datatransfer.Transferable
 import java.io.File
-
-/**
- * Clipboard ownership belongs to the MarkFlow shell's exact Editor, even when presentation could
- * not attach. A sibling provider can share the same Markdown Document without sharing this marker.
- */
-internal object NativeImagePasteOwner {
-    private val key = Key.create<Boolean>("com.algorist.markflow.native.image.paste.owner")
-
-    fun register(editor: Editor) = editor.putUserData(key, true)
-
-    fun unregister(editor: Editor) = editor.putUserData(key, null)
-
-    fun owns(editor: Editor): Boolean = !editor.isDisposed && editor.getUserData(key) == true
-}
 
 /** Exact-active-transferable clipboard adapter for #151. Plain text never grants file authority. */
 class NativeImageImportPasteProvider : PasteProvider {
@@ -67,7 +52,7 @@ class NativeImageImportPasteProvider : PasteProvider {
     override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
 
     private fun canPasteInto(editor: Editor): Boolean =
-        NativeImagePasteOwner.owns(editor) &&
+        NativeOwnedEditor.owns(editor) &&
             !editor.isViewer && !editor.isColumnMode &&
             editor.caretModel.caretCount == 1 && isSupportedEditor(editor)
 }
@@ -76,16 +61,17 @@ class NativeImageImportPasteProvider : PasteProvider {
 class NativeImageFileDropHandler : FileDropHandler {
     override suspend fun handleDrop(e: FileDropEvent): Boolean {
         val editor = e.editor ?: return false
+        if (!NativeOwnedEditor.owns(editor)) return false
         val dropOffset = editor.caretModel.offset
         val droppedFiles = e.files.toList()
         val applicable = readAction {
-            isSupportedEditor(editor) && droppedFiles.isNotEmpty() &&
+            NativeOwnedEditor.owns(editor) && isSupportedEditor(editor) && droppedFiles.isNotEmpty() &&
                 droppedFiles.all { file -> NativeImageImportTransferable.isSupportedImageFilename(file.name) }
         }
         if (!applicable) return false
 
         return withContext(Dispatchers.EDT) {
-            if (editor.isDisposed) return@withContext true
+            if (!NativeOwnedEditor.owns(editor) || !isSupportedEditor(editor)) return@withContext false
             val inputs = droppedFiles.map { file -> NativeImageImportInput.LocalFile(file.toPath()) }
             showFailure(editor, NativeImageImportService.import(editor, inputs, dropOffset))
             true

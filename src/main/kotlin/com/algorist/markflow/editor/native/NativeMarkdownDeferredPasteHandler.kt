@@ -179,7 +179,7 @@ internal object NativeDeferredMarkdownPaste {
 }
 
 private fun isDeferredMarkFlowPaste(editor: Editor): Boolean {
-    if (editor.isDisposed || editor.isViewer) return false
+    if (!NativeOwnedEditor.owns(editor) || editor.isViewer) return false
     if (!editor.isColumnMode && editor.caretModel.caretCount <= 1) return false
     val file = FileDocumentManager.getInstance().getFile(editor.document) ?: return false
     return file.isInLocalFileSystem && MarkFlowFileSupport.isMarkFlowTarget(file)

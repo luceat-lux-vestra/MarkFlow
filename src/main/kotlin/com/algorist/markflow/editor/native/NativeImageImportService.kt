@@ -827,7 +827,7 @@ internal object NativeImageImportService {
         val selectionEnd: Int,
     ) {
         fun matches(editor: Editor): Boolean {
-            if (!NativeImagePasteOwner.owns(editor) || project.isDisposed || editor.project !== project ||
+            if (!NativeOwnedEditor.owns(editor) || project.isDisposed || editor.project !== project ||
                 editor.document !== document || document.modificationStamp != stamp ||
                 document.modificationSequence != modificationSequence ||
                 editor.isViewer || editor.isColumnMode || editor.caretModel.caretCount != 1 ||
@@ -845,7 +845,7 @@ internal object NativeImageImportService {
 
         companion object {
             fun capture(editor: Editor): ClipboardTarget? {
-                if (!NativeImagePasteOwner.owns(editor) || editor.isViewer || editor.isColumnMode ||
+                if (!NativeOwnedEditor.owns(editor) || editor.isViewer || editor.isColumnMode ||
                     editor.caretModel.caretCount != 1
                 ) return null
                 val project = editor.project ?: return null
