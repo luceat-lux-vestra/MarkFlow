@@ -1257,6 +1257,9 @@ jobs:
               'relativeRejected=true',
               'bareGfmRejected=true',
               'footnoteRejected=true',
+              'referenceNavigationAccepted=1',
+              'referenceNavigationRejected=3',
+              'exactParserTarget=true',
           ):
               if marker not in navigation:
                   raise SystemExit(f'navigation proof missing {marker}: {navigation}')

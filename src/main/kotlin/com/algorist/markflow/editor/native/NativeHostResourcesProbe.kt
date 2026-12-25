@@ -206,7 +206,8 @@ internal object NativeHostResourcesProbe {
                     check(evidence.navigationAccepted == 2L)
                     check(evidence.navigationRejected == 5L)
                     checkSourceStable()
-                    "httpAccepted=2 implicitGestureRejected=true javascriptRejected=true relativeRejected=true bareGfmRejected=true footnoteRejected=true sourceStable=true"
+                    val referenceNavigation = referenceNavigationEvidence()
+                    "httpAccepted=2 implicitGestureRejected=true javascriptRejected=true relativeRejected=true bareGfmRejected=true footnoteRejected=true sourceStable=true $referenceNavigation"
                 }
 
                 case("split-editor-presentation-isolation") {
@@ -552,6 +553,52 @@ Plain body line for inactive caret state.
         private fun disposeEditor(handle: PlatformEditorHandle) {
             if (!liveEditors.remove(handle)) return
             handle.provider.disposeEditor(handle.fileEditor)
+        }
+
+        private fun referenceNavigationEvidence(): String {
+            val source = "[unresolved]\n\n[valid][guide]\n\n[relative]\n\n" +
+                "\t[unresolved]: https://example.invalid/literal\n" +
+                "\t[guide]: https://example.invalid/literal-conflict\n" +
+                "\t[relative]: https://example.invalid/literal-relative\n\n" +
+                "[guide]: https://example.invalid/parser-selected\n[relative]: /relative\n\nTail.\n"
+            val path = fixture.root.resolve("reference-navigation-proof.md")
+            Files.writeString(path, source, StandardCharsets.UTF_8)
+            val file = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(path)
+                ?: error("reference navigation fixture VirtualFile unavailable")
+            val document = FileDocumentManager.getInstance().getDocument(file)
+                ?: error("reference navigation fixture Document unavailable")
+            val stamp = document.modificationStamp
+            val handle = createPlatformTextEditor(provider, file)
+            val navigations = mutableListOf<String>()
+            val host = NativeHostResourcePresentationController(
+                editor = handle.editor,
+                documentPathProvider = { path },
+                // The exact host navigation path is exercised without opening a browser or network.
+                externalNavigator = { uri -> navigations += uri.toString() },
+            )
+            val controller = createController(handle, host)
+            try {
+                handle.editor.caretModel.moveToOffset(source.indexOf("Tail."))
+                check(handle.editor.document === document)
+                check(host.evidenceSnapshot().externalLinks == 1)
+                val unresolved = source.indexOf("[unresolved]") + 2
+                val resolved = source.indexOf("[valid]") + 2
+                val relative = source.indexOf("[relative]") + 2
+                check(!host.activateExternalLinkAt(unresolved, explicitUserGesture = true))
+                check(!host.activateExternalLinkAt(resolved, explicitUserGesture = false))
+                check(host.activateExternalLinkAt(resolved, explicitUserGesture = true))
+                check(!host.activateExternalLinkAt(relative, explicitUserGesture = true))
+                check(navigations == listOf("https://example.invalid/parser-selected")) {
+                    "reference host navigation did not use the parser-selected target"
+                }
+                val evidence = host.evidenceSnapshot()
+                check(evidence.navigationAccepted == 1L && evidence.navigationRejected == 3L)
+                check(document.text == source && document.modificationStamp == stamp)
+                return "referenceNavigationAccepted=1 referenceNavigationRejected=3 exactParserTarget=true"
+            } finally {
+                disposeController(controller)
+                disposeEditor(handle)
+            }
         }
 
         private fun writeImage(path: Path, format: String, width: Int, height: Int) {

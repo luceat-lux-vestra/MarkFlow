@@ -56,6 +56,10 @@ An *emphasized* paragraph with [inline](/target).
             assertTrue(link.syntaxRanges.isNotEmpty())
             assertTrue(link.syntaxRanges.all { it.isInside(source) })
         }
+        assertEquals(
+            listOf("/first", "/shortcut", "/collapsed", "/space", null),
+            links.map { link -> link.resolvedReferenceDestination?.let { raw(source, it) } },
+        )
     }
 
     @Test

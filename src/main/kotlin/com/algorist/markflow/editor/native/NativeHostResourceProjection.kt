@@ -42,6 +42,14 @@ internal object NativeHostResourceProjectionPlanner {
         val definitions = collectDefinitions(source, parserExcluded)
         val excluded = (parserExcluded + definitions.ranges).sortedBy { it.startOffset }
         val output = mutableListOf<NativeHostResourceProjection>()
+        val referenceDestinations by lazy(LazyThreadSafetyMode.NONE) {
+            basePlan.projections.asSequence()
+                .filter { it.kind == NativeProjectionKind.LINK }
+                .mapNotNull { link ->
+                    link.resolvedReferenceDestination?.let { destination -> link.sourceRange to destination }
+                }
+                .toMap()
+        }
 
         var index = 0
         while (index < source.length) {
@@ -76,7 +84,20 @@ internal object NativeHostResourceProjectionPlanner {
                 continue
             }
 
-            val target = parsed.target
+            val resourceRange = ProjectionRange(sourceStart, parsed.syntaxEnd)
+            // A text-scanned reference definition is not navigation authority. The ordinary
+            // parser projection must prove this exact reference and its selected destination.
+            // Leave the separate image scanner and explicit inline target behavior unchanged.
+            val target = if (!image && parsed.referenceLabel != null) {
+                referenceDestinations[resourceRange]?.let { destination ->
+                    exactReferenceDestination(source, destination)
+                } ?: run {
+                    index = parsed.syntaxEnd
+                    continue
+                }
+            } else {
+                parsed.target
+            }
             val kind = when {
                 image && isPotentialDocumentRelativeImage(target) -> NativeHostResourceKind.LOCAL_IMAGE
                 !image &&
@@ -89,7 +110,7 @@ internal object NativeHostResourceProjectionPlanner {
             if (kind != null) {
                 output += NativeHostResourceProjection(
                     kind = kind,
-                    sourceRange = ProjectionRange(sourceStart, parsed.syntaxEnd),
+                    sourceRange = resourceRange,
                     activationRange = if (kind == NativeHostResourceKind.EXTERNAL_LINK) {
                         ProjectionRange(bracketStart + 1, labelEnd)
                     } else {
@@ -108,6 +129,14 @@ internal object NativeHostResourceProjectionPlanner {
                 .thenBy { it.sourceRange.endOffset }
                 .thenBy { it.kind.ordinal }
         )
+    }
+
+    private fun exactReferenceDestination(source: String, destination: ProjectionRange): String? {
+        if (!destination.isInside(source)) return null
+        val raw = source.substring(destination.startOffset, destination.endOffset)
+        // Remove only the explicit angle destination delimiters. The existing raw HTTP(S)
+        // allowlist remains authoritative; do not decode, normalize, or invent a URL.
+        return if (raw.startsWith('<') && raw.endsWith('>')) raw.substring(1, raw.lastIndex) else raw
     }
 
     /**

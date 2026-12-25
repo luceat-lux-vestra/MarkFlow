@@ -73,6 +73,72 @@ class NativeHostResourceProjectionTest {
     }
 
     @Test
+    fun unresolvedReferencesCannotAcquireNavigationFromLiteralDefinitions() {
+        val source = """[shortcut]
+
+[visible][full]
+
+[collapsed][]
+
+	[shortcut]: https://example.invalid/literal-shortcut
+	[full]: https://example.invalid/literal-full
+	[collapsed]: https://example.invalid/literal-collapsed
+
+[inline](https://example.invalid/inline)
+
+![reference image][asset]
+
+[asset]: images/reference.png
+"""
+        val resources = plan(source)
+        assertEquals(
+            listOf(NativeHostResourceKind.EXTERNAL_LINK, NativeHostResourceKind.LOCAL_IMAGE),
+            resources.map { it.kind },
+        )
+        assertEquals(
+            listOf("https://example.invalid/inline", "images/reference.png"),
+            resources.map { it.target },
+        )
+    }
+
+    @Test
+    fun resolvedReferenceNavigationUsesTheParserSelectedDefinitionDestination() {
+        val source = """[short]
+
+[visible][GUIDE]
+
+[collapsed][]
+
+[relative]
+
+[empty]
+
+	[short]: https://example.invalid/literal-short
+	[guide]: https://example.invalid/literal-guide
+	[collapsed]: https://example.invalid/literal-collapsed
+	[relative]: https://example.invalid/literal-relative
+	[empty]: https://example.invalid/literal-empty
+
+[short]: https://example.invalid/short
+[guide]: <https://example.invalid/guide>
+[GUIDE]: https://example.invalid/duplicate
+[collapsed]: https://example.invalid/collapsed
+[relative]: /relative
+[empty]: <>
+"""
+        val resources = plan(source)
+        assertEquals(
+            listOf("https://example.invalid/short", "https://example.invalid/guide", "https://example.invalid/collapsed"),
+            resources.map { it.target },
+        )
+        assertTrue(resources.all { it.kind == NativeHostResourceKind.EXTERNAL_LINK })
+        assertEquals(
+            listOf("[short]", "[visible][GUIDE]", "[collapsed][]"),
+            resources.map { source.substring(it.sourceRange.startOffset, it.sourceRange.endOffset) },
+        )
+    }
+
+    @Test
     fun keepsEmptyAltLocalImageButDoesNotInventNavigationActivation() {
         val source = "![](images/empty-alt.png)\n"
         val projection = plan(source).single()

@@ -111,6 +111,9 @@ internal data class NativeProjection(
     val headingLevel: Int? = null,
     val referenceDefinitionRanges: NativeReferenceDefinitionRanges? = null,
     val footnote: NativeFootnoteProjectionMetadata? = null,
+    // For an ordinary reference LINK, the parser-selected definition's exact destination range.
+    // Unlike presentation ranges, this may reside outside sourceRange in the same snapshot.
+    val resolvedReferenceDestination: ProjectionRange? = null,
 )
 
 internal enum class ProjectionPlanStatus {
@@ -334,7 +337,16 @@ internal object NativeMarkdownProjectionPlanner {
         check(sourceRange.isInside(source)) {
             "parser produced an out-of-bounds projection range"
         }
-        if (kind == NativeProjectionKind.LINK && !isSupportedLinkProjection(node, source, sourceRange, linkMap)) {
+        val referenceLink = kind == NativeProjectionKind.LINK &&
+            (node.type == MarkdownElementTypes.FULL_REFERENCE_LINK || node.type == MarkdownElementTypes.SHORT_REFERENCE_LINK)
+        val resolvedReference = if (referenceLink && !hasFootnoteLikeReferenceLabel(node, source, sourceRange)) {
+            resolvedReferenceLinkInfo(node, source, linkMap)
+        } else {
+            null
+        }
+        if (kind == NativeProjectionKind.LINK &&
+            !isSupportedLinkProjection(node, source, sourceRange, resolvedReference != null)
+        ) {
             return null
         }
         val definitionRanges = if (kind == NativeProjectionKind.REFERENCE_DEFINITION) {
@@ -351,6 +363,9 @@ internal object NativeMarkdownProjectionPlanner {
             block = kind in BLOCK_KINDS,
             headingLevel = if (kind == NativeProjectionKind.HEADING) headingLevelFor(node.type) else null,
             referenceDefinitionRanges = definitionRanges,
+            resolvedReferenceDestination = resolvedReference?.node?.children
+                ?.singleOrNull { child -> child.type == MarkdownElementTypes.LINK_DESTINATION }
+                ?.let { child -> projectionRangeOrNull(child.startOffset, child.endOffset, source) },
         )
     }
 
@@ -516,25 +531,24 @@ internal object NativeMarkdownProjectionPlanner {
         node: ASTNode,
         source: String,
         sourceRange: ProjectionRange,
-        linkMap: Lazy<LinkMap>,
+        referenceResolved: Boolean,
     ): Boolean {
         val supportedShape = when (node.type) {
             MarkdownElementTypes.AUTOLINK -> isWrappedAutolink(node, source, sourceRange)
             MarkdownElementTypes.FULL_REFERENCE_LINK,
             MarkdownElementTypes.SHORT_REFERENCE_LINK,
-            -> !hasFootnoteLikeReferenceLabel(node, source, sourceRange) &&
-                hasResolvedReferenceLabel(node, source, linkMap)
+            -> referenceResolved
             else -> true
         }
         return supportedShape && linkVisibleRange(node, source, sourceRange) != null
     }
 
-    private fun hasResolvedReferenceLabel(node: ASTNode, source: String, linkMap: Lazy<LinkMap>): Boolean {
+    private fun resolvedReferenceLinkInfo(node: ASTNode, source: String, linkMap: Lazy<LinkMap>): LinkMap.LinkInfo? {
         // ReferenceLinksGeneratingProvider uses the bracketed LINK_LABEL for shortcut,
         // collapsed and full references. Delegate normalization and first-definition precedence
         // to LinkMap rather than interpreting the visible label or rescanning Markdown text.
-        val label = node.children.firstOrNull { it.type == MarkdownElementTypes.LINK_LABEL } ?: return false
-        return linkMap.value.getLinkInfo(label.getTextInNode(source)) != null
+        val label = node.children.firstOrNull { it.type == MarkdownElementTypes.LINK_LABEL } ?: return null
+        return linkMap.value.getLinkInfo(label.getTextInNode(source))
     }
 
     private fun isWrappedAutolink(

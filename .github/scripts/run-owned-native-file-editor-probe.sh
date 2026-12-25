@@ -43,6 +43,9 @@ if [[ "$GITHUB_EVENT_NAME" = workflow_dispatch ]]; then
   if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e '"history-state-reopen"' "$SOURCE_SHA" -- "$probe_source_path"; then
     fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires history-state-reopen evidence; the historical producer is missing that case or could not be inspected"
   fi
+  if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e '"reference-link-resolution-editor-lifecycle"' "$SOURCE_SHA" -- "$probe_source_path"; then
+    fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires reference-link-resolution-editor-lifecycle evidence; the historical producer is missing that case or could not be inspected"
+  fi
 fi
 
 root="$RUNNER_TEMP/markflow-owned-native"
@@ -221,6 +224,7 @@ required = {
     'file-editor-state',
     'ime-undo-redo-save',
     'save-close-reopen',
+    'reference-link-resolution-editor-lifecycle',
     'history-state-reopen',
     'provider-selection-persistence-finding',
     'lazy-derived-runtime-boundary',
@@ -249,6 +253,13 @@ if 'ownedControllers=1' not in isolation or 'leakedControllers=0' not in isolati
 bidirectional = str(by_id['bidirectional-native-editing'].get('detail', ''))
 if 'customSyncProtocol=false' not in bidirectional:
     raise SystemExit(f'owned FileEditor source-authority evidence incomplete: {bidirectional}')
+references = str(by_id['reference-link-resolution-editor-lifecycle'].get('detail', ''))
+if not all(marker in references for marker in (
+    'resolvedControls=4', 'literalControls=6', 'literalCodeContexts=true', 'hostReferenceAuthority=true', 'activeReveal=true',
+    'independentSplit=true', 'editorSchemes=light,dark', 'definitionAddRemove=true', 'undoRedo=true',
+    'automaticRefresh=true', 'saveReopen=true', 'sourceStable=true',
+)):
+    raise SystemExit(f'owned FileEditor reference-resolution evidence incomplete: {references}')
 history = str(by_id['history-state-reopen'].get('detail', ''))
 if not all(marker in history for marker in (
     'platformHistoryXml=true', 'caretSelectionRestored=true', 'persistedScroll=true', 'sourceStable=true',
