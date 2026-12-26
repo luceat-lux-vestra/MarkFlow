@@ -7,6 +7,7 @@ import com.algorist.markflow.renderer.DerivedRendererRuntimeFactory
 import com.algorist.markflow.renderer.DerivedRendererRuntimeProvider
 import com.algorist.markflow.renderer.DerivedRendererRuntimeRequest
 import com.algorist.markflow.renderer.DerivedRendererRuntimeResult
+import com.algorist.markflow.renderer.retainOrReplaceRendererRuntime
 import com.google.gson.GsonBuilder
 import com.intellij.openapi.application.ApplicationInfo
 import com.intellij.openapi.application.ApplicationManager
@@ -136,11 +137,61 @@ internal object DerivedRendererProbe {
                     detail = "retainedAfterFailure=true rootChanged=true liveInstances=${JcefDerivedRendererRuntime.liveInstanceCountForDiagnostics} resourceOwners=0 serverRunning=false extractedRoot=false tempRoot=false",
                 )
 
+                // Hold cold startup on the current EDT turn: its real JCEF ready/load
+                // callbacks are queued later. Inject only the existing terminal disposition
+                // rather than arbitrarily lowering the product's startup timeout.
+                val terminal = DerivedRendererRuntimeProvider.createOrNull()
+                check(terminal is JcefDerivedRendererRuntime)
+                runtime = terminal
+                val terminalResults = mutableListOf<DerivedRendererRuntimeResult>()
+                var replacementCalls = 0
+                var reentryBlocked = false
+                val provider = {
+                    replacementCalls++
+                    DerivedRendererRuntimeProvider.createOrNull()
+                }
+                fun terminalRequest(id: String) = DerivedRendererRuntimeRequest(
+                    id, DerivedRendererKind.MERMAID, "flowchart TD\nA --> B", "{}",
+                    DerivedRendererIdentity(id, "diagnostic-cold"),
+                )
+                val first = terminalRequest("startup-terminal-first")
+                val second = terminalRequest("startup-terminal-second")
+                terminal.render(first) { result ->
+                    terminalResults += result
+                    reentryBlocked = retainOrReplaceRendererRuntime(terminal, provider) === terminal &&
+                        replacementCalls == 0 && !terminal.acceptsRequests && !terminal.canReplaceAfterRetirement
+                }
+                terminal.render(second) { result -> terminalResults += result }
+                check(terminalResults.isEmpty()) { "controlled startup requests must still be queued" }
+                terminal.failPendingStartupForDiagnostics()
+                check(terminalResults.map { it.requestId } == listOf(first.requestId, second.requestId)) {
+                    "terminal startup requests were not completed exactly once"
+                }
+                check(terminalResults.all { it.status == "failure" && it.code == "BACKEND_UNAVAILABLE" &&
+                    !it.retryable && it.message == "diagnostic terminal startup failure" })
+                check(terminalResults.map { it.identity } == listOf(first.identity, second.identity))
+                check(reentryBlocked && !terminal.acceptsRequests && terminal.canReplaceAfterRetirement)
+                val terminalCleanup = MarkFlowWebviewResourceManager.diagnosticsSnapshot()
+                check(terminalCleanup.ownerCount == 0 && !terminalCleanup.serverRunning &&
+                    !terminalCleanup.extractedRootPresent && !terminalCleanup.tempRootPresent)
+                check(JcefDerivedRendererRuntime.liveInstanceCountForDiagnostics == baselineLiveInstances)
+
                 val createStartedAt = System.nanoTime()
-                val created = DerivedRendererRuntimeProvider.createOrNull()
+                val created = retainOrReplaceRendererRuntime(terminal, provider)
                 val createElapsedMs = (System.nanoTime() - createStartedAt) / 1_000_000L
-                check(created is JcefDerivedRendererRuntime) { "isolated JCEF renderer runtime factory unavailable" }
+                check(created is JcefDerivedRendererRuntime && created !== terminal && created.acceptsRequests) {
+                    "isolated JCEF replacement unavailable after terminal startup cleanup"
+                }
                 runtime = created
+                check(replacementCalls == 1 && terminalResults.size == 2)
+                check(JcefDerivedRendererRuntime.liveInstanceCountForDiagnostics == baselineLiveInstances + 1)
+                cases += CaseResult(
+                    id = "terminal-startup-retirement-replacement",
+                    outcome = "PASS",
+                    detail = "callbacks=2 typedStartupFailure=true retryable=false reentryBlocked=true " +
+                        "oldAccepts=false cleanupComplete=true replacementCalls=1 resourceOwners=0 " +
+                        "serverRunning=false extractedRoot=false tempRoot=false newOwner=true",
+                )
                 cases += CaseResult(
                     id = "runtime-create-latency",
                     outcome = "PASS",

@@ -52,6 +52,9 @@ if [[ "$GITHUB_EVENT_NAME" = workflow_dispatch ]]; then
   if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e '"literal-code-editor-lifecycle"' "$SOURCE_SHA" -- "$probe_source_path"; then
     fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires literal-code-editor-lifecycle evidence; the historical producer is missing that case or could not be inspected"
   fi
+  if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e '"derived-runtime-completion-recovery"' "$SOURCE_SHA" -- "$probe_source_path"; then
+    fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires derived-runtime-completion-recovery evidence; the historical producer is missing that case or could not be inspected"
+  fi
 fi
 
 root="$RUNNER_TEMP/markflow-owned-native"
@@ -180,6 +183,12 @@ else
 fi
 phase=evidence
 export EVIDENCE_PATH="$evidence" EXPECT_JCEF="$expect_jcef" EXPECT_PROCESS_RESTART="$expect_process_restart"
+# Use the same normal, separately pinned marker validator exercised by fixture
+# tests. Never execute strings extracted from the historical worktree here.
+[[ "${PROBE_MARKER_VALIDATOR_SHA256:?}" =~ ^[0-9a-f]{64}$ ]] || fail 'invalid marker validator digest'
+[[ -f "${PROBE_MARKER_VALIDATOR:?}" && ! -L "$PROBE_MARKER_VALIDATOR" ]] || fail 'missing pinned marker validator'
+[[ "$(sha256sum "$PROBE_MARKER_VALIDATOR" | cut -d ' ' -f1)" = "$PROBE_MARKER_VALIDATOR_SHA256" ]] || fail 'marker validator digest mismatch'
+python3 -I "$PROBE_MARKER_VALIDATOR" "$evidence" "$expect_jcef"
 python3 - <<'PY'
 import json
 import os
@@ -192,21 +201,8 @@ evidence = json.loads(path.read_text(encoding='utf-8'))
 expected_jcef = os.environ['EXPECT_JCEF'] == 'true'
 expect_process_restart = os.environ['EXPECT_PROCESS_RESTART'] == 'true'
 
-# Always emit the raw proof ledger before enforcing PASS so an INCOMPLETE/FAIL
-# remains diagnosable from the Actions log without downloading the artifact.
-print(
-    f"owned FileEditor raw evidence: verdict={evidence.get('verdict')} "
-    f"mode={'JCEF' if expected_jcef else 'NO_JCEF'} "
-    f"ideBuild={evidence.get('ideBuild')}"
-)
-for case in evidence.get('cases') or []:
-    print(
-        f"case {case.get('id')}: outcome={case.get('outcome')} "
-        f"detail={case.get('detail')}"
-    )
-for snapshot in evidence.get('resourceSnapshots') or []:
-    print(f"resource: {snapshot}")
-
+# The pinned marker CLI has already printed the raw proof before validating
+# markers. The full ledger, schema and lifecycle gates remain mandatory below.
 if evidence.get('ideBuild') != os.environ['NATIVE_EXPECTED_IDE_BUILD']:
     raise SystemExit(f"unexpected owned FileEditor IDE build: {evidence.get('ideBuild')}")
 if evidence.get('schemaVersion') != 1:
@@ -236,6 +232,7 @@ required = {
     'history-state-reopen',
     'provider-selection-persistence-finding',
     'lazy-derived-runtime-boundary',
+    'derived-runtime-completion-recovery',
     'resource-sweep-1-5-20',
     'final-lifecycle',
 }
@@ -269,25 +266,6 @@ if not all(marker in reference_tokens for marker in (
     'automaticRefresh=true', 'saveReopen=true', 'sourceStable=true',
 )):
     raise SystemExit(f'owned FileEditor reference-resolution evidence incomplete: {references}')
-tables = str(by_id['empty-ragged-table-editor-lifecycle'].get('detail', ''))
-table_tokens = set(tables.split())
-if not all(marker in table_tokens for marker in (
-    'tableRows=5', 'tableColumns=3', 'alignment=true', 'explicitEmptyAnchors=true', 'virtualPadding=true', 'overflowIgnored=true',
-    'unrelatedMarkdown=true', 'parserReferencePreserved=true', 'activeReveal=true', 'halfOpenEnd=true', 'independentEditors=true',
-    'realWideNarrowViewport=true', 'editorSchemes=light,dark', 'gridPaint=true', 'editUndoRedo=true', 'automaticRefresh=true',
-    'tableSaveReopen=true', 'tableSourceStable=true',
-)):
-    raise SystemExit(f'owned FileEditor empty/ragged table evidence incomplete: {tables}')
-literal_code = str(by_id['literal-code-editor-lifecycle'].get('detail', ''))
-literal_code_tokens = set(literal_code.split())
-if not all(marker in literal_code_tokens for marker in (
-    'literalContexts=indent,quote,list,fence,inline', 'ordinaryMixed=true', 'editorSchemes=light,dark',
-    'standaloneReveal=true', 'zeroLiteralDerivedRequests=true', 'zeroLiteralImageWork=true',
-    'ordinaryMathReferencePreserved=true', 'imageDescriptionLiteral=true', 'outerImageHostPreserved=true',
-    'enclosingLinkHostPreserved=true', 'parserDestinationAgreement=true', 'noNavigation=true', 'editUndoRedo=true',
-    'saveReopen=true', 'sourceStable=true', 'automaticRefresh=true',
-)):
-    raise SystemExit(f'owned FileEditor literal code evidence incomplete: {literal_code}')
 history = str(by_id['history-state-reopen'].get('detail', ''))
 if not all(marker in history for marker in (
     'platformHistoryXml=true', 'caretSelectionRestored=true', 'persistedScroll=true', 'sourceStable=true',

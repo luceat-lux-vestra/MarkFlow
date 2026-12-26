@@ -667,7 +667,12 @@ internal object OwnedNativeFileEditorRuntimeProbe {
 
                 resourceSnapshots += resourceSnapshot("production-owned-one", openFiles = 1)
 
-                val derivedFixture = createFixture("owned-runtime-derived.md", derivedSource())
+                val derivedSource = derivedSource()
+                val derivedFixture = createFixture("owned-runtime-derived.md", derivedSource)
+                val rendererOwnerBaseline = onEdt {
+                    MarkFlowOwnedNativeFileEditor.liveEditorCountForDiagnostics to
+                        MarkFlowOwnedNativeFileEditor.livePresentationOwnerCountForDiagnostics
+                }
                 val derivedEditors = openFile(derivedFixture.file)
                 val derivedOwned = derivedEditors.filterIsInstance<MarkFlowOwnedNativeFileEditor>().single()
 
@@ -696,7 +701,9 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                     "derivedFragments=${evidence.derivedFragments} renderRequests=${evidence.renderRequests} " +
                         "rendererFailures=${evidence.rendererFailures} rendererFactories=$factories sourceEditingAlive=true"
                 }
-                closeFile(derivedFixture.file)
+                case("derived-runtime-completion-recovery") {
+                    derivedRuntimeCompletionEvidence(derivedFixture, derivedOwned, derivedSource, rendererOwnerBaseline)
+                }
 
                 case("resource-sweep-1-5-20") {
                     if (expectJcef) {
@@ -1659,6 +1666,133 @@ A *rich* paragraph.
             directEditors.clear()
         }
 
+        /**
+         * Real installed owned FileEditor normal completion and generation recovery. The deterministic
+         * queue/cancellation/stall/timeout tests separately exercise artificial backend failures;
+         * do not manufacture a production JCEF hang here or infer a production failure rate.
+         */
+        private fun derivedRuntimeCompletionEvidence(
+            fixture: Fixture,
+            owned: MarkFlowOwnedNativeFileEditor,
+            source: String,
+            ownerBaseline: Pair<Int, Int>,
+        ): String {
+            val manager = project.getService(FileEditorManager::class.java)
+            val controller = requireNotNull(onEdt { NativeMarkFlowProductionLifecycle.ownedController(owned.editor) })
+            val tail = "Tail caret."
+            val change = "x^2"
+            val editOffset = source.indexOf(change)
+            check(editOffset >= 0 && source.indexOf(change, editOffset + change.length) == -1)
+            val edited = source.replaceRange(editOffset, editOffset + change.length, "x^3")
+            val expectedKinds = setOf(NativeDerivedProjectionKind.MERMAID, NativeDerivedProjectionKind.KATEX_DISPLAY)
+
+            fun selectTail(expected: String) = onEdt {
+                manager.setSelectedEditor(fixture.file, MarkFlowOwnedNativeFileEditorProvider.EDITOR_TYPE_ID)
+                check(manager.getSelectedEditor(fixture.file) === owned)
+                check(owned.editor.document === fixture.document && fixture.document.text == expected)
+                owned.editor.selectionModel.removeSelection()
+                owned.editor.caretModel.moveToOffset(expected.indexOf(tail) + 2)
+            }
+
+            // Poll immutable evidence from the probe worker, never block the EDT and never
+            // reapply a plan to make the oracle green. Existing runtime request deadlines and
+            // generation ownership remain authoritative; this is only an acceptance wait.
+            fun awaitCompletion(expected: String, coldStart: Boolean = false): NativeDerivedPresentationEvidence {
+                val start = System.nanoTime()
+                // Cold entry load (60s), handshake (10s) and dispatch (65s) have separate
+                // maintained default budgets. Allow native decoding/EDT delivery margin in
+                // this observational acceptance bound; normal completions return immediately.
+                val limit = TimeUnit.SECONDS.toNanos(if (coldStart) 180L else 90L)
+                var last: NativeDerivedPresentationEvidence? = null
+                while (System.nanoTime() - start < limit) {
+                    val settled = onEdt {
+                        check(owned.editor.document === fixture.document && fixture.document.text == expected)
+                        val stamp = fixture.document.modificationStamp
+                        val plan = requireNotNull(controller.currentPlan)
+                        if (plan.identity.source != expected || plan.identity.modificationStamp != stamp) {
+                            return@onEdt null // Await the automatic Document listener refresh.
+                        }
+                        check(plan.status == ProjectionPlanStatus.READY)
+                        val projections = NativeDerivedProjectionPlanner.plan(plan)
+                        check(projections.size == 2 && projections.map { it.kind }.toSet() == expectedKinds)
+                        val evidence = requireNotNull(controller.derivedEvidenceSnapshot())
+                        last = evidence
+                        check(evidence.planIdentity == plan.identity && evidence.derivedFragments == 2)
+                        val complete = if (expectJcef) {
+                            if (evidence.pendingRequests == 0) {
+                                check(evidence.rendererFailures == 0L && evidence.missingArtifacts == 0L) {
+                                    "real owned mixed renderer completed without all artifacts"
+                                }
+                            }
+                            evidence.pendingRequests == 0 && evidence.decodedArtifacts == 2 &&
+                                evidence.ownedInlays == 2 && evidence.ownedFolds == 2 &&
+                                evidence.collapsedFolds == 2
+                        } else {
+                            evidence.pendingRequests == 0 && evidence.renderRequests == 0L &&
+                                evidence.decodedArtifacts == 0 && evidence.ownedInlays == 0 &&
+                                evidence.ownedFolds == 0 && evidence.rendererFailures >= 2L
+                        }
+                        if (complete) evidence else null
+                    }
+                    if (settled != null) return settled
+                    Thread.sleep(100)
+                }
+                error("owned mixed renderer evidence incomplete: pending=${last?.pendingRequests} " +
+                    "decoded=${last?.decodedArtifacts} failures=${last?.rendererFailures} missing=${last?.missingArtifacts}")
+            }
+
+            try {
+                selectTail(source)
+                val before = awaitCompletion(source, coldStart = true)
+                val initialStamp = onEdt { fixture.document.modificationStamp }
+                onEdt {
+                    owned.editor.caretModel.moveToOffset(editOffset + 1)
+                    if (expectJcef) {
+                        val active = requireNotNull(controller.derivedEvidenceSnapshot())
+                        check(active.ownedInlays == 1 && active.collapsedFolds == 1) {
+                            "active math source failed to reveal"
+                        }
+                    }
+                    check(fixture.document.text == source && fixture.document.modificationStamp == initialStamp)
+                    WriteCommandAction.writeCommandAction(project)
+                        .withName("MarkFlow mixed derived generation edit")
+                        .run<RuntimeException> {
+                            fixture.document.replaceString(editOffset, editOffset + change.length, "x^3")
+                        }
+                }
+                selectTail(edited)
+                val afterEdit = awaitCompletion(edited)
+                if (expectJcef) check(afterEdit.renderRequests > before.renderRequests) {
+                    "changed math did not request a new renderer result"
+                }
+
+                val undo = UndoManager.getInstance(project)
+                check(onEdt { undo.isUndoAvailable(owned) })
+                onEdt { undo.undo(owned) }
+                selectTail(source)
+                val restored = awaitCompletion(source)
+                if (expectJcef) check(restored.renderRequests > afterEdit.renderRequests) {
+                    "restored math did not request a new renderer result"
+                }
+                onEdt { FileDocumentManager.getInstance().saveDocument(fixture.document) }
+                check(!FileDocumentManager.getInstance().isDocumentUnsaved(fixture.document))
+                check(Files.readString(fixture.path, StandardCharsets.UTF_8) == source)
+            } finally {
+                closeFile(fixture.file)
+            }
+            onEdt {
+                check(owned.editor.isDisposed)
+                check(MarkFlowOwnedNativeFileEditor.liveEditorCountForDiagnostics == ownerBaseline.first &&
+                    MarkFlowOwnedNativeFileEditor.livePresentationOwnerCountForDiagnostics == ownerBaseline.second) {
+                    "mixed renderer fixture retained an owned editor/presentation owner"
+                }
+            }
+            val mode = if (expectJcef) "jcefArtifacts=2" else "noJcefSourceFallback=true"
+            return "mixedFragments=2 $mode initialGenerationComplete=true editedGenerationComplete=true " +
+                "undoGenerationComplete=true derivedAutomaticRefresh=true derivedSourceRestored=true " +
+                "derivedOwnerDisposed=true"
+        }
+
         private fun captureEvidenceAtRequestBoundary(controller: NativePresentationController): NativeDerivedPresentationEvidence =
             requireNotNull(
                 onEdt {
@@ -1830,6 +1964,8 @@ A *rich* paragraph.
                 ${dollar}${dollar}
                 \int_0^1 x^2 dx = \frac{1}{3}
                 ${dollar}${dollar}
+
+                Tail caret.
             """.trimIndent() + "\n"
         }
         private fun <T> onEdt(block: () -> T): T {

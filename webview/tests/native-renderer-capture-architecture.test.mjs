@@ -7,6 +7,30 @@ const mermaidBrowserAcceptance = await readFile(new URL("./mermaid-browser-accep
 const packageJson = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
 const packageLock = JSON.parse(await readFile(new URL("../package-lock.json", import.meta.url), "utf8"));
 
+// Named top-level function boundaries keep the checks local to the actual
+// renderer emission, SVG measurement and KaTeX capture paths.
+const functionSection = (name, next) => {
+    const start = `\nconst ${name} = `;
+    const end = `\nconst ${next} = `;
+    const from = bootstrap.indexOf(start);
+    const to = bootstrap.indexOf(end, from + start.length);
+    assert(from >= 0 && to > from, `missing function section ${name}`);
+    assert.equal(bootstrap.lastIndexOf(start), from, `duplicate function ${name}`);
+    assert.equal(bootstrap.lastIndexOf(end), to, `duplicate function ${next}`);
+    return bootstrap.slice(from, to);
+};
+
+// Keep the exact data flow and guard ordering, not the formatter's spaces,
+// line breaks, or the optional parentheses around an arrow's single argument.
+const captureWiring = new RegExp([
+    /\bconst\s+presentation\s*=\s*await\s+captureWithinDeadline\s*\(/.source,
+    /(?:signal|\(\s*signal\s*\))\s*=>\s*captureForNativePresentation\s*\(/.source,
+    /request\s*\.\s*kind\s*,\s*config\s*,\s*result\s*,\s*signal\s*\)\s*,/.source,
+    /controller\s*\.\s*signal\s*,\s*CAPTURE_TIMEOUT_MS\s*\)\s*;/.source,
+    /if\s*\(\s*!\s*isCurrent\s*\(\s*\)\s*\)\s*return\s*;/.source,
+    /send\s*\(\s*\{\s*type\s*:\s*(?:"result"|'result')/.source
+].join("\\s*"));
+
 test("native presentation capture is optional alongside the original renderer artifact", () => {
     assert.match(bootstrap, /mediaType: result\.mediaType/);
     assert.match(bootstrap, /content: result\.content/);
@@ -14,7 +38,29 @@ test("native presentation capture is optional alongside the original renderer ar
     assert.match(bootstrap, /presentationContentBase64: presentation\?\.contentBase64 \?\? null/);
     assert.match(bootstrap, /presentationWidth: presentation\?\.width \?\? null/);
     assert.match(bootstrap, /presentationHeight: presentation\?\.height \?\? null/);
-    assert.match(bootstrap, /captureForNativePresentation\(request\.kind, config, result\)\.catch\(\(\) => null\)/);
+    const emit = functionSection("emitResult", "captureForNativePresentation");
+    assert.match(emit, captureWiring);
+    assert.match(bootstrap, /CAPTURE_TIMEOUT_MS\s*=\s*(?:5000|5_000)\s*;/);
+    for (const capturePath of [functionSection("measureSvgDimensions", "captureKatex"),
+        functionSection("captureKatex", "cloneWithComputedStyles")]) {
+        assert.match(capturePath, /^\s*await awaitSharedCaptureReadiness\(document\.fonts\.ready, signal\);\s*$/m);
+    }
+    assert.doesNotMatch(bootstrap, /await\s+document\.fonts\.ready\b/);
+});
+
+test("capture wiring tolerates formatting but requires deadline, owner and pre-send guard", () => {
+    const reformatted = `const presentation=await captureWithinDeadline (
+      (signal)=>captureForNativePresentation(request . kind,config,result,signal),
+      controller . signal,CAPTURE_TIMEOUT_MS );
+      if(!isCurrent()) return ;
+      send ( { type : "result" } );`;
+    assert.match(reformatted, captureWiring);
+    for (const changed of [
+        reformatted.replace("CAPTURE_TIMEOUT_MS", "otherTimeout"),
+        reformatted.replace("controller . signal", "otherController.signal"),
+        reformatted.replace("if(!isCurrent()) return ;", ""),
+        reformatted.replace("if(!isCurrent()) return ;", "if(isCurrent()) return ;")
+    ]) assert.doesNotMatch(changed, captureWiring);
 });
 
 test("capture is bounded before raster allocation", () => {
@@ -33,7 +79,7 @@ test("responsive Mermaid info SVGs measure live layout instead of collapsing to 
 
     assert.match(bootstrap, /const staticWidth = parsePositiveDimension\(svg\.getAttribute\("width"\)\) \?\? viewBox\?\.width/);
     assert.match(bootstrap, /const staticHeight = parsePositiveDimension\(svg\.getAttribute\("height"\)\) \?\? viewBox\?\.height/);
-    assert.match(bootstrap, /await measureSvgDimensions\(svg\)/);
+    assert.match(bootstrap, /await measureSvgDimensions\(svg, signal\)/);
     assert.match(bootstrap, /document\.importNode\(svg, true\)/);
     assert.match(bootstrap, /wrapper\.style\.width = `\$\{MAX_CAPTURE_DIMENSION\}px`/);
     assert.match(bootstrap, /measured\.getBoundingClientRect\(\)/);
