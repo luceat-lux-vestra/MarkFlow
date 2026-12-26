@@ -37,6 +37,7 @@ import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.util.concurrency.AppExecutorUtil
 import com.intellij.ui.ColorUtil
+import com.intellij.util.ui.accessibility.ScreenReader
 import com.intellij.util.ui.update.Activatable
 import com.intellij.util.ui.update.UiNotifyConnector
 import org.jdom.Element
@@ -109,6 +110,12 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                 check(!project.isDisposed) { "owned FileEditor runtime evidence project is disposed" }
                 check(historyPhase == null || !expectJcef && historyPhase in setOf("seed", "verify")) {
                     "unexpected owned FileEditor history phase"
+                }
+                // Explicit research-only mode. The normal retained probe and its verifier are untouched.
+                if (System.getenv("MARKFLOW_SCREEN_READER_DIAGNOSTIC") == "1") {
+                    check(historyPhase == null) { "screen reader diagnostic requires a fresh IDE process" }
+                    runScreenReaderDiagnostic()
+                    return
                 }
                 if (historyPhase == "verify") {
                     case("history-process-restart") { verifyRestartedEditor() }
@@ -760,6 +767,273 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                     cases += CaseResult("probe-internal-failure", "INCOMPLETE", failureDetail(failure))
                 }
                 finish("INCOMPLETE")
+            }
+        }
+
+        /**
+         * Issue #736 observation only, in a fresh dedicated test IDE. Exercise the platform's
+         * actual ScreenReader state and the registered production FileEditor provider; do not
+         * force refreshes or use a fake renderer. A measured product failure is an observation,
+         * not a canonical probe PASS. Always preserve the separate arms and restore the state.
+         */
+        private fun runScreenReaderDiagnostic() {
+            val initiallyActive = onEdt { ScreenReader.isActive() }
+            check(!initiallyActive) { "diagnostic requires isolated IDE initially screen-reader inactive" }
+            val runtime = OptionalJcefProbeSupport.read()
+            check(runtime.classPresent == expectJcef && runtime.supported == expectJcef) {
+                "diagnostic runtime mode mismatch: classPresent=${runtime.classPresent} supported=${runtime.supported}"
+            }
+            val arms = listOf<Pair<String, (MutableMap<String, Any>) -> String>>(
+                "idle-transition-two-editors" to { ledger -> observeScreenReaderIdle(ledger) },
+                "pending-transition-two-editors" to { ledger ->
+                    if (expectJcef) observeScreenReaderPending(ledger)
+                    else "NOT_APPLICABLE: actual JCEF module absent; no renderer request expected"
+                },
+            )
+            try {
+                for ((id, arm) in arms) {
+                    val ledger = linkedMapOf<String, Any>()
+                    val result = try {
+                        CaseResult(id, "OBSERVED", arm(ledger))
+                    } catch (failure: Throwable) {
+                        CaseResult(id, "INCOMPLETE", failureDetail(failure) + " ledger=" + gson.toJson(ledger))
+                    } finally {
+                        cleanupOpenedFiles()
+                        cleanupDirectEditors()
+                        onEdt { ScreenReader.setActive(initiallyActive) }
+                    }
+                    cases += result
+                }
+            } finally {
+                cleanupOpenedFiles()
+                cleanupDirectEditors()
+                onEdt { ScreenReader.setActive(initiallyActive) }
+            }
+            val restored = onEdt { ScreenReader.isActive() == initiallyActive }
+            val ownersReleased = onEdt {
+                MarkFlowOwnedNativeFileEditor.liveEditorCountForDiagnostics == 0 &&
+                    MarkFlowOwnedNativeFileEditor.livePresentationOwnerCountForDiagnostics == 0
+            }
+            cases += CaseResult(
+                "diagnostic-cleanup",
+                if (restored && ownersReleased) "OBSERVED" else "INCOMPLETE",
+                "restored=$restored ownersReleased=$ownersReleased",
+            )
+            finish(if (cases.all { it.outcome == "OBSERVED" }) "DIAGNOSTIC_COMPLETE" else "DIAGNOSTIC_INCOMPLETE")
+        }
+
+        private fun accessibilityFixtureSource(): String = derivedSource().replace(
+            "Display math:",
+            "Ordinary **strong** text.\n\n| left | right |\n| --- | --- |\n| a | b |\n\nDisplay math:",
+        )
+
+        private fun accessibilityEditors(fixture: Fixture): Pair<MarkFlowOwnedNativeFileEditor, MarkFlowOwnedNativeFileEditor> = onEdt {
+            val primary = openFile(fixture.file).filterIsInstance<MarkFlowOwnedNativeFileEditor>().single()
+            val manager = project.getService(FileEditorManager::class.java)
+            manager.setSelectedEditor(fixture.file, MarkFlowOwnedNativeFileEditorProvider.EDITOR_TYPE_ID)
+            check(manager.getSelectedEditor(fixture.file) === primary)
+            val provider = FileEditorProviderManager.getInstance().getProviderList(project, fixture.file).single {
+                it.editorTypeId == MarkFlowOwnedNativeFileEditorProvider.EDITOR_TYPE_ID
+            }
+            val split = provider.createEditor(project, fixture.file)
+            check(split is MarkFlowOwnedNativeFileEditor)
+            directEditors += provider to split
+            check(primary.editor !== split.editor && primary.editor.document === fixture.document &&
+                split.editor.document === fixture.document)
+            listOf(primary, split).forEachIndexed { index, owned ->
+                owned.editor.selectionModel.removeSelection()
+                owned.editor.caretModel.moveToOffset(fixture.document.text.indexOf("Tail caret.") + 2 + index)
+            }
+            primary to split
+        }
+
+        private fun accessibilitySnapshot(
+            fixture: Fixture,
+            pair: Pair<MarkFlowOwnedNativeFileEditor, MarkFlowOwnedNativeFileEditor>,
+            expectedSource: String,
+            expectedStamp: Long,
+            active: Boolean,
+        ): List<ScreenReaderObservation> = onEdt {
+            check(ScreenReader.isActive() == active) { "platform screen reader state changed unexpectedly" }
+            check(fixture.document.text == expectedSource && fixture.document.modificationStamp == expectedStamp) {
+                "diagnostic observation changed authoritative source/stamp"
+            }
+            listOf(pair.first, pair.second).map { owned ->
+                val controller = requireNotNull(NativeMarkFlowProductionLifecycle.ownedController(owned.editor))
+                val ordinary = controller.evidenceSnapshot()
+                val table = controller.tableEvidenceSnapshot()
+                val derived = requireNotNull(controller.derivedEvidenceSnapshot())
+                val identity = requireNotNull(ordinary.planIdentity)
+                check(identity.source == expectedSource &&
+                    identity.modificationStamp == expectedStamp &&
+                    ordinary.planStatus == ProjectionPlanStatus.READY &&
+                    table.planIdentity == ordinary.planIdentity && derived.planIdentity == ordinary.planIdentity)
+                check(ordinary.headingModels > 0 && table.tableModels == 1 && derived.derivedFragments == 2) {
+                    "diagnostic fixture was not recognized by all projection owners"
+                }
+                ScreenReaderObservation(
+                    owned.editor.caretModel.offset,
+                    ordinary.collapsedFolds,
+                    ordinary.headingInlays,
+                    ordinary.headingFullyConcealed,
+                    table.ownedInlays,
+                    table.ownedFolds,
+                    derived.pendingRequests,
+                    derived.decodedArtifacts,
+                    derived.ownedInlays,
+                    derived.ownedFolds,
+                    derived.collapsedFolds,
+                    derived.ownedErrorInlays,
+                    derived.renderRequests,
+                    derived.staleResultsRejected,
+                    derived.rendererFailures,
+                )
+            }
+        }
+
+        private fun awaitAccessibilityObservation(
+            sample: () -> List<ScreenReaderObservation>,
+            seconds: Long,
+            complete: (List<ScreenReaderObservation>) -> Boolean,
+        ): List<ScreenReaderObservation> {
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(seconds)
+            var result = sample()
+            while (!complete(result) && System.nanoTime() < deadline) {
+                Thread.sleep(100)
+                result = sample()
+            }
+            return result
+        }
+
+        private fun richPair(values: List<ScreenReaderObservation>): Boolean = values.all {
+            it.headingInlays > 0 && it.headingConcealed > 0 && it.tableInlays == 1 && it.tableFolds > 0 &&
+                it.pending == 0 && if (expectJcef) {
+                    it.decoded == 2 && it.derivedInlays == 2 && it.derivedFolds == 2 &&
+                        it.derivedCollapsed == 2
+                } else {
+                    it.requests == 0L && it.decoded == 0 && it.derivedInlays == 0 && it.derivedFolds == 0
+                }
+        }
+
+        private fun fallbackPair(values: List<ScreenReaderObservation>): Boolean = values.all {
+            it.ordinaryCollapsed == 0 && it.headingInlays == 0 && it.headingConcealed == 0 &&
+                it.tableInlays == 0 && it.tableFolds == 0 && it.pending == 0 &&
+                it.derivedInlays == 0 && it.derivedFolds == 0 && it.derivedCollapsed == 0 && it.errorInlays == 0
+        }
+
+        private fun observeScreenReaderIdle(ledger: MutableMap<String, Any>): String {
+            val source = accessibilityFixtureSource()
+            val fixture = createFixture("screen-reader-idle.md", source)
+            val pair = accessibilityEditors(fixture)
+            val stamp = onEdt { fixture.document.modificationStamp }
+            try {
+                val before = awaitAccessibilityObservation(
+                    { accessibilitySnapshot(fixture, pair, source, stamp, false) }, 180, ::richPair,
+                )
+                ledger["initialRich"] = before
+                check(richPair(before) && (!expectJcef || before.all { it.rendererFailures == 0L })) {
+                    "idle initial rich control failed: $before"
+                }
+                val carets = before.map { it.caret }
+                onEdt { ScreenReader.setActive(true) }
+                val on = awaitAccessibilityObservation(
+                    { accessibilitySnapshot(fixture, pair, source, stamp, true) }, 10, ::fallbackPair,
+                )
+                ledger["idleOn"] = on
+                check(on.map { it.caret } == carets) { "idle ON measurement moved caret" }
+                onEdt { ScreenReader.setActive(false) }
+                val off = awaitAccessibilityObservation(
+                    { accessibilitySnapshot(fixture, pair, source, stamp, false) }, 180, ::richPair,
+                )
+                ledger["idleOff"] = off
+                check(off.map { it.caret } == carets) { "idle OFF measurement moved caret" }
+
+                // Only after both idle transition observations. A caret/edit event must not
+                // conceal that an earlier idle transition did not reconcile presentation.
+                onEdt { ScreenReader.setActive(true) }
+                val keyboard = runCatching { onEdt {
+                    val editor = pair.first.editor
+                    val offset = source.indexOf("Tail caret.") + 2
+                    editor.selectionModel.removeSelection()
+                    editor.caretModel.moveToOffset(offset)
+                    EditorActionManager.getInstance().getActionHandler(IdeActions.ACTION_EDITOR_MOVE_CARET_RIGHT_WITH_SELECTION)
+                        .execute(editor, null, DataContext.EMPTY_CONTEXT)
+                    val selected = editor.selectionModel.selectionStart == offset &&
+                        editor.selectionModel.selectionEnd == offset + 1
+                    if (selected) {
+                        TypedAction.getInstance().actionPerformed(editor, 'Z', DataContext.EMPTY_CONTEXT)
+                    }
+                    val edited = selected && fixture.document.text == source.replaceRange(offset, offset + 1, "Z") &&
+                        pair.second.editor.document.text == fixture.document.text
+                    if (edited) {
+                        val undo = UndoManager.getInstance(project)
+                        if (undo.isUndoAvailable(pair.first)) undo.undo(pair.first)
+                    }
+                    "selection=$selected edit=$edited undoRestored=${fixture.document.text == source}"
+                } }.getOrElse { "keyboardIncomplete=${failureDetail(it)}" }
+                return "idleOnFallback=${fallbackPair(on)} idleOffRich=${richPair(off)} " +
+                    "idleRecovery=${fallbackPair(on) && richPair(off)} $keyboard " +
+                    "before=${gson.toJson(before)} on=${gson.toJson(on)} off=${gson.toJson(off)}"
+            } finally {
+                closeFile(fixture.file)
+                cleanupDirectEditors()
+            }
+        }
+
+        private fun observeScreenReaderPending(ledger: MutableMap<String, Any>): String {
+            val source = accessibilityFixtureSource()
+            val fixture = createFixture("screen-reader-pending.md", source)
+            // The provider and both production presentation owners run in a single EDT turn;
+            // queued renderer callbacks cannot satisfy the test before the transition.
+            val observation = onEdt {
+                check(!ScreenReader.isActive())
+                val editors = accessibilityEditors(fixture)
+                val sourceStamp = fixture.document.modificationStamp
+                val initial = accessibilitySnapshot(fixture, editors, source, sourceStamp, false)
+                ledger["initialPending"] = initial
+                check(initial.all { it.pending > 0 && it.requests > 0 }) {
+                    "pending discriminator was not reached in both live editors: $initial"
+                }
+                ScreenReader.setActive(true)
+                val afterOn = accessibilitySnapshot(fixture, editors, source, sourceStamp, true)
+                ledger["immediateOn"] = afterOn
+                PendingAccessibilityObservation(editors, sourceStamp, initial, afterOn)
+            }
+            val pair = observation.editors
+            val stamp = observation.stamp
+            val before = observation.before
+            try {
+                val sample = { accessibilitySnapshot(fixture, pair, source, stamp, true) }
+                val settled = awaitAccessibilityObservation(sample, 180) { values -> values.all { it.pending == 0 } }
+                ledger["settled"] = settled
+                check(settled.all { it.pending == 0 }) { "pending renderer work did not settle: $settled" }
+                // PNG decode/EDT delivery may outlive removal of the pending request. Retain
+                // a bounded post-settlement observation of any newly installed presentation.
+                var lateRich = (observation.immediateOn + settled).any { it.derivedInlays > 0 || it.derivedCollapsed > 0 }
+                var last = settled
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                while (System.nanoTime() < deadline) {
+                    Thread.sleep(100)
+                    last = sample()
+                    ledger["postSettle"] = last
+                    lateRich = lateRich || last.any { it.derivedInlays > 0 || it.derivedCollapsed > 0 }
+                }
+                val carets = before.map { it.caret }
+                check(last.map { it.caret } == carets) { "pending ON measurement moved caret" }
+                val onFallback = fallbackPair(last) && !lateRich
+                onEdt { ScreenReader.setActive(false) }
+                val off = awaitAccessibilityObservation(
+                    { accessibilitySnapshot(fixture, pair, source, stamp, false) }, 180, ::richPair,
+                )
+                ledger["pendingOff"] = off
+                check(off.map { it.caret } == carets) { "pending OFF measurement moved caret" }
+                return "pendingOnFallback=$onFallback lateRichObserved=$lateRich " +
+                    "pendingOffRich=${richPair(off)} pendingRecovery=${onFallback && richPair(off)} " +
+                    "before=${gson.toJson(before)} immediateOn=${gson.toJson(observation.immediateOn)} " +
+                    "settled=${gson.toJson(settled)} after=${gson.toJson(last)} off=${gson.toJson(off)}"
+            } finally {
+                closeFile(fixture.file)
+                cleanupDirectEditors()
             }
         }
 
@@ -2035,6 +2309,31 @@ A *rich* paragraph.
             return if (message.isNullOrBlank()) failure.javaClass.name else "${failure.javaClass.name}: $message"
         }
     }
+
+    private data class PendingAccessibilityObservation(
+        val editors: Pair<MarkFlowOwnedNativeFileEditor, MarkFlowOwnedNativeFileEditor>,
+        val stamp: Long,
+        val before: List<ScreenReaderObservation>,
+        val immediateOn: List<ScreenReaderObservation>,
+    )
+
+    private data class ScreenReaderObservation(
+        val caret: Int,
+        val ordinaryCollapsed: Int,
+        val headingInlays: Int,
+        val headingConcealed: Int,
+        val tableInlays: Int,
+        val tableFolds: Int,
+        val pending: Int,
+        val decoded: Int,
+        val derivedInlays: Int,
+        val derivedFolds: Int,
+        val derivedCollapsed: Int,
+        val errorInlays: Int,
+        val requests: Long,
+        val staleRejected: Long,
+        val rendererFailures: Long,
+    )
 
     private data class Fixture(
         val path: Path,

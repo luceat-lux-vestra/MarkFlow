@@ -1,0 +1,128 @@
+# One bounded research-only baseline run. Never merge this workflow or diagnostic producer.
+name: Research 736 screen reader baseline
+on:
+  push:
+    branches: [research/736-screen-reader-baseline]
+permissions:
+  contents: read
+  actions: read
+cache-mode: read
+jobs:
+  java-lts:
+    uses: $/.github/workflows/java-lts.yml
+    permissions: {}
+  package:
+    needs: java-lts
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 15
+    env:
+      JAVA_LTS_MAJOR: ${{ needs.java-lts.outputs.major }}
+      MARKFLOW_EXPECTED_CANONICAL_PLATFORM: '2026.3'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        with:
+          distribution: zulu
+          java-version: ${{ needs.java-lts.outputs.major }}
+          check-latest: true
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb
+        with:
+          cache-read-only: true
+      - name: Build one exact research package
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          [[ "$(git show -s --format=%P HEAD)" == 7d62767ebbab04aa9b884881cd3f4779066f6bd7 ]]
+          test "$(python3 .github/scripts/runtime-package.py platform)" = 2026.3
+          ./gradlew buildPlugin
+          python3 .github/scripts/runtime-package.py produce --source "$GITHUB_SHA" --platform 2026.3
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: research-736-exact-package
+          path: build/runtime-package
+          if-no-files-found: error
+  observe:
+    needs: [java-lts, package]
+    runs-on: ubuntu-26.04-arm
+    # Maximum measured observation window is 735s; separate startup/cleanup allowance.
+    timeout-minutes: 24
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mode: jcef-enabled
+            task: runIdeForOwnedNativeFileEditorRuntimeProbe
+            evidence: evidence-jcef.json
+            expect: 'true'
+          - mode: jcef-plugin-absent
+            task: runIdeForOwnedNativeFileEditorRuntimeNoJcefProbe
+            evidence: evidence-no-jcef.json
+            expect: 'false'
+    env:
+      JAVA_LTS_MAJOR: ${{ needs.java-lts.outputs.major }}
+      MARKFLOW_SCREEN_READER_DIAGNOSTIC: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        with:
+          distribution: zulu
+          java-version: ${{ needs.java-lts.outputs.major }}
+          check-latest: true
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb
+        with:
+          cache-read-only: true
+      - name: Install existing pinned probe runtime dependency
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libegl1
+          ldconfig -p | grep -F libEGL.so.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: research-736-exact-package
+          path: build/runtime-package
+      - name: Consume exact package
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          python3 .github/scripts/runtime-package.py consume --consumer native --source "$GITHUB_SHA" --platform 2026.3
+      - name: Observe independent fresh IDE
+        shell: bash
+        env:
+          TASK: ${{ matrix.task }}
+          EVIDENCE: ${{ matrix.evidence }}
+          EXPECT_JCEF: ${{ matrix.expect }}
+        run: |
+          set -euo pipefail
+          test -z "${MARKFLOW_OWNED_HISTORY_PHASE:-}"
+          timeout --signal=TERM --kill-after=15s 18m xvfb-run -a -s '-screen 0 1920x1080x24' ./gradlew --no-daemon "$TASK" -PplatformVersion=2026.3 --stacktrace
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          p = Path('build/owned-native-file-editor-runtime') / os.environ['EVIDENCE']
+          r = json.loads(p.read_text())
+          print(json.dumps(r, indent=2))
+          assert r['ideBuild'] == 'IU-263.7307.200'
+          assert r['selectedShell'] == 'MARKFLOW_OWNED_NATIVE_FILE_EDITOR_PRODUCTION'
+          assert r['expectJcef'] == (os.environ['EXPECT_JCEF'] == 'true')
+          assert r['verdict'] == 'DIAGNOSTIC_COMPLETE'
+          assert [c['id'] for c in r['cases']] == [
+              'idle-transition-two-editors', 'pending-transition-two-editors', 'diagnostic-cleanup']
+          assert all(c['outcome'] == 'OBSERVED' for c in r['cases'])
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: research-736-${{ matrix.mode }}
+          path: |
+            build/runtime-package/manifest.json
+            build/runtime-package/installed-manifest.txt
+            build/owned-native-file-editor-runtime/
+            .intellijPlatform/sandbox/**/idea.log
+          if-no-files-found: warn
