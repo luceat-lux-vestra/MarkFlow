@@ -242,6 +242,17 @@ def validate(workflow, helper):
         "'resolvedControls=4', 'literalControls=6', 'literalCodeContexts=true', 'hostReferenceAuthority=true', 'activeReveal=true',",
         "'independentSplit=true', 'editorSchemes=light,dark', 'definitionAddRemove=true', 'undoRedo=true',",
         "'automaticRefresh=true', 'saveReopen=true', 'sourceStable=true',",
+        'if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e \'"empty-ragged-table-editor-lifecycle"\' "$SOURCE_SHA" -- "$probe_source_path"; then',
+        'fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires empty-ragged-table-editor-lifecycle evidence; the historical producer is missing that case or could not be inspected"',
+        "    'empty-ragged-table-editor-lifecycle',\n",
+        "tables = str(by_id['empty-ragged-table-editor-lifecycle'].get('detail', ''))",
+        "table_tokens = set(tables.split())",
+        "if not all(marker in table_tokens for marker in (",
+        "'tableRows=5', 'tableColumns=3', 'alignment=true', 'explicitEmptyAnchors=true', 'virtualPadding=true', 'overflowIgnored=true',",
+        "'unrelatedMarkdown=true', 'parserReferencePreserved=true', 'activeReveal=true', 'halfOpenEnd=true', 'independentEditors=true',",
+        "'realWideNarrowViewport=true', 'editorSchemes=light,dark', 'gridPaint=true', 'editUndoRedo=true', 'automaticRefresh=true',",
+        "'tableSaveReopen=true', 'tableSourceStable=true',",
+        "raise SystemExit(f'owned FileEditor empty/ragged table evidence incomplete: {tables}')",
         'if set(by_id) != required:',
         'history = str(by_id[\'history-state-reopen\'].get(\'detail\', \'\'))',
         "'platformHistoryXml=true', 'caretSelectionRestored=true', 'persistedScroll=true', 'sourceStable=true',",
@@ -395,12 +406,47 @@ def validate_restart_evidence(helper):
     print('Cold-restart evidence: strict PASS plus 15 rejecting controls PASS')
 
 
+def validate_table_evidence(helper):
+    # Execute the actual isolated marker validator, including the rejection branch, rather than
+    # testing a parallel reconstruction of its conditions.
+    start = "tables = str(by_id['empty-ragged-table-editor-lifecycle'].get('detail', ''))"
+    end = "history = str(by_id['history-state-reopen'].get('detail', ''))"
+    code = compile(start + helper.split(start, 1)[1].split(end, 1)[0], 'owned-table-evidence', 'exec')
+    markers = (
+        'tableRows=5', 'tableColumns=3', 'alignment=true', 'explicitEmptyAnchors=true', 'virtualPadding=true', 'overflowIgnored=true',
+        'unrelatedMarkdown=true', 'parserReferencePreserved=true', 'activeReveal=true', 'halfOpenEnd=true', 'independentEditors=true',
+        'realWideNarrowViewport=true', 'editorSchemes=light,dark', 'gridPaint=true', 'editUndoRedo=true', 'automaticRefresh=true',
+        'tableSaveReopen=true', 'tableSourceStable=true',
+    )
+
+    def accepts(detail):
+        try:
+            exec(code, {'by_id': {'empty-ragged-table-editor-lifecycle': {'detail': detail}}})
+            return True
+        except SystemExit:
+            return False
+
+    require(accepts(' '.join(markers)), 'complete table proof rejected')
+    rejected = 0
+    for index, marker in enumerate(markers):
+        for bad in (None, 'prefix' + marker, marker + 'suffix'):
+            tokens = list(markers)
+            if bad is None:
+                tokens.pop(index)
+            else:
+                tokens[index] = bad
+            require(not accepts(' '.join(tokens)), f'corrupt table proof accepted: {marker}: {bad}')
+            rejected += 1
+    print(f'Owned empty/ragged table evidence: strict PASS plus {rejected} rejecting controls PASS')
+
+
 def main():
     workflow, helper = (Path(p).read_text() for p in sys.argv[1:])
 
     validate(workflow, helper)
     validate_restart_seed_observation(helper)
     validate_restart_evidence(helper)
+    validate_table_evidence(helper)
 
     mutations = [
         (workflow.replace("  NATIVE_FLOOR_PLATFORM: '2026.3'", "  NATIVE_FLOOR_PLATFORM: '2026.2.3'", 1), helper),
@@ -416,6 +462,11 @@ def main():
         (workflow, helper.replace("    'reference-link-resolution-editor-lifecycle',\n", '', 1)),
         (workflow, helper.replace("'literalControls=6'", "'literalControls=0'", 1)),
         (workflow, helper.replace("reference_tokens = set(references.split())", "reference_tokens = references", 1)),
+        (workflow, helper.replace('grep -Fq -e \'"empty-ragged-table-editor-lifecycle"\'', 'grep -Fq -e \'"other-case"\'', 1)),
+        (workflow, helper.replace("    'empty-ragged-table-editor-lifecycle',\n", '', 1)),
+        (workflow, helper.replace("'tableRows=5'", "'tableRows=0'", 1)),
+        (workflow, helper.replace("table_tokens = set(tables.split())", "table_tokens = tables", 1)),
+        (workflow, helper.replace("raise SystemExit(f'owned FileEditor empty/ragged table evidence incomplete: {tables}')", "pass", 1)),
         (workflow.replace("navigation_tokens = set(navigation.split())", "navigation_tokens = navigation", 1), helper),
         (workflow, helper.replace("'automaticRefresh=true', 'saveReopen=true', 'sourceStable=true',", "'sourceStable=true',", 1)),
         (workflow, helper.replace("'outOfRangeCaretSelectionClamped=true', 'outOfRangeScrollClamped=true',", "'outOfRangeCaretSelectionClamped=true',", 1)),

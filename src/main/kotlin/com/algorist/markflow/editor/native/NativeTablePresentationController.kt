@@ -14,6 +14,7 @@ import com.intellij.openapi.editor.event.VisibleAreaEvent
 import com.intellij.openapi.editor.event.VisibleAreaListener
 import com.intellij.openapi.editor.markup.TextAttributes
 import com.intellij.util.ui.accessibility.ScreenReader
+import org.intellij.markdown.flavours.gfm.table.GitHubTableMarkerProvider
 import java.awt.Color
 import java.awt.Font
 import java.awt.FontMetrics
@@ -58,9 +59,11 @@ internal data class NativeTableTextRun(
 )
 
 internal data class NativeTableCellModel(
-    val sourceRange: ProjectionRange,
+    val sourceRange: ProjectionRange?,
     val sourceText: String,
     val displayRuns: List<NativeTableTextRun>,
+    /** Explicit empty syntax has an anchor; a GFM padding cell has neither anchor nor range. */
+    val sourceAnchorOffset: Int? = sourceRange?.startOffset,
 ) {
     val displayText: String by lazy {
         if (displayRuns.size == 1) displayRuns.single().text else displayRuns.joinToString(separator = "") { it.text }
@@ -82,6 +85,11 @@ internal data class NativeTableModel(
     val firstContentOffset: Int
         get() = rows.firstOrNull()?.firstContentOffset ?: sourceRange.startOffset
 }
+
+// Defensive limit on both the logical model and the per-paint grid work, rather than source
+// characters. A wide sparse GFM table can otherwise multiply a small source into huge padding.
+// This is a source-fallback resource limit, not a measured EDT latency target.
+internal const val MAX_NATIVE_TABLE_GRID_CELLS = 16_384
 
 /**
  * Derives a table model only from parser-proven GFM TABLE/HEADER/ROW/CELL ranges.
@@ -109,43 +117,96 @@ internal object NativeTableProjectionPlanner {
             .asSequence()
             .filter { it.kind == NativeProjectionKind.TABLE }
             .mapNotNull { table ->
-                val tableRows = rows
-                    .asSequence()
-                    .filter { row ->
-                        row.sourceRange.startOffset >= table.sourceRange.startOffset &&
-                            row.sourceRange.endOffset <= table.sourceRange.endOffset
-                    }
-                    .sortedBy { it.sourceRange.startOffset }
-                    .mapNotNull { row -> row.toTableRow(source, inlineProjections) }
-                    .toList()
-                if (tableRows.isEmpty()) {
-                    null
-                } else {
-                    val columnCount = tableRows.first().cells.size
-                    val separatorRange = table.syntaxRanges.singleOrNull() ?: return@mapNotNull null
-                    val alignments = tableAlignmentsFor(source, separatorRange, columnCount)
-                        ?: return@mapNotNull null
-                    NativeTableModel(table.sourceRange, tableRows, alignments)
+                val metadata = table.tableMetadata as? NativeTableProjectionMetadata.Table ?: return@mapNotNull null
+                val separatorRange = table.syntaxRanges.singleOrNull() ?: return@mapNotNull null
+                if (!table.sourceRange.isInside(source) || !separatorRange.isInside(table.sourceRange)) {
+                    return@mapNotNull null
                 }
+                val alignments = tableAlignmentsFor(source, separatorRange) ?: return@mapNotNull null
+                val tableRows = rows
+                    .filter { row -> row.sourceRange.isInside(table.sourceRange) }
+                    .sortedBy { it.sourceRange.startOffset }
+                // A skipped or ambiguous row would conceal source without representing its cells.
+                // Never install part of the table model over the complete table source range.
+                if (tableRows.map(NativeProjection::sourceRange) != metadata.rowRanges ||
+                    tableRows.firstOrNull()?.kind != NativeProjectionKind.TABLE_HEADER ||
+                    tableRows.drop(1).any { it.kind != NativeProjectionKind.TABLE_ROW } ||
+                    tableRows.first().sourceRange.endOffset > separatorRange.startOffset ||
+                    tableRows.drop(1).any { it.sourceRange.startOffset < separatorRange.endOffset } ||
+                    tableRows.zipWithNext().any { (previous, next) ->
+                        previous.sourceRange.endOffset > next.sourceRange.startOffset
+                    }
+                ) {
+                    return@mapNotNull null
+                }
+                if (!fitsGridBudget(tableRows.size, alignments.size)) return@mapNotNull null
+                val rowModels = tableRows.map { row ->
+                    row.toTableRow(source, inlineProjections, alignments.size) ?: return@mapNotNull null
+                }
+                NativeTableModel(table.sourceRange, rowModels, alignments)
             }
             .toList()
     }
 
+    internal fun fitsGridBudget(rows: Int, columns: Int): Boolean =
+        rows > 0 && columns > 0 && rows.toLong() * columns.toLong() <= MAX_NATIVE_TABLE_GRID_CELLS
+
     private fun NativeProjection.toTableRow(
         source: String,
         inlineProjections: List<NativeProjection>,
+        columnCount: Int,
     ): NativeTableRowModel? {
-        if (contentRanges.isEmpty()) return null
-        val cells = contentRanges.map { range ->
-            tableCellFor(source, range, inlineProjections) ?: return null
+        val metadata = tableMetadata as? NativeTableProjectionMetadata.Row ?: return null
+        val cellsByOrdinal = metadata.cells
+        val header = kind == NativeProjectionKind.TABLE_HEADER
+        if (cellsByOrdinal.mapNotNull(NativeTableCellSlot::sourceRange) != contentRanges ||
+            (header && cellsByOrdinal.size != columnCount) || cellsByOrdinal.size > columnCount ||
+            cellsByOrdinal.zipWithNext().any { (previous, next) ->
+                val previousEnd = previous.sourceRange?.endOffset ?: previous.sourceAnchorOffset
+                previousEnd >= next.sourceAnchorOffset
+            }
+        ) {
+            return null
         }
+        val cells = cellsByOrdinal.map { slot ->
+            if (!sourceRange.contains(slot.sourceAnchorOffset)) return null
+            val range = slot.sourceRange
+            if (range != null) {
+                if (range.startOffset != slot.sourceAnchorOffset || !range.isInside(sourceRange)) return null
+                tableCellFor(source, range, inlineProjections) ?: return null
+            } else {
+                // Only a real empty cell between adjacent pipes gets a source caret anchor.
+                val anchor = slot.sourceAnchorOffset
+                if (anchor <= sourceRange.startOffset || anchor >= source.length ||
+                    source[anchor - 1] != '|' || source[anchor] != '|'
+                ) {
+                    return null
+                }
+                NativeTableCellModel(null, "", emptyList(), anchor)
+            }
+        }
+        // Pinned GFM parser already discards overflow cells. A short body row is padded to the
+        // header/separator width, with virtual empty cells that own no source bytes or caret anchor.
+        val paddedCells = if (cells.size == columnCount) cells else PaddedTableCells(cells, columnCount)
         return NativeTableRowModel(
-            header = kind == NativeProjectionKind.TABLE_HEADER,
-            cells = cells,
+            header = header,
+            cells = paddedCells,
             sourceRange = sourceRange,
-            firstContentOffset = contentRanges.first().startOffset,
+            firstContentOffset = cellsByOrdinal.firstOrNull()?.sourceAnchorOffset ?: sourceRange.startOffset,
         )
     }
+
+    private class PaddedTableCells(
+        private val explicitCells: List<NativeTableCellModel>,
+        override val size: Int,
+    ) : AbstractList<NativeTableCellModel>() {
+        override fun get(index: Int): NativeTableCellModel {
+            if (index !in 0 until size) throw IndexOutOfBoundsException("table cell index $index for size $size")
+            return if (index < explicitCells.size) explicitCells[index] else PADDING_CELL
+        }
+    }
+
+    private val PADDING_CELL = NativeTableCellModel(null, "", emptyList())
 
     private fun tableCellFor(
         source: String,
@@ -284,10 +345,12 @@ internal object NativeTableProjectionPlanner {
     private fun tableAlignmentsFor(
         source: String,
         separatorRange: ProjectionRange,
-        columnCount: Int,
     ): List<NativeTableAlignment>? {
-        if (!separatorRange.isInside(source) || columnCount <= 0) return null
+        if (!separatorRange.isInside(source)) return null
         val separator = source.substring(separatorRange.startOffset, separatorRange.endOffset)
+        // Validate against the pinned parser's own delimiter grammar, not a second regex.
+        val expectedColumns = GitHubTableMarkerProvider.countSecondLineCells(separator)
+        if (expectedColumns <= 0) return null
         val cells = separator.split('|')
         val alignments = buildList {
             cells.forEachIndexed { index, cell ->
@@ -303,7 +366,7 @@ internal object NativeTableProjectionPlanner {
                 }
             }
         }
-        return alignments.takeIf { it.size == columnCount }
+        return alignments.takeIf { it.size == expectedColumns }
     }
 
     private fun ProjectionRange.isInside(other: ProjectionRange): Boolean =
@@ -656,6 +719,10 @@ internal class NativeTableInlayRenderer(
             row.cells.forEachIndexed { index, cell ->
                 val width = columnWidths[index]
                 g2.drawRect(x, y, width, rowHeight)
+                if (cell.displayRuns.isEmpty()) {
+                    x += width
+                    return@forEachIndexed
+                }
                 val baseFont = if (row.header) boldFont else normalFont
                 val cellMetrics = if (row.header) boldMetrics else metrics
                 val baseline = y + max(cellMetrics.ascent + chrome.baselineInset, (rowHeight + cellMetrics.ascent - cellMetrics.descent) / 2)
@@ -714,6 +781,8 @@ internal class NativeTableInlayRenderer(
         val preferred = MutableList(columns) { chrome.minimumColumnWidth }
         model.rows.forEach { row ->
             row.cells.forEachIndexed { index, cell ->
+                // Empty cells need only the already-initialized minimum width.
+                if (cell.displayRuns.isEmpty()) return@forEachIndexed
                 val baseFont = if (row.header) boldFont else normalFont
                 val desired = runsWidth(cell.displayRuns, baseFont) + chrome.cellPadding * 2
                 preferred[index] = max(preferred[index], min(chrome.maximumColumnWidth, desired))
