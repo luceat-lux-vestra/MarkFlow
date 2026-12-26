@@ -1,4 +1,5 @@
 import "katex/dist/katex.min.css";
+import {boundedDimensions, MAX_CAPTURE_DIMENSION} from "../app/derived-renderer-capture-dimensions";
 import {createBrowserDerivedRendererService} from "../app/browser-derived-renderer-backends";
 import type {DerivedRenderResult, DerivedRendererKind} from "../app/derived-renderer-service";
 import {awaitSharedCaptureReadiness, captureWithinDeadline, throwIfCaptureAborted} from "../app/derived-renderer-capture-deadline";
@@ -8,8 +9,6 @@ const activeControllers = new Map<string, AbortController>();
 
 const MAX_ACTIVE_RENDER_REQUESTS = 64;
 const CAPTURE_TIMEOUT_MS = 5_000;
-const MAX_CAPTURE_DIMENSION = 4096;
-const MAX_CAPTURE_PIXELS = 8 * 1024 * 1024;
 
 type HostWindow = Window & {
     __markflowDerivedRendererHostReady?: () => void;
@@ -343,21 +342,6 @@ const safeHexColor = (value: unknown): string | null =>
     typeof value === "string" && /^(?:#[0-9a-fA-F]{3}|#[0-9a-fA-F]{6}|#[0-9a-fA-F]{8})$/.test(value)
         ? value
         : null;
-
-const boundedDimensions = (rawWidth: number, rawHeight: number): {width: number; height: number} => {
-    let width = Math.max(1, rawWidth);
-    let height = Math.max(1, rawHeight);
-    const dimensionScale = Math.min(1, MAX_CAPTURE_DIMENSION / width, MAX_CAPTURE_DIMENSION / height);
-    width *= dimensionScale;
-    height *= dimensionScale;
-    const pixelScale = Math.min(1, Math.sqrt(MAX_CAPTURE_PIXELS / (width * height)));
-    width *= pixelScale;
-    height *= pixelScale;
-    return {
-        width: Math.max(1, Math.ceil(width)),
-        height: Math.max(1, Math.ceil(height))
-    };
-};
 
 const decodeWireRequest = (encoded: string): WireRequest => {
     const bytes = Uint8Array.from(atob(encoded), (value) => value.charCodeAt(0));

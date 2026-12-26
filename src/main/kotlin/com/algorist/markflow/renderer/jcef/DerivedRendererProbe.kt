@@ -12,6 +12,7 @@ import com.google.gson.GsonBuilder
 import com.intellij.openapi.application.ApplicationInfo
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.util.concurrency.AppExecutorUtil
+import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
@@ -218,6 +219,41 @@ internal object DerivedRendererProbe {
                     check(result.content?.contains("<svg") == true)
                     checkPresentationArtifact(result)
                 },
+                next = ::runMermaidRasterBudget,
+            )
+        }
+
+        private fun runMermaidRasterBudget() {
+            runRenderCase(
+                id = "mermaid-raster-pixel-budget",
+                request = request(
+                    id = "mermaid-raster-pixel-budget",
+                    kind = DerivedRendererKind.MERMAID,
+                    // XYChart's real renderer fixes its viewBox to these supported
+                    // chart dimensions, independent of fonts and viewport size.
+                    source = """
+                        ---
+                        config:
+                          xyChart:
+                            width: 4096
+                            height: 4096
+                        ---
+                        xychart-beta
+                            title "Raster budget"
+                            x-axis [A, B]
+                            y-axis "Units" 0 --> 10
+                            bar [3, 7]
+                    """.trimIndent(),
+                    configJson = MERMAID_CONFIG,
+                ),
+                verify = { result ->
+                    check(result.status == "success" && result.mediaType == "image/svg+xml")
+                    val svg = requireNotNull(result.content)
+                    check(Regex("""\bviewBox=["']0\s+0\s+4096\s+4096["']""").containsMatchIn(svg)) {
+                        "Mermaid boundary fixture did not produce its intended square viewBox"
+                    }
+                    checkRasterBudgetArtifact(result, exactSquare = true)
+                },
                 next = ::runMermaidMathLiteralFallback,
             )
         }
@@ -314,6 +350,30 @@ internal object DerivedRendererProbe {
                     check(result.mediaType == "text/html")
                     check(result.content?.contains("katex-display") == true)
                     checkPresentationArtifact(result)
+                },
+                next = ::runKatexRasterBudget,
+            )
+        }
+
+        private fun runKatexRasterBudget() {
+            runRenderCase(
+                id = "katex-raster-pixel-budget",
+                request = request(
+                    id = "katex-raster-pixel-budget",
+                    kind = DerivedRendererKind.KATEX,
+                    // The pinned KaTeX renderer emits a 256em square rule. At
+                    // the retained 16px base font this hits the raster area cap.
+                    source = "\\rule{256em}{256em}",
+                    configJson = KATEX_DISPLAY_CONFIG,
+                ),
+                verify = { result ->
+                    check(result.status == "success" && result.mediaType == "text/html")
+                    val html = requireNotNull(result.content)
+                    check(!html.contains("katex-error") && html.contains("border-right-width:256em") &&
+                        html.contains("border-top-width:256em")) {
+                        "KaTeX boundary fixture did not produce the intended valid rule"
+                    }
+                    checkRasterBudgetArtifact(result, exactSquare = false)
                 },
                 next = ::runKatexFailure,
             )
@@ -442,6 +502,30 @@ internal object DerivedRendererProbe {
             check(bytes.size >= PNG_SIGNATURE.size)
             check(PNG_SIGNATURE.indices.all { index -> bytes[index] == PNG_SIGNATURE[index] }) {
                 "native presentation artifact is not PNG"
+            }
+        }
+
+        private fun checkRasterBudgetArtifact(result: DerivedRendererRuntimeResult, exactSquare: Boolean) {
+            checkPresentationArtifact(result)
+            val artifact = requireNotNull(result.presentationArtifact)
+            val width = artifact.width
+            val height = artifact.height
+            val area = width.toLong() * height.toLong()
+            // These independent public host limits must remain unchanged. A
+            // boundary test that passed on a small ordinary capture is invalid.
+            check(width in 1..4096 && height in 1..4096 && area in (8388608L - 8192L)..8388608L) {
+                "renderer boundary artifact did not fit near the integer pixel cap: ${width}x$height"
+            }
+            if (exactSquare) {
+                check(width == 2896 && height == 2896) { "square capture did not round inward" }
+            }
+            val bytes = Base64.getDecoder().decode(artifact.contentBase64)
+            // PNG IHDR independently states the actual integer raster size;
+            // don't accept a result merely because its wire metadata fits.
+            check(bytes.size >= 24 && bytes.copyOfRange(12, 16).contentEquals(byteArrayOf(73, 72, 68, 82)))
+            val header = ByteBuffer.wrap(bytes)
+            check(header.getInt(16) == width && header.getInt(20) == height) {
+                "PNG header dimensions differ from host presentation metadata"
             }
         }
 
