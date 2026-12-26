@@ -211,8 +211,8 @@ loopback server, a host↔web protocol, or any other historical transport shape.
 
 ## Compatibility and evidence policy
 
-The maintained IDE compatibility baseline is IntelliJ build `262+` / platform
-2026.2+ until changed by an explicit compatibility decision.
+The maintained IDE compatibility baseline is IntelliJ build `263+` / platform
+2026.3+ following the explicit compatibility decision to retire 262 support.
 
 The primary Markdown editing surface must not depend on optional derived
 renderer availability. If a retained renderer backend uses JCEF, that backend

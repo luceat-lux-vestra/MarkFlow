@@ -13,9 +13,10 @@ import kotlin.math.max
  */
 internal class NativePresentationLayoutPolicy(
     private val editor: Editor,
+    private val layoutFont: () -> java.awt.Font = { editor.contentComponent.font },
 ) {
     fun typographicGutter(): Int {
-        val metrics = editor.contentComponent.getFontMetrics(editor.contentComponent.font)
+        val metrics = editor.contentComponent.getFontMetrics(layoutFont())
         val spaceWidth = max(1, metrics.charWidth(' '))
         return max(spaceWidth, metrics.height / 2)
     }

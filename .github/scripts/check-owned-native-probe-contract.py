@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
 """Check the direct and delegated native package verification topology."""
 
+import copy
+import json
 import re
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 DIRECT = {
-    "derived_renderer": "floor",
+    "derived_renderer": "primary",
     "native_derived_presentation": "primary",
     "native_editing": "primary",
     "native_host_resources": "primary",
     "native_image_import": "primary",
     "native_projection": "primary",
-    "no_jcef_native_editing": "floor",
+    "no_jcef_native_editing": "primary",
 }
 
 CONSUME = 'python3 .github/scripts/runtime-package.py consume --consumer native'
@@ -66,6 +70,39 @@ def validate(workflow, helper):
     require(set(DIRECT) <= jobs.keys(), "missing direct native package route")
     require(workflow.count(CONSUME) == len(DIRECT), "unexpected direct consume count")
 
+    # The previously separate floor package/SDK is no longer supported. All
+    # native probes must independently consume the canonical primary package.
+    require('floor_package_id' not in workflow and 'runtime-floor-' not in workflow,
+            'retired compatibility SDK package route')
+    one(workflow, "  NATIVE_FLOOR_PLATFORM: '2026.3'")
+    one(workflow, "  NATIVE_EXPECTED_IDE_BUILD: 'IU-263.7307.200'")
+    one(workflow, "navigation_tokens = set(navigation.split())")
+    one(workflow, "if marker not in navigation_tokens:")
+    target = step_blocks(jobs['target'])
+    one(target['Require the maintained IDE runtime at the exact source'],
+        '[ "$platform" = "$NATIVE_FLOOR_PLATFORM" ] || {')
+    one(target['Require canonical package when native probes are routed'],
+        '[[ "$PRIMARY_PLATFORM" = "$NATIVE_FLOOR_PLATFORM" ]] || exit 1')
+    routing = target['Route native evidence by changed files']
+    for token in (
+        "printf 'run_any_native=true\\n'",
+        "any_matched |= matched",
+        'output.write(f"run_any_native=',
+    ):
+        one(routing, token)
+    local_condition = ("if: ${{ github.event_name == 'pull_request' && inputs.allow_local_primary && "
+                       "inputs.primary_artifact_id == '' && steps.route.outputs.run_any_native == 'true' }}")
+    for name in ('Setup Java for local primary package', 'Setup Gradle for local primary package',
+                 'Build local primary package for native-only docs route', 'Upload local primary SDK package'):
+        one(target[name], local_condition)
+    for name, validation_step in (
+        ('derived_renderer', 'Validate evidence completeness'),
+        ('no_jcef_native_editing', 'Validate no-JCEF evidence completeness'),
+    ):
+        one(jobs[name], 'platform_version: 2026.3')
+        one(step_blocks(jobs[name])[validation_step],
+            "if evidence.get('ideBuild') != os.environ['NATIVE_EXPECTED_IDE_BUILD']:")
+
     for name, sdk in DIRECT.items():
         steps = step_blocks(jobs[name])
 
@@ -90,7 +127,7 @@ def validate(workflow, helper):
 
     one(
         steps['Download exact SDK package'],
-        'artifact-ids: ${{ needs.target.outputs.floor_package_id }}'
+        'artifact-ids: ${{ needs.target.outputs.primary_package_id }}'
     )
 
     pin = steps['Resolve and pin owned FileEditor probe inputs']
@@ -173,6 +210,7 @@ def validate(workflow, helper):
         'GITHUB_ENV="$package_env" ' + HELPER_CONSUME + ' \\',
         '--consumer native --source "$SOURCE_SHA" --platform "$NATIVE_FLOOR_PLATFORM"',
         '[[ "$NATIVE_PACKAGE_SHA256" = "$EXPECTED_PACKAGE_SHA256" ]] || fail',
+        "if evidence.get('ideBuild') != os.environ['NATIVE_EXPECTED_IDE_BUILD']:",
         'jcef-enabled)',
         'jcef-plugin-absent)',
         'task=runIdeForOwnedNativeFileEditorRuntimeProbe\n',
@@ -186,13 +224,201 @@ def validate(workflow, helper):
         'consume must precede runtime'
     )
 
+    # A manual Build and the standalone manual workflow share this authoritative
+    # helper. The source check may reject unsupported targets early, but the
+    # unconditionally required current ledger and markers must never be reduced.
+    for token in (
+        'if [[ "$GITHUB_EVENT_NAME" = workflow_dispatch ]]; then\n  phase=historical-contract',
+        'probe_source_path=src/main/kotlin/com/algorist/markflow/editor/native/OwnedNativeFileEditorRuntimeProbe.kt',
+        'if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e \'"history-state-reopen"\' "$SOURCE_SHA" -- "$probe_source_path"; then',
+        'fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires history-state-reopen evidence; the historical producer is missing that case or could not be inspected"',
+        '    \'history-state-reopen\',\n',
+        'if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e \'"reference-link-resolution-editor-lifecycle"\' "$SOURCE_SHA" -- "$probe_source_path"; then',
+        'fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires reference-link-resolution-editor-lifecycle evidence; the historical producer is missing that case or could not be inspected"',
+        "    'reference-link-resolution-editor-lifecycle',\n",
+        "references = str(by_id['reference-link-resolution-editor-lifecycle'].get('detail', ''))",
+        "reference_tokens = set(references.split())",
+        "if not all(marker in reference_tokens for marker in (",
+        "'resolvedControls=4', 'literalControls=6', 'literalCodeContexts=true', 'hostReferenceAuthority=true', 'activeReveal=true',",
+        "'independentSplit=true', 'editorSchemes=light,dark', 'definitionAddRemove=true', 'undoRedo=true',",
+        "'automaticRefresh=true', 'saveReopen=true', 'sourceStable=true',",
+        'if set(by_id) != required:',
+        'history = str(by_id[\'history-state-reopen\'].get(\'detail\', \'\'))',
+        "'platformHistoryXml=true', 'caretSelectionRestored=true', 'persistedScroll=true', 'sourceStable=true',",
+        "'outOfRangeCaretSelectionClamped=true', 'outOfRangeScrollClamped=true',",
+        "if expect_process_restart:\n    required.add('history-platform-navigation-and-restart-seed')",
+    ):
+        one(helper, token)
+    require(
+        helper.index('phase=historical-contract') < helper.index('git -C "$GITHUB_WORKSPACE" worktree add'),
+        'unsupported manual recovery must fail before runtime setup',
+    )
+
+
+
+
+def validate_restart_seed_observation(helper):
+    command = 'python3 - "$evidence" "$NATIVE_FLOOR_PLATFORM" "$task" <<\'PY\'\n'
+    diagnostic = helper.split(command, 1)[1].split('\nPY\n', 1)[0]
+    with tempfile.TemporaryDirectory() as tmp:
+        cwd = Path(tmp)
+        root = cwd / 'build/owned-native-file-editor-runtime'
+        root.mkdir(parents=True)
+        evidence = root / 'evidence-no-jcef.json'
+        (root / 'history-restart-expected.json').write_text(
+            json.dumps({'pid': 123, 'caret': 100, 'anchor': 104, 'scroll': 200, 'unexpected': 'DO_NOT_LOG'})
+        )
+        task = 'runIdeForOwnedNativeFileEditorRuntimeNoJcefProbe'
+        config = cwd / f'.intellijPlatform/sandbox/MarkFlow/IU-2026.3/config_{task}/workspace'
+        config.mkdir(parents=True)
+        fixture_xml = """
+<project><component name="FileEditorManager"><leaf><file current-in-tab="true">
+<entry file="file://$PROJECT_DIR$/markflow-restart-fixture.md">
+<provider selected="true" editor-type-id="markflow-owned-native"><state>
+<markflow-editor-state version="1" caret-offset="100" selection-start="100" selection-end="104"
+vertical-scroll-offset="200" caret-line="55" unexpected="DO_NOT_LOG"/>
+</state></provider></entry></file></leaf>
+<entry file="file:///different/project/markflow-restart-fixture.md"><provider editor-type-id="markflow-owned-native">
+<state><markflow-editor-state caret-offset="99999"/></state></provider></entry>
+</component></project>
+"""
+        xml_path = config / 'test.xml'
+        xml_path.write_text(fixture_xml)
+
+        def run():
+            return subprocess.run([sys.executable, '-c', diagnostic, str(evidence), '2026.3', task],
+                                  cwd=cwd, capture_output=True, text=True, check=True).stdout
+
+        output = run()
+        for marker in ("'caret': 100", "'anchor': 104", "'scroll': 200", "'currentInTab': True",
+                       "'selectedProvider': True", "'caret-offset': '100'", "'vertical-scroll-offset': '200'"):
+            require(marker in output, f'cold-restart seed diagnostic missing {marker}')
+        require('owned FileEditor restart seed persisted:' in output,
+                'complete valid v1 state must be reported as persisted')
+        require('DO_NOT_LOG' not in output and '99999' not in output, 'seed diagnostic included unrelated data')
+
+        start = fixture_xml.index('<markflow-editor-state version=')
+        end = fixture_xml.index('/>', start) + 2
+        valid_state = fixture_xml[start:end]
+
+        def check_state(state, expected_status):
+            xml_path.write_text(fixture_xml[:start] + state + fixture_xml[end:])
+            observation = run()
+            prefix = 'owned FileEditor restart seed '
+            require(f'{prefix}{expected_status}:' in observation, f'seed status must be {expected_status}')
+            require((f'{prefix}persisted:' in observation) == (expected_status == 'persisted'),
+                    'missing or invalid state was mislabeled persisted')
+            require('DO_NOT_LOG' not in observation and '99999' not in observation,
+                    'seed invalid-state diagnostic included unrelated data')
+
+        check_state('', 'state-missing')
+        check_state(valid_state + valid_state, 'state-invalid')
+        for old, replacement in (
+            ('version="1"', 'version="2"'),
+            ('version="1"', ''),
+            ('caret-offset="100"', ''),
+            ('caret-offset="100"', 'caret-offset="-1"'),
+            ('caret-offset="100"', 'caret-offset="2147483648"'),
+            ('caret-offset="100"', 'caret-offset="DO_NOT_LOG"'),
+            ('vertical-scroll-offset="200"', 'vertical-scroll-offset="-1"'),
+            ('caret-line="55"', 'caret-line="-2"'),
+            ('selection-start="100"', 'selection-start="104"'),
+            ('selection-start="100"', 'selection-start="105"'),
+            ('selection-start="100"', 'selection-start="-1"'),
+        ):
+            require(old in valid_state, 'seed negative control did not mutate XML')
+            check_state(valid_state.replace(old, replacement), 'state-invalid')
+        check_state(valid_state.replace('selection-start="100"', 'selection-start="-1"')
+                    .replace('selection-end="104"', 'selection-end="-1"')
+                    .replace('caret-line="55"', 'caret-line="-1"'), 'persisted')
+        xml_path.write_text('<malformed')
+        require('restart seed unavailable:' in run(), 'unreadable workspace must be reported as unavailable')
+    print('Cold-restart seed observation: exact fixture, field allowlist, missing/invalid/valid coordinate controls PASS')
+
+
+def validate_restart_evidence(helper):
+    # Exercise the actual runner's Python gate, not a duplicate predicate.
+    command = 'python3 - "$evidence" "$restart_evidence" <<\'PY\'\n'
+    gate = helper.split(command, 1)[1].split('\nPY\n', 1)[0]
+    common = {
+        'schemaVersion': 1, 'selectedShell': 'MARKFLOW_OWNED_NATIVE_FILE_EDITOR_PRODUCTION',
+        'ideBuild': 'IU-263.7307.200', 'expectJcef': False, 'verdict': 'PASS',
+    }
+    seed = {**common, 'cases': [{
+        'id': 'history-platform-navigation-and-restart-seed', 'outcome': 'PASS',
+        'detail': 'seedPid=123 platformBackForward=true nearbyCoalesced=true sourceStable=true',
+    }]}
+    restart = {**common, 'cases': [{
+        'id': 'history-process-restart', 'outcome': 'PASS',
+        'detail': ('seedPid=123 restoredPid=456 selectedTab=true caretSelectionRestored=true '
+                   'persistedScroll=true sourceStable=true'),
+    }]}
+    with tempfile.TemporaryDirectory() as tmp:
+        seed_path, restart_path = Path(tmp) / 'seed.json', Path(tmp) / 'restart.json'
+
+        def check(seed_data, restart_data, *, should_pass=False):
+            seed_path.write_text(json.dumps(seed_data))
+            restart_path.write_text(json.dumps(restart_data))
+            result = subprocess.run([sys.executable, '-c', gate, str(seed_path), str(restart_path)],
+                                    capture_output=True, text=True, check=False)
+            require((result.returncode == 0) == should_pass, 'cold-restart gate verdict mismatch')
+            require('Traceback' not in result.stderr, 'cold-restart gate obscured runtime verdict')
+            return result
+
+        check(seed, restart, should_pass=True)
+        incomplete = {**common, 'verdict': 'INCOMPLETE', 'cases': [
+            {'id': 'history-process-restart', 'outcome': 'FAIL',
+             'detail': 'java.lang.IllegalStateException: IDE startup did not restore the selected owned tab, reverse selection, and viewport'},
+            {'id': 'probe-internal-failure', 'outcome': 'INCOMPLETE', 'detail': 'history-process-restart failed'},
+        ]}
+        error = check(seed, incomplete)
+        require('case history-process-restart: outcome=FAIL' in error.stdout
+                and 'IDE startup did not restore' in error.stdout
+                and 'probe-internal-failure' in error.stdout,
+                'real two-case failure must retain primary runtime detail')
+
+        for field, value in [('verdict', 'INCOMPLETE'), ('ideBuild', 'IU-263.1'),
+                             ('schemaVersion', 2), ('selectedShell', 'wrong'), ('expectJcef', True)]:
+            check(seed, {**restart, field: value})
+        for field, value in [('id', 'wrong'), ('outcome', 'FAIL')]:
+            altered = copy.deepcopy(restart)
+            altered['cases'][0][field] = value
+            check(seed, altered)
+        for old, new in [('restoredPid=456', 'restoredPid=123'), ('seedPid=123', 'seedPid=999'),
+                         ('selectedTab=true', 'selectedTab=false'), ('persistedScroll=true', 'persistedScroll=false')]:
+            altered = copy.deepcopy(restart)
+            altered['cases'][0]['detail'] = altered['cases'][0]['detail'].replace(old, new)
+            check(seed, altered)
+        check(seed, {**restart, 'cases': []})
+        check(seed, {**restart, 'cases': restart['cases'] * 2})
+        check({**seed, 'cases': seed['cases'] * 2}, restart)
+    print('Cold-restart evidence: strict PASS plus 15 rejecting controls PASS')
+
 
 def main():
     workflow, helper = (Path(p).read_text() for p in sys.argv[1:])
 
     validate(workflow, helper)
+    validate_restart_seed_observation(helper)
+    validate_restart_evidence(helper)
 
     mutations = [
+        (workflow.replace("  NATIVE_FLOOR_PLATFORM: '2026.3'", "  NATIVE_FLOOR_PLATFORM: '2026.2.3'", 1), helper),
+        (workflow.replace("platform_version: 2026.3", "platform_version: 2026.2.3", 1), helper),
+        (workflow.replace("artifact-ids: ${{ needs.target.outputs.primary_package_id }}",
+                          "artifact-ids: ${{ needs.target.outputs.floor_package_id }}", 1), helper),
+        (workflow.replace("if evidence.get('ideBuild') != os.environ['NATIVE_EXPECTED_IDE_BUILD']:", "if False:", 1), helper),
+        (workflow, helper.replace("if evidence.get('ideBuild') != os.environ['NATIVE_EXPECTED_IDE_BUILD']:", "if False:", 1)),
+        (workflow, helper.replace('grep -Fq -e \'"history-state-reopen"\'', 'grep -Fq -e \'"other-case"\'', 1)),
+        (workflow, helper.replace('fail "Unsupported manual recovery source $SOURCE_SHA:', ': "Unsupported manual recovery source $SOURCE_SHA:', 1)),
+        (workflow, helper.replace("    'history-state-reopen',\n", '', 1)),
+        (workflow, helper.replace('grep -Fq -e \'"reference-link-resolution-editor-lifecycle"\'', 'grep -Fq -e \'"other-case"\'', 1)),
+        (workflow, helper.replace("    'reference-link-resolution-editor-lifecycle',\n", '', 1)),
+        (workflow, helper.replace("'literalControls=6'", "'literalControls=0'", 1)),
+        (workflow, helper.replace("reference_tokens = set(references.split())", "reference_tokens = references", 1)),
+        (workflow.replace("navigation_tokens = set(navigation.split())", "navigation_tokens = navigation", 1), helper),
+        (workflow, helper.replace("'automaticRefresh=true', 'saveReopen=true', 'sourceStable=true',", "'sourceStable=true',", 1)),
+        (workflow, helper.replace("'outOfRangeCaretSelectionClamped=true', 'outOfRangeScrollClamped=true',", "'outOfRangeCaretSelectionClamped=true',", 1)),
         (
             workflow.replace(CONSUME, 'true # omitted', 1),
             helper

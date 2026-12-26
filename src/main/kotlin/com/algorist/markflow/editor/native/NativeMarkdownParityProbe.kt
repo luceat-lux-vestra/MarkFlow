@@ -6,6 +6,7 @@ import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.EditorFactory
+import com.intellij.openapi.editor.FoldRegion
 import com.intellij.openapi.editor.colors.EditorColors
 import com.intellij.openapi.editor.event.EditorMouseEvent
 import com.intellij.openapi.editor.markup.EffectType
@@ -566,6 +567,7 @@ Tail
                         val clickPlan = NativeMarkdownProjectionPlanner.plan(
                             ProjectionSnapshot.capture(footnoteEditor.document, 0L)
                         )
+                        verifyForeignFootnoteFoldOwnership(footnoteEditor, clickPlan, referenceRange, tailOffset)
                         val clickController = NativeFootnotePresentationController(footnoteEditor)
                         try {
                             clickController.applyPlan(clickPlan, true)
@@ -666,7 +668,7 @@ Tail
 
                         "models=2 references=1 definitions=1 inlays=2 folds=2 highlighters=1 " +
                             "caretReveal=true mouseReveal=true eventConsumed=true navigation=false " +
-                            "saveReopen=true savedBytes=true sourceStable=true stampStable=true"
+                            "saveReopen=true savedBytes=true sourceStable=true stampStable=true foreignFoldOwnership=true"
                     } finally {
                         EditorFactory.getInstance().releaseEditor(footnoteEditor)
                     }
@@ -777,6 +779,70 @@ Tail
             return EditorFactory.getInstance().createEditor(document, project, file, false)
         }
 
+
+        private fun verifyForeignFootnoteFoldOwnership(
+            editor: Editor,
+            plan: NativeProjectionPlan,
+            reference: ProjectionRange,
+            tailOffset: Int,
+        ) {
+            val source = editor.document.text
+            val stamp = editor.document.modificationStamp
+            val folding = editor.foldingModel
+            editor.caretModel.moveToOffset(tailOffset)
+            // Enclose the reference without sharing its exact range or leaving an
+            // endpoint strictly inside it. The foreign owner remains distinct.
+            val start = reference.startOffset - 1
+            val end = reference.endOffset + 1
+            check(start >= 0 && end < tailOffset)
+            var region: FoldRegion? = null
+            folding.runBatchFoldingOperationDoNotCollapseCaret {
+                region = folding.addFoldRegion(start, end, "Foreign")
+                region?.isExpanded = true
+            }
+            val foreign = checkNotNull(region) { "IDE rejected the enclosing foreign fold fixture" }
+            val controller = NativeFootnotePresentationController(editor)
+            try {
+                check(foreign.isValid && foreign.isExpanded && !foreign.shouldNeverExpand())
+                controller.applyPlan(plan, true)
+                check(controller.evidenceSnapshot().fullyPresented == 2) {
+                    "expanded enclosing foreign fold blocked independent footnote presentation"
+                }
+                check(foreign.isValid && foreign.isExpanded)
+                folding.runBatchFoldingOperationDoNotCollapseCaret {
+                    foreign.isExpanded = false
+                }
+                controller.applyPlan(plan, true)
+                check(controller.evidenceSnapshot().fullyPresented == 1) {
+                    "collapsed foreign fold did not block its overlapping footnote"
+                }
+                check(foreign.isValid && !foreign.isExpanded)
+                folding.runBatchFoldingOperationDoNotCollapseCaret {
+                    foreign.isExpanded = true
+                }
+                controller.applyPlan(plan, true)
+                check(controller.evidenceSnapshot().fullyPresented == 2) {
+                    "footnote presentation did not recover after the foreign fold expanded"
+                }
+                check(foreign.isValid && foreign.isExpanded)
+                check(editor.document.text == source && editor.document.modificationStamp == stamp)
+                check(editor.caretModel.primaryCaret.offset == tailOffset)
+                controller.dispose()
+                check(foreign.isValid && foreign.isExpanded) {
+                    "disposing footnote presentation altered the foreign fold owner"
+                }
+                check(editor.document.text == source && editor.document.modificationStamp == stamp)
+                check(editor.caretModel.primaryCaret.offset == tailOffset)
+            } finally {
+                try {
+                    controller.dispose()
+                } finally {
+                    folding.runBatchFoldingOperationDoNotCollapseCaret {
+                        if (foreign.isValid) folding.removeFoldRegion(foreign)
+                    }
+                }
+            }
+        }
 
         private fun createFixture(): Fixture {
             val base = project.basePath?.let(Paths::get) ?: error("#152 parity project base unavailable")

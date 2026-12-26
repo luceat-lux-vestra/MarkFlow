@@ -26,12 +26,27 @@ esac
 
 [[ "${SOURCE_SHA:?}" =~ ^[0-9a-f]{40}$ ]] || fail 'invalid source SHA'
 [[ "${NATIVE_FLOOR_PLATFORM:?}" =~ ^[0-9]+(\.[0-9]+)+$ ]] || fail 'invalid SDK version'
+[[ "${NATIVE_EXPECTED_IDE_BUILD:?}" =~ ^IU-[0-9]+(\.[0-9]+)+$ ]] || fail 'invalid expected IDE build'
 actual_source=$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD) || fail 'source checkout lookup failed'
 [[ "$actual_source" = "$SOURCE_SHA" ]] || fail 'source checkout mismatch'
 case "$GITHUB_EVENT_NAME" in
   pull_request|push|workflow_dispatch) ;;
   *) echo "Unsupported owned FileEditor event: $GITHUB_EVENT_NAME" >&2; exit 1 ;;
 esac
+
+# Manual recovery can use an older exact source with the current authoritative
+# helper. Reject a producer that predates the required history proof before
+# starting either IDE; a historical baseline is not current qualification.
+if [[ "$GITHUB_EVENT_NAME" = workflow_dispatch ]]; then
+  phase=historical-contract
+  probe_source_path=src/main/kotlin/com/algorist/markflow/editor/native/OwnedNativeFileEditorRuntimeProbe.kt
+  if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e '"history-state-reopen"' "$SOURCE_SHA" -- "$probe_source_path"; then
+    fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires history-state-reopen evidence; the historical producer is missing that case or could not be inspected"
+  fi
+  if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e '"reference-link-resolution-editor-lifecycle"' "$SOURCE_SHA" -- "$probe_source_path"; then
+    fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires reference-link-resolution-editor-lifecycle evidence; the historical producer is missing that case or could not be inspected"
+  fi
+fi
 
 root="$RUNNER_TEMP/markflow-owned-native"
 mkdir -p "$root"
@@ -139,11 +154,26 @@ export DISPLAY=":$display_number"
 printf 'MARKFLOW_OWNED_NATIVE_ISOLATION mode=%s source=%s workspace=%s display=%s\n' \
   "$mode" "$SOURCE_SHA" "$workspace" "$DISPLAY"
 
+run_owned_ide() {
+  local duration=$1 history_phase=${2-}
+  local -a phase_env=(-u MARKFLOW_OWNED_HISTORY_PHASE)
+  if [[ -n "$history_phase" ]]; then
+    phase_env=("MARKFLOW_OWNED_HISTORY_PHASE=$history_phase")
+  fi
+  env "${phase_env[@]}" timeout --signal=TERM --kill-after=15s "$duration" \
+    ./gradlew --no-daemon "$task" -PplatformVersion="$NATIVE_FLOOR_PLATFORM" --stacktrace
+}
+
 phase=runtime
-timeout --signal=TERM --kill-after=15s 12m \
-  ./gradlew --no-daemon "$task" -PplatformVersion="$NATIVE_FLOOR_PLATFORM" --stacktrace
+expect_process_restart=false
+if [[ "$mode" = jcef-plugin-absent && "$GITHUB_EVENT_NAME" != workflow_dispatch ]]; then
+  expect_process_restart=true
+  run_owned_ide 12m seed
+else
+  run_owned_ide 12m
+fi
 phase=evidence
-export EVIDENCE_PATH="$evidence" EXPECT_JCEF="$expect_jcef"
+export EVIDENCE_PATH="$evidence" EXPECT_JCEF="$expect_jcef" EXPECT_PROCESS_RESTART="$expect_process_restart"
 python3 - <<'PY'
 import json
 import os
@@ -154,6 +184,7 @@ if not path.is_file():
     raise SystemExit(f'owned FileEditor runtime evidence did not produce {path}')
 evidence = json.loads(path.read_text(encoding='utf-8'))
 expected_jcef = os.environ['EXPECT_JCEF'] == 'true'
+expect_process_restart = os.environ['EXPECT_PROCESS_RESTART'] == 'true'
 
 # Always emit the raw proof ledger before enforcing PASS so an INCOMPLETE/FAIL
 # remains diagnosable from the Actions log without downloading the artifact.
@@ -170,6 +201,8 @@ for case in evidence.get('cases') or []:
 for snapshot in evidence.get('resourceSnapshots') or []:
     print(f"resource: {snapshot}")
 
+if evidence.get('ideBuild') != os.environ['NATIVE_EXPECTED_IDE_BUILD']:
+    raise SystemExit(f"unexpected owned FileEditor IDE build: {evidence.get('ideBuild')}")
 if evidence.get('schemaVersion') != 1:
     raise SystemExit(f"unexpected owned FileEditor runtime evidence schema: {evidence.get('schemaVersion')}")
 if evidence.get('selectedShell') != 'MARKFLOW_OWNED_NATIVE_FILE_EDITOR_PRODUCTION':
@@ -191,11 +224,15 @@ required = {
     'file-editor-state',
     'ime-undo-redo-save',
     'save-close-reopen',
+    'reference-link-resolution-editor-lifecycle',
+    'history-state-reopen',
     'provider-selection-persistence-finding',
     'lazy-derived-runtime-boundary',
     'resource-sweep-1-5-20',
     'final-lifecycle',
 }
+if expect_process_restart:
+    required.add('history-platform-navigation-and-restart-seed')
 cases = evidence.get('cases') or []
 by_id = {case.get('id'): case for case in cases}
 if set(by_id) != required:
@@ -216,6 +253,20 @@ if 'ownedControllers=1' not in isolation or 'leakedControllers=0' not in isolati
 bidirectional = str(by_id['bidirectional-native-editing'].get('detail', ''))
 if 'customSyncProtocol=false' not in bidirectional:
     raise SystemExit(f'owned FileEditor source-authority evidence incomplete: {bidirectional}')
+references = str(by_id['reference-link-resolution-editor-lifecycle'].get('detail', ''))
+reference_tokens = set(references.split())
+if not all(marker in reference_tokens for marker in (
+    'resolvedControls=4', 'literalControls=6', 'literalCodeContexts=true', 'hostReferenceAuthority=true', 'activeReveal=true',
+    'independentSplit=true', 'editorSchemes=light,dark', 'definitionAddRemove=true', 'undoRedo=true',
+    'automaticRefresh=true', 'saveReopen=true', 'sourceStable=true',
+)):
+    raise SystemExit(f'owned FileEditor reference-resolution evidence incomplete: {references}')
+history = str(by_id['history-state-reopen'].get('detail', ''))
+if not all(marker in history for marker in (
+    'platformHistoryXml=true', 'caretSelectionRestored=true', 'persistedScroll=true', 'sourceStable=true',
+    'outOfRangeCaretSelectionClamped=true', 'outOfRangeScrollClamped=true',
+)):
+    raise SystemExit(f'owned FileEditor persistent history evidence incomplete: {history}')
 derived = str(by_id['lazy-derived-runtime-boundary'].get('detail', ''))
 if expected_jcef:
     if 'renderRequests=0' in derived:
@@ -249,3 +300,126 @@ for case_id in sorted(required):
 for snapshot in snapshots:
     print('resource:', snapshot)
 PY
+
+if [[ "$expect_process_restart" = true ]]; then
+  phase=history-process-restart
+  # The first run exited normally after writing the isolated workspace. Reuse
+  # only this mode's sandbox/project and immutable plugin in a fresh IDE JVM.
+  restart_evidence="${evidence%/*}/evidence-history-restart.json"
+  [[ ! -e "$restart_evidence" && ! -L "$restart_evidence" ]] || fail 'restart report already exists'
+  [[ "$(sha256sum build/runtime-package/plugin.zip | cut -d ' ' -f1)" = "$EXPECTED_PACKAGE_SHA256" ]] || fail 'restart ZIP digest mismatch'
+  # Observe only the generated fixture's persisted editor coordinates after the
+  # seed JVM exits. Missing or unreadable diagnostic data is never a PASS.
+  python3 - "$evidence" "$NATIVE_FLOOR_PLATFORM" "$task" <<'PY'
+import json
+import re
+import sys
+from pathlib import Path
+import xml.etree.ElementTree as ET
+
+root = Path(sys.argv[1]).parent
+try:
+    expected = json.loads((root / 'history-restart-expected.json').read_text(encoding='utf-8'))
+    if not isinstance(expected, dict):
+        raise ValueError('invalid seed diagnostic shape')
+    print('owned FileEditor restart seed expected:', {
+        key: expected.get(key) for key in ('pid', 'caret', 'anchor', 'scroll')
+        if type(expected.get(key)) is int
+    })
+    config_root = Path('.intellijPlatform/sandbox')
+    candidates = sorted(config_root.glob(f'*/IU-{sys.argv[2]}/config_{sys.argv[3]}/workspace/*.xml'))
+    candidates += [root / 'project-no-jcef/.idea/workspace.xml']
+    fields = ('version', 'caret-offset', 'selection-start', 'selection-end', 'vertical-scroll-offset', 'caret-line')
+    found_provider = False
+    fixture_path = (root / 'project-no-jcef/markflow-restart-fixture.md').resolve()
+    fixture_urls = {f'file://{fixture_path}', 'file://$PROJECT_DIR$/markflow-restart-fixture.md'}
+    for path in candidates[:16]:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 2 * 1024 * 1024:
+            continue
+        try:
+            tree = ET.parse(path)
+        except (OSError, ET.ParseError):
+            continue
+        for component in tree.getroot().iter('component'):
+            if component.get('name') not in ('FileEditorManager', 'editorHistoryManager'):
+                continue
+            parents = {child: node for node in component.iter() for child in node}
+            for entry in component.iter('entry'):
+                if entry.get('file') not in fixture_urls:
+                    continue
+                tab = parents.get(entry)
+                for provider in entry.findall('provider'):
+                    if provider.get('editor-type-id') != 'markflow-owned-native':
+                        continue
+                    found_provider = True
+                    states = provider.findall('state/markflow-editor-state')
+                    state = states[0] if len(states) == 1 else None
+                    coordinates = {} if state is None else {
+                        key: state.get(key) for key in fields
+                        if re.fullmatch(r'[+-]?[0-9]{1,10}', state.get(key, ''))
+                    }
+                    # Mirror the v1 provider's coordinate validation before calling
+                    # the seed payload persisted. This is diagnostic only: the real
+                    # restarted IDE must still restore the exact expected state.
+                    status = 'state-missing' if not states else 'state-invalid'
+                    if state is not None and coordinates.get('version') == '1' and all(
+                        key in coordinates for key in fields[1:]
+                    ):
+                        values = [int(coordinates[key]) for key in fields[1:]]
+                        caret, start, end, scroll, line = values
+                        if all(-(2**31) <= value <= 2**31 - 1 for value in values) and (
+                            caret >= 0 and scroll >= 0 and line >= -1
+                            and ((start == -1 and end == -1) or (0 <= start < end))
+                        ):
+                            status = 'persisted'
+                    print(f'owned FileEditor restart seed {status}:', {
+                        'component': component.get('name'),
+                        'workspaceKind': 'project' if path.parent.name == '.idea' else 'config',
+                        'currentInTab': tab.get('current-in-tab') == 'true' if tab is not None and tab.tag == 'file' else None,
+                        'selectedProvider': provider.get('selected') == 'true',
+                        'coordinates': coordinates,
+                    })
+    if not found_provider:
+        print('owned FileEditor restart seed unavailable: no matching provider in readable fixture workspace')
+except (OSError, ValueError, TypeError) as error:
+    print('owned FileEditor restart seed diagnostic unavailable:', type(error).__name__)
+PY
+  run_owned_ide 5m verify
+  python3 - "$evidence" "$restart_evidence" <<'PY'
+import json
+import re
+import sys
+from pathlib import Path
+
+seed, restart = (json.loads(Path(path).read_text(encoding='utf-8')) for path in sys.argv[1:])
+# A failure can legitimately contain the failed case plus an internal-failure
+# record. Emit the runtime verdict/details before checking strict cardinality.
+print(f"owned FileEditor cold restart raw evidence: verdict={restart.get('verdict')} ideBuild={restart.get('ideBuild')}")
+for case in restart.get('cases') or []:
+    print(f"case {case.get('id')}: outcome={case.get('outcome')} detail={case.get('detail')}")
+seed_cases = [case for case in seed['cases'] if case['id'] == 'history-platform-navigation-and-restart-seed']
+restart_cases = restart.get('cases') or []
+if len(seed_cases) != 1 or len(restart_cases) != 1:
+    raise SystemExit('owned FileEditor distinct-process history evidence incomplete: expected exactly one seed and restart case')
+seed_case, = seed_cases
+restart_case, = restart_cases
+seed_info = re.fullmatch(
+    r'seedPid=([1-9][0-9]*) platformBackForward=true nearbyCoalesced=true sourceStable=true', seed_case['detail']
+)
+restart_info = re.fullmatch(
+    r'seedPid=([1-9][0-9]*) restoredPid=([1-9][0-9]*) selectedTab=true caretSelectionRestored=true '
+    r'persistedScroll=true sourceStable=true', restart_case['detail']
+)
+if not (
+    seed_case['outcome'] == 'PASS' and restart_case['id'] == 'history-process-restart'
+    and restart_case['outcome'] == 'PASS' and restart['verdict'] == 'PASS'
+    and restart['schemaVersion'] == seed['schemaVersion']
+    and restart['selectedShell'] == seed['selectedShell']
+    and restart['ideBuild'] == seed['ideBuild'] and restart['expectJcef'] is False
+    and seed_info and restart_info
+    and seed_info[1] == restart_info[1] and restart_info[1] != restart_info[2]
+):
+    raise SystemExit(f'owned FileEditor distinct-process history evidence incomplete: {restart}')
+print(f"owned FileEditor cold restart: {restart_case['detail']}")
+PY
+fi

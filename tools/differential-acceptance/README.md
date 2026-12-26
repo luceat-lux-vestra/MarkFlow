@@ -2,7 +2,7 @@
 
 ## Current authority — 2026-10-13
 
-This file intentionally retains the chronological Stage A–E research/proof history below. Statements in older stages that describe #350 or #352 as unresolved are historical, not current blockers.
+This file intentionally retains the chronological Stage A–E research/proof history below. Statements in older stages that describe #350 or #352 as unresolved are historical, not current blockers. The IDEA 2026.2.3 commands and captures in that history apply only to their original source revisions. Current qualification uses IDEA 2026.3 (build 263) and must not relabel the older evidence.
 
 Current protected-main baseline at the start of the reviewed-ledger slice is `fe5a39d16264e02c34221e9b22468213f1728ed5`: #354 corpus classification, #350 Heading geometry/typography, #351 derived-inlay source entry, #352 Mermaid layout/reachability, and the #400/#401 full-corpus execution harness are completed. #353 remains open because **full reviewed 89-expanded-case acceptance is not complete**. The normal bounded cohort must continue to report `full_differential_acceptance=false`; the opt-in acceptance run executes/classifies the complete corpus and remains fail-closed unless the repository-owned reviewed ledger covers every expanded identity and matches its exact source/manifest contract.
 
@@ -30,7 +30,7 @@ degraded cases stay in the plan rather than silently disappearing.
 
 `capture_status=not-captured` and `execution_status=not-captured`
 are mandatory Stage A outputs. A generated plan must never be reported as
-visual PASS. The next bounded slice must exercise the actual IDEA 2026.2.3
+visual PASS. The next bounded slice must exercise the actual IDEA 2026.3 (build 263)
 bundled Markdown preview and MarkFlow native editor against the **same bytes**,
 then retain source-bound identity, screenshots and structural metrics. Missing
 captures, unsupported platform bridges or uncertain layout must fail closed.
