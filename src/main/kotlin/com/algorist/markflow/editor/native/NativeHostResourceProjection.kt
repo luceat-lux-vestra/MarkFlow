@@ -20,7 +20,7 @@ internal data class NativeHostResourceProjection(
  * Conservative #147 scanner layered on the parser-proven #145 plan. References use the
  * parser-owned source range and destination before scanning explicit inline targets.
  *
- * Code spans/fences and reference-definition lines are excluded. Supported host intents are
+ * Parser-owned literal code and reference-definition lines are excluded. Supported host intents are
  * limited to document-relative image targets and explicit HTTP(S) links. Unsupported/ambiguous
  * constructs remain exact source and acquire no host capability.
  */
@@ -34,14 +34,17 @@ internal object NativeHostResourceProjectionPlanner {
     fun plan(basePlan: NativeProjectionPlan): List<NativeHostResourceProjection> {
         if (basePlan.status != ProjectionPlanStatus.READY) return emptyList()
         val source = basePlan.identity.source
-        val parserExcluded = basePlan.projections
-            .asSequence()
-            .filter { it.kind == NativeProjectionKind.CODE_FENCE || it.kind == NativeProjectionKind.INLINE_CODE }
-            .map { it.sourceRange }
-            .sortedBy { it.startOffset }
-            .toList()
-        val definitions = collectDefinitions(source, parserExcluded)
-        val excluded = (parserExcluded + definitions.ranges).sortedBy { it.startOffset }
+        val literal = SourceRangeExclusions(basePlan.literalCodeRanges())
+        // Ordinary code projections are excluded during the lexical host walk. An IMAGE's
+        // suppressed description can contain literal spans; the existing host scan must still
+        // recognize a real outer image or enclosing LINK. The final parser-owned containment
+        // check below prevents a nested or partial intent from acquiring host capability.
+        val projectedLiteral = SourceRangeExclusions(basePlan.projections.literalProjectionRanges())
+        val definitions = collectDefinitions(source, literal)
+        val excluded = SourceRangeExclusions(projectedLiteral.ranges + definitions.ranges)
+        val literalContainerRanges = basePlan.parserOwnedImageRanges +
+            basePlan.projections.asSequence().filter { it.kind == NativeProjectionKind.LINK }
+                .map { it.sourceRange }.toSet()
         val output = mutableListOf<NativeHostResourceProjection>()
         // Index exact parser-owned reference syntax by start. Reference authority does not require
         // the legacy line scanner to recognize the definition (e.g. inside block quotes or list
@@ -65,8 +68,9 @@ internal object NativeHostResourceProjectionPlanner {
         }
 
         var index = 0
+        val cursor = excluded.cursor()
         while (index < source.length) {
-            val excludedRange = excluded.firstOrNull { it.covers(index) }
+            val excludedRange = cursor.covering(index)
             if (excludedRange != null) {
                 index = excludedRange.endOffset
                 continue
@@ -80,7 +84,7 @@ internal object NativeHostResourceProjectionPlanner {
             if (reference != null) {
                 // Preserve the conservative host context restrictions and exact source ownership.
                 // No text-scanned definition or reinterpreted label can grant a reference target.
-                if (excluded.none { it.intersects(reference.range.startOffset, reference.range.endOffset) }) {
+                if (!excluded.intersects(reference.range)) {
                     val image = reference.activation == null
                     val target = exactReferenceDestination(source, reference.destination, image)
                     val kind = when {
@@ -152,11 +156,20 @@ internal object NativeHostResourceProjectionPlanner {
 
         output += wrappedHttpAutolinkResources(basePlan, source)
 
-        return output.sortedWith(
-            compareBy<NativeHostResourceProjection> { it.sourceRange.startOffset }
-                .thenBy { it.sourceRange.endOffset }
-                .thenBy { it.kind.ordinal }
-        )
+        return output
+            .filterNot { resource ->
+                val range = resource.sourceRange
+                projectedLiteral.intersects(range) ||
+                    (literal.intersects(range) && (
+                        range !in literalContainerRanges || literal.covering(range.startOffset) != null ||
+                            literal.covering(range.endOffset - 1) != null
+                        ))
+            }
+            .sortedWith(
+                compareBy<NativeHostResourceProjection> { it.sourceRange.startOffset }
+                    .thenBy { it.sourceRange.endOffset }
+                    .thenBy { it.kind.ordinal }
+            )
     }
 
     internal fun exactReferenceDestination(source: String, destination: ProjectionRange, image: Boolean): String? {
@@ -207,12 +220,12 @@ internal object NativeHostResourceProjectionPlanner {
 
     private fun collectDefinitions(
         source: String,
-        parserExcluded: List<ProjectionRange>,
+        parserExcluded: SourceRangeExclusions,
     ): Definitions {
         val targets = LinkedHashMap<String, String>()
         val ranges = mutableListOf<ProjectionRange>()
         definitionPattern.findAll(source).forEach { match ->
-            if (parserExcluded.any { it.intersects(match.range.first, match.range.last + 1) }) return@forEach
+            if (parserExcluded.intersects(match.range.first, match.range.last + 1)) return@forEach
             val label = normalizeLabel(match.groupValues[1])
             if (label.isEmpty()) return@forEach
             val target = match.groupValues[2].ifEmpty { match.groupValues[3] }
@@ -230,9 +243,9 @@ internal object NativeHostResourceProjectionPlanner {
         offset: Int,
         label: String,
         definitions: Map<String, String>,
-        excluded: List<ProjectionRange>,
+        excluded: SourceRangeExclusions,
     ): ParsedTarget? {
-        if (offset >= source.length || excluded.any { it.covers(offset) }) {
+        if (offset >= source.length || excluded.covering(offset) != null) {
             val shortcut = definitions[normalizeLabel(label)] ?: return null
             return ParsedTarget(shortcut, offset, referenceLabel = label)
         }
@@ -246,17 +259,17 @@ internal object NativeHostResourceProjectionPlanner {
     private fun parseInlineTarget(
         source: String,
         openParen: Int,
-        excluded: List<ProjectionRange>,
+        excluded: SourceRangeExclusions,
     ): ParsedTarget? {
         var index = openParen + 1
         while (index < source.length && source[index] in INLINE_SPACE) index += 1
-        if (index >= source.length || source[index] == '\n' || excluded.any { it.covers(index) }) return null
+        if (index >= source.length || source[index] == '\n' || excluded.covering(index) != null) return null
 
         val target: String
         if (source[index] == '<') {
             val start = ++index
             while (index < source.length && source[index] != '>' && source[index] != '\n') {
-                if (excluded.any { it.covers(index) }) return null
+                if (excluded.covering(index) != null) return null
                 index += 1
             }
             if (index >= source.length || source[index] != '>') return null
@@ -266,7 +279,7 @@ internal object NativeHostResourceProjectionPlanner {
             val start = index
             var nested = 0
             while (index < source.length) {
-                if (excluded.any { it.covers(index) }) return null
+                if (excluded.covering(index) != null) return null
                 val ch = source[index]
                 if (ch == '\n') return null
                 if (ch == '\\' && index + 1 < source.length) {
@@ -321,7 +334,7 @@ internal object NativeHostResourceProjectionPlanner {
         openBracket: Int,
         fallbackLabel: String,
         definitions: Map<String, String>,
-        excluded: List<ProjectionRange>,
+        excluded: SourceRangeExclusions,
     ): ParsedTarget? {
         val close = findClosingBracket(source, openBracket + 1, excluded) ?: return null
         val explicit = source.substring(openBracket + 1, close)
@@ -333,12 +346,12 @@ internal object NativeHostResourceProjectionPlanner {
     private fun findClosingBracket(
         source: String,
         start: Int,
-        excluded: List<ProjectionRange>,
+        excluded: SourceRangeExclusions,
     ): Int? {
         var depth = 0
         var index = start
         while (index < source.length) {
-            if (excluded.any { it.covers(index) }) return null
+            if (excluded.covering(index) != null) return null
             val ch = source[index]
             if (ch == '\n' && depth == 0) return null
             if (ch == '\\' && index + 1 < source.length) {
@@ -364,8 +377,6 @@ internal object NativeHostResourceProjectionPlanner {
         if (schemePrefix.containsMatchIn(target)) return false
         return true
     }
-
-    private fun ProjectionRange.covers(offset: Int): Boolean = offset >= startOffset && offset < endOffset
 
     private fun isEscaped(source: String, offset: Int): Boolean {
         var slashes = 0

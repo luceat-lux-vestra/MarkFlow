@@ -500,6 +500,7 @@ internal object OwnedNativeFileEditorRuntimeProbe {
 
                 case("reference-link-resolution-editor-lifecycle") { referenceResolutionEvidence() }
                 case("empty-ragged-table-editor-lifecycle") { emptyRaggedTableEvidence() }
+                case("literal-code-editor-lifecycle") { literalCodeEvidence() }
 
                 case("history-state-reopen") {
                     val source = plainSource()
@@ -1083,6 +1084,224 @@ A *rich* paragraph.
                 }
                 closeFile(fixture.file)
             }
+        }
+
+        private fun literalCodeEvidence(): String {
+            val ordinaryLiteral = "\$hidden-ordinary\$ ![literal](literal-missing.png) [literal](https://example.invalid/literal)"
+            val nestedLiteral = "\$hidden-nested\$ ![nested](nested-missing.png) [nested](https://example.invalid/nested)"
+            val ordinary = "    $ordinaryLiteral\n\nTail caret.\n"
+            val imageInline = "\$image-inline\$"
+            val imageReference = "\$image-reference\$"
+            val imageOuter = "\$image-outer\$"
+            val localAsset = "literal-control.png"
+            val mixed = """
+                > Quoted paragraph.
+                >
+                >     $nestedLiteral
+
+                - List item.
+
+                      $nestedLiteral
+
+                ```text
+                $ordinaryLiteral
+                ```
+
+                Inline `$ordinaryLiteral`.
+
+                ![Inline `$imageInline`]($localAsset)
+
+                ![Reference `$imageReference`][literal-image]
+
+                [![Enclosing `$imageOuter`]($localAsset)](https://example.invalid/outer)
+
+                Real ${'$'}x+1${'$'} [ordinary](https://example.invalid/ordinary) [real][actual].
+
+                [actual]: https://example.invalid/reference
+                [literal-image]: $localAsset
+
+                Tail caret.
+            """.trimIndent() + "\n"
+            val expectedTargets = listOf(
+                localAsset, localAsset, "https://example.invalid/outer",
+                "https://example.invalid/ordinary", "https://example.invalid/reference",
+            )
+
+            // Exercise the production owned FileEditor and its actual presentation owners, not
+            // an independently constructed planner/controller. No external navigation gesture is
+            // performed. Positive image intents use a generated fixture-local image only.
+            for ((index, source) in listOf(ordinary, mixed).withIndex()) {
+                val mixedCase = index == 1
+                val fixture = createFixture("owned-runtime-literal-$index.md", source)
+                if (mixedCase) {
+                    // The only permitted positive host image is an inert fixture-local PNG.
+                    val pixelImage = BufferedImage(2, 2, BufferedImage.TYPE_INT_ARGB)
+                    check(javax.imageio.ImageIO.write(pixelImage, "png", fixture.path.resolveSibling(localAsset).toFile()))
+                }
+                val manager = project.getService(FileEditorManager::class.java)
+                fun select(owned: MarkFlowOwnedNativeFileEditor) = onEdt {
+                    manager.setSelectedEditor(fixture.file, MarkFlowOwnedNativeFileEditorProvider.EDITOR_TYPE_ID)
+                    check(manager.getSelectedEditor(fixture.file) === owned)
+                }
+                fun controller(owned: MarkFlowOwnedNativeFileEditor) =
+                    requireNotNull(NativeMarkFlowProductionLifecycle.ownedController(owned.editor))
+                fun verify(owned: MarkFlowOwnedNativeFileEditor, expected: String) = onEdt {
+                    val editor = owned.editor
+                    check(editor.document === fixture.document && fixture.document.text == expected)
+                    val stamp = fixture.document.modificationStamp
+                    val current = controller(owned)
+                    val plan = requireNotNull(current.currentPlan)
+                    check(plan.status == ProjectionPlanStatus.READY &&
+                        plan.identity.source == expected && plan.identity.modificationStamp == stamp) {
+                        "literal projection did not automatically reflect the current document"
+                    }
+                    // Unambiguous fixtures: verify the parser actually owns the literal regions.
+                    val codeBlocks = plan.projections.filter { it.kind == NativeProjectionKind.CODE_BLOCK }
+                    if (mixedCase) {
+                        val occurrences = Regex("hidden-nested").findAll(expected).map { it.range.first }.toList()
+                        check(occurrences.size == 2 && occurrences.all { offset ->
+                            codeBlocks.any { it.sourceRange.contains(offset) }
+                        }) { "nested quote/list literal fixture must remain parser-proven CODE_BLOCK" }
+                        check(plan.projections.any { it.kind == NativeProjectionKind.CODE_FENCE } &&
+                            plan.projections.any { it.kind == NativeProjectionKind.INLINE_CODE })
+                    } else {
+                        check(codeBlocks.size == 1 &&
+                            codeBlocks.single().sourceRange.contains(expected.indexOf("hidden-ordinary")))
+                    }
+                    val derived = NativeDerivedProjectionPlanner.plan(plan)
+                    val resources = NativeHostResourceProjectionPlanner.plan(plan)
+                    check(derived.map { it.source } == if (mixedCase) listOf("x+1") else emptyList()) {
+                        "literal code leaked derived intent or valid prose was lost: $derived"
+                    }
+                    check(resources.map { it.target } == if (mixedCase) expectedTargets else emptyList()) {
+                        "literal code leaked host intent or parser-owned prose reference was lost: $resources"
+                    }
+                    val literal = SourceRangeExclusions(plan.literalCodeRanges())
+                    check(derived.none { literal.intersects(it.sourceRange) })
+                    if (mixedCase) {
+                        val embeddedCode = listOf("image-inline", "image-reference", "image-outer")
+                        check(embeddedCode.all { marker ->
+                            val offset = expected.indexOf(marker)
+                            check(offset >= 0)
+                            literal.covering(offset) != null &&
+                                plan.projections.none { projection ->
+                                    projection.kind == NativeProjectionKind.INLINE_CODE && projection.sourceRange.contains(offset)
+                                }
+                        })
+                        val containingResources = resources.filter { literal.intersects(it.sourceRange) }
+                        check(containingResources.map { it.target } == expectedTargets.take(3))
+                        check(containingResources.take(2).all {
+                            it.kind == NativeHostResourceKind.LOCAL_IMAGE && it.sourceRange in plan.parserOwnedImageRanges
+                        } && containingResources.last().kind == NativeHostResourceKind.EXTERNAL_LINK &&
+                            plan.projections.any {
+                                it.kind == NativeProjectionKind.LINK && it.sourceRange == containingResources.last().sourceRange
+                            })
+                    } else {
+                        check(resources.none { literal.intersects(it.sourceRange) })
+                    }
+                    val derivedEvidence = requireNotNull(current.derivedEvidenceSnapshot())
+                    val hostEvidence = requireNotNull(current.hostResourceEvidenceSnapshot())
+                    check(derivedEvidence.planIdentity == plan.identity && hostEvidence.planIdentity == plan.identity)
+                    check(hostEvidence.imageFailures == 0L && hostEvidence.navigationAccepted == 0L)
+                    if (mixedCase) {
+                        check(hostEvidence.localImages == 2 && hostEvidence.pendingImageLoads <= 2 &&
+                            hostEvidence.decodedImages <= 2 && hostEvidence.externalLinks == 3)
+                    } else {
+                        check(hostEvidence.localImages == 0 && hostEvidence.pendingImageLoads == 0 &&
+                            hostEvidence.decodedImages == 0 && hostEvidence.externalLinks == 0)
+                    }
+                    if (mixedCase) {
+                        check(derivedEvidence.derivedFragments == 1)
+                        if (expectJcef) {
+                            check(derivedEvidence.renderRequests >= 1L)
+                        } else {
+                            check(derivedEvidence.renderRequests == 0L && derivedEvidence.rendererFailures >= 1L)
+                        }
+                    } else {
+                        check(derivedEvidence.derivedFragments == 0 && derivedEvidence.renderRequests == 0L &&
+                            derivedEvidence.pendingRequests == 0 && derivedEvidence.rendererFailures == 0L)
+                    }
+                    check(fixture.document.text == expected && fixture.document.modificationStamp == stamp)
+                }
+
+                val owned = openFile(fixture.file).filterIsInstance<MarkFlowOwnedNativeFileEditor>().single()
+                try {
+                    select(owned)
+                    onEdt {
+                        owned.editor.caretModel.moveToOffset(source.indexOf("Tail caret.") + 2)
+                    }
+                    verify(owned, source)
+                    // Both actual editor colour schemes; change nothing outside the fixture.
+                    onEdt {
+                        val editor = owned.editor as EditorEx
+                        val originalScheme = editor.colorsScheme
+                        val colors = EditorColorsManager.getInstance()
+                        val light = requireNotNull(colors.getScheme(EditorColorsManager.getDefaultSchemeName()))
+                        val dark = colors.allSchemes.first { ColorUtil.isDark(it.defaultBackground) }
+                        check(!ColorUtil.isDark(light.defaultBackground))
+                        try {
+                            listOf(light, dark).forEachIndexed { schemeIndex, scheme ->
+                                editor.setColorsScheme(scheme)
+                                check(ColorUtil.isDark(editor.colorsScheme.defaultBackground) == (schemeIndex == 1))
+                                check(controller(owned).refreshNow() == ProjectionApplyResult.APPLIED)
+                                verify(owned, source)
+                                if (!mixedCase) {
+                                    val ordinaryEvidence = controller(owned).evidenceSnapshot()
+                                    check(ordinaryEvidence.indentedCodeModels == 1 &&
+                                        ordinaryEvidence.indentedCodeInlays == 1 &&
+                                        ordinaryEvidence.indentedCodeFullyConcealed == 1)
+                                    val stamp = fixture.document.modificationStamp
+                                    editor.caretModel.moveToOffset(source.indexOf("hidden-ordinary") + 3)
+                                    val active = controller(owned).evidenceSnapshot()
+                                    check(active.indentedCodeModels == 1 && active.indentedCodeInlays == 0 &&
+                                        active.indentedCodeFolds == 0) { "active indented code did not reveal exact source" }
+                                    check(fixture.document.text == source && fixture.document.modificationStamp == stamp)
+                                    editor.caretModel.moveToOffset(source.indexOf("Tail caret.") + 2)
+                                    check(controller(owned).evidenceSnapshot().indentedCodeInlays == 1)
+                                }
+                            }
+                        } finally {
+                            editor.setColorsScheme(originalScheme)
+                            check(controller(owned).refreshNow() == ProjectionApplyResult.APPLIED)
+                        }
+                    }
+
+                    val editOffset = source.indexOf(if (mixedCase) "nested-missing.png" else "literal-missing.png") + 6
+                    val edited = source.substring(0, editOffset) + "X" + source.substring(editOffset)
+                    onEdt {
+                        owned.editor.caretModel.moveToOffset(editOffset)
+                        WriteCommandAction.writeCommandAction(project)
+                            .withName("MarkFlow literal code edit")
+                            .run<RuntimeException> { fixture.document.insertString(editOffset, "X") }
+                    }
+                    verify(owned, edited)
+                    val undo = UndoManager.getInstance(project)
+                    check(onEdt { undo.isUndoAvailable(owned) })
+                    onEdt { undo.undo(owned) }
+                    verify(owned, source)
+                    check(onEdt { undo.isRedoAvailable(owned) })
+                    onEdt { undo.redo(owned) }
+                    verify(owned, edited)
+                    onEdt { undo.undo(owned) }
+                    verify(owned, source)
+                    onEdt { FileDocumentManager.getInstance().saveDocument(fixture.document) }
+                    check(!FileDocumentManager.getInstance().isDocumentUnsaved(fixture.document))
+                    check(Files.readString(fixture.path, StandardCharsets.UTF_8) == source)
+                    closeFile(fixture.file)
+                    val reopened = openFile(fixture.file).filterIsInstance<MarkFlowOwnedNativeFileEditor>().single()
+                    check(reopened.editor !== owned.editor && reopened.editor.document === fixture.document)
+                    select(reopened)
+                    verify(reopened, source)
+                    check(Files.readString(fixture.path, StandardCharsets.UTF_8) == source)
+                } finally {
+                    closeFile(fixture.file)
+                }
+            }
+            return "literalContexts=indent,quote,list,fence,inline ordinaryMixed=true editorSchemes=light,dark " +
+                "standaloneReveal=true zeroLiteralDerivedRequests=true zeroLiteralImageWork=true " +
+                "ordinaryMathReferencePreserved=true imageDescriptionLiteral=true outerImageHostPreserved=true " +
+                "enclosingLinkHostPreserved=true noNavigation=true editUndoRedo=true automaticRefresh=true " +
+                "saveReopen=true sourceStable=true"
         }
 
         private fun referenceResolutionEvidence(): String {

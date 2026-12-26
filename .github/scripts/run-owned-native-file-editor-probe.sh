@@ -49,6 +49,9 @@ if [[ "$GITHUB_EVENT_NAME" = workflow_dispatch ]]; then
   if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e '"empty-ragged-table-editor-lifecycle"' "$SOURCE_SHA" -- "$probe_source_path"; then
     fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires empty-ragged-table-editor-lifecycle evidence; the historical producer is missing that case or could not be inspected"
   fi
+  if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e '"literal-code-editor-lifecycle"' "$SOURCE_SHA" -- "$probe_source_path"; then
+    fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires literal-code-editor-lifecycle evidence; the historical producer is missing that case or could not be inspected"
+  fi
 fi
 
 root="$RUNNER_TEMP/markflow-owned-native"
@@ -229,6 +232,7 @@ required = {
     'save-close-reopen',
     'reference-link-resolution-editor-lifecycle',
     'empty-ragged-table-editor-lifecycle',
+    'literal-code-editor-lifecycle',
     'history-state-reopen',
     'provider-selection-persistence-finding',
     'lazy-derived-runtime-boundary',
@@ -274,6 +278,16 @@ if not all(marker in table_tokens for marker in (
     'tableSaveReopen=true', 'tableSourceStable=true',
 )):
     raise SystemExit(f'owned FileEditor empty/ragged table evidence incomplete: {tables}')
+literal_code = str(by_id['literal-code-editor-lifecycle'].get('detail', ''))
+literal_code_tokens = set(literal_code.split())
+if not all(marker in literal_code_tokens for marker in (
+    'literalContexts=indent,quote,list,fence,inline', 'ordinaryMixed=true', 'editorSchemes=light,dark',
+    'standaloneReveal=true', 'zeroLiteralDerivedRequests=true', 'zeroLiteralImageWork=true',
+    'ordinaryMathReferencePreserved=true', 'imageDescriptionLiteral=true', 'outerImageHostPreserved=true',
+    'enclosingLinkHostPreserved=true', 'noNavigation=true', 'editUndoRedo=true',
+    'saveReopen=true', 'sourceStable=true', 'automaticRefresh=true',
+)):
+    raise SystemExit(f'owned FileEditor literal code evidence incomplete: {literal_code}')
 history = str(by_id['history-state-reopen'].get('detail', ''))
 if not all(marker in history for marker in (
     'platformHistoryXml=true', 'caretSelectionRestored=true', 'persistedScroll=true', 'sourceStable=true',
