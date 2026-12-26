@@ -4,6 +4,7 @@ import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.actionSystem.DataContext
 import com.intellij.openapi.editor.Document
 import com.intellij.openapi.editor.Editor
+import com.intellij.openapi.editor.ex.DocumentEx
 import com.intellij.openapi.util.UserDataHolderBase
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
@@ -18,15 +19,15 @@ class NativeImagePasteOwnershipTest {
         val markFlow = TestEditor(shared)
         val platform = TestEditor(shared)
         assertSame(markFlow.instance.document, platform.instance.document)
-        NativeImagePasteOwner.register(markFlow.instance)
+        NativeOwnedEditor.register(markFlow.instance)
 
-        assertTrue(NativeImagePasteOwner.owns(markFlow.instance))
-        assertFalse(NativeImagePasteOwner.owns(platform.instance))
+        assertTrue(NativeOwnedEditor.owns(markFlow.instance))
+        assertFalse(NativeOwnedEditor.owns(platform.instance))
         markFlow.disposed = true
-        assertFalse(NativeImagePasteOwner.owns(markFlow.instance))
+        assertFalse(NativeOwnedEditor.owns(markFlow.instance))
         markFlow.disposed = false
-        NativeImagePasteOwner.unregister(markFlow.instance)
-        assertFalse(NativeImagePasteOwner.owns(markFlow.instance))
+        NativeOwnedEditor.unregister(markFlow.instance)
+        assertFalse(NativeOwnedEditor.owns(markFlow.instance))
     }
 
     @Test
@@ -42,6 +43,50 @@ class NativeImagePasteOwnershipTest {
         assertFalse(provider.isPasteEnabled(context))
         assertFalse(provider.isPastePossible(context))
         provider.performPaste(context)
+    }
+
+    @Test
+    fun acceptedDropOnDisposedEditorRemainsConsumedWithoutReadingSource() {
+        val shared = stub(DocumentEx::class.java) { name, _ -> error("Unexpected call: $name") }
+        val owned = TestEditor(shared)
+        NativeOwnedEditor.register(owned.instance)
+        val target = NativeImageDropTarget(owned.instance, shared, 7L, 5, 0)
+        owned.disposed = true
+        assertTrue(NativeImageFileDropHandler().completeAcceptedDrop(target, emptyList()))
+    }
+
+    @Test
+    fun acceptedDropOnLiveEditorWithRevokedOwnershipDelegatesWithoutReadingSource() {
+        val shared = stub(DocumentEx::class.java) { name, _ -> error("Unexpected call: $name") }
+        val owned = TestEditor(shared)
+        NativeOwnedEditor.register(owned.instance)
+        val target = NativeImageDropTarget(owned.instance, shared, 7L, 5, 0)
+        NativeOwnedEditor.unregister(owned.instance)
+        assertFalse(NativeImageFileDropHandler().completeAcceptedDrop(target, emptyList()))
+    }
+
+    @Test
+    fun acceptedDropTargetRejectsChangedStampOrRestoredStampWithAdvancedSequence() {
+        var stamp = 7L
+        var sequence = 5
+        val shared = stub(DocumentEx::class.java) { name, _ ->
+            when (name) {
+                "getModificationStamp" -> stamp
+                "getModificationSequence" -> sequence
+                else -> error("Unexpected call: $name")
+            }
+        }
+        val owned = TestEditor(shared)
+        NativeOwnedEditor.register(owned.instance)
+        val target = NativeImageDropTarget(owned.instance, shared, stamp, sequence, 1)
+        assertTrue(target.matches())
+        stamp++
+        sequence++
+        assertFalse(target.matches())
+        // IntelliJ Undo can restore the captured stamp, but not its modification sequence.
+        stamp--
+        sequence++
+        assertFalse(target.matches())
     }
 
     private class TestEditor(document: Document) {

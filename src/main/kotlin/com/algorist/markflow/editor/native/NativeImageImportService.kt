@@ -107,6 +107,10 @@ internal object NativeImageImportService {
         hooks: NativeImageImportTestHooks = NativeImageImportTestHooks.NONE,
     ): NativeImageImportResult = importInternal(editor, inputs, insertionOffsetOverride, hooks, null)
 
+    /** Import at the accepted automatic drop's captured Document position, never a stale offset. */
+    fun importDrop(target: NativeImageDropTarget, inputs: List<NativeImageImportInput>): NativeImageImportResult =
+        importInternal(target.editor, inputs, target.insertionOffset, NativeImageImportTestHooks.NONE, null, target)
+
     /**
      * Registered EditorPaste may already own a document command. Capture the exact active
      * input and editor intent now, but do not create VFS assets within that enclosing command.
@@ -182,8 +186,12 @@ internal object NativeImageImportService {
         insertionOffsetOverride: Int?,
         hooks: NativeImageImportTestHooks,
         clipboardTarget: ClipboardTarget?,
+        dropTarget: NativeImageDropTarget? = null,
     ): NativeImageImportResult {
         ApplicationManager.getApplication().assertIsDispatchThread()
+        if (dropTarget?.matches() == false) {
+            return staleDropFailure()
+        }
         if (clipboardTarget != null) {
             if (!clipboardTarget.matches(editor)) {
                 return failure(NativeImageImportFailureCode.SOURCE_CHANGED, "The editor or selection changed before the image paste could start.")
@@ -257,10 +265,13 @@ internal object NativeImageImportService {
         if (hasGuardedRange(document, insertionStart, insertionEnd)) {
             return failure(NativeImageImportFailureCode.READ_ONLY, "The image insertion range is read-only.")
         }
+        if (dropTarget?.matches() == false) {
+            return staleDropFailure()
+        }
         val sourceIdentity = SourceIdentity(
             documentFile = documentFile,
             documentRoot = root,
-            modificationStamp = document.modificationStamp,
+            modificationStamp = dropTarget?.modificationStamp ?: document.modificationStamp,
             startOffset = insertionStart,
             endOffset = insertionEnd,
             replacedText = document.getText(TextRange(insertionStart, insertionEnd)),
@@ -310,6 +321,7 @@ internal object NativeImageImportService {
         try {
             ApplicationManager.getApplication().runWriteAction {
                 if (hasGuardedRange(document, insertionStart, insertionEnd)) throw GuardedImportTargetException()
+                if (dropTarget?.matches() == false) throw DropTargetChangedException()
                 if (clipboardTarget != null &&
                     (!clipboardTarget.matches(editor) || CommandProcessor.getInstance().currentCommand != null)
                 ) {
@@ -380,10 +392,10 @@ internal object NativeImageImportService {
         } catch (cause: Exception) {
             val rollback = rollbackCreated(created, createdAssetsDirectory, hooks)
             return if (rollback.isEmpty()) {
-                if (cause is GuardedImportTargetException) {
-                    failure(NativeImageImportFailureCode.READ_ONLY, "The image insertion range became read-only.")
-                } else {
-                    failure(NativeImageImportFailureCode.COPY_FAILED, "The image file could not be copied into the document assets directory.")
+                when (cause) {
+                    is GuardedImportTargetException -> failure(NativeImageImportFailureCode.READ_ONLY, "The image insertion range became read-only.")
+                    is DropTargetChangedException -> staleDropFailure()
+                    else -> failure(NativeImageImportFailureCode.COPY_FAILED, "The image file could not be copied into the document assets directory.")
                 }
             } else {
                 NativeImageImportResult.Failure(
@@ -425,7 +437,7 @@ internal object NativeImageImportService {
         }
 
         hooks.afterAssetsCreated()
-        if (!sourceIdentity.matches(editor) || clipboardTarget?.matches(editor) == false) {
+        if (!sourceIdentity.matches(editor) || clipboardTarget?.matches(editor) == false || dropTarget?.matches() == false) {
             val rollback = rollbackCreated(created, createdAssetsDirectory, hooks)
             return if (rollback.isEmpty()) {
                 failure(
@@ -469,7 +481,7 @@ internal object NativeImageImportService {
                         document.startGuardedBlockChecking()
                         try {
                             hooks.beforeSourceEdit()
-                            check(sourceIdentity.matches(editor) && clipboardTarget?.matches(editor) != false) {
+                            check(sourceIdentity.matches(editor) && clipboardTarget?.matches(editor) != false && dropTarget?.matches() != false) {
                                 "source identity changed before image import command"
                             }
                             check(plans.none { plan -> (plan.input as? PreparedInput.File)?.clipboardIdentity?.matches() == false }) {
@@ -731,6 +743,12 @@ internal object NativeImageImportService {
         if (start == end) document.getOffsetGuard(start) != null else document.getRangeGuard(start, end) != null
 
     private class GuardedImportTargetException : RuntimeException("The image insertion range is read-only.")
+    private class DropTargetChangedException : RuntimeException("The image drop target changed.")
+
+    private fun staleDropFailure(): NativeImageImportResult.Failure = failure(
+        NativeImageImportFailureCode.SOURCE_CHANGED,
+        "The Markdown document changed before the image drop could start. Drop the image again.",
+    )
 
     /**
      * A clipboard file list grants a path, not immutable file contents. The selected identity is
@@ -827,7 +845,7 @@ internal object NativeImageImportService {
         val selectionEnd: Int,
     ) {
         fun matches(editor: Editor): Boolean {
-            if (!NativeImagePasteOwner.owns(editor) || project.isDisposed || editor.project !== project ||
+            if (!NativeOwnedEditor.owns(editor) || project.isDisposed || editor.project !== project ||
                 editor.document !== document || document.modificationStamp != stamp ||
                 document.modificationSequence != modificationSequence ||
                 editor.isViewer || editor.isColumnMode || editor.caretModel.caretCount != 1 ||
@@ -845,7 +863,7 @@ internal object NativeImageImportService {
 
         companion object {
             fun capture(editor: Editor): ClipboardTarget? {
-                if (!NativeImagePasteOwner.owns(editor) || editor.isViewer || editor.isColumnMode ||
+                if (!NativeOwnedEditor.owns(editor) || editor.isViewer || editor.isColumnMode ||
                     editor.caretModel.caretCount != 1
                 ) return null
                 val project = editor.project ?: return null
