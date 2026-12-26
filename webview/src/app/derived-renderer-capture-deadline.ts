@@ -91,15 +91,24 @@ export const captureWithinDeadline = async <T>(
 ): Promise<T | null> => {
     if (parent.aborted) return null;
     const controller = new AbortController();
+    const deadline = performance.now() + timeoutMs;
     const onAbort = () => controller.abort();
     parent.addEventListener("abort", onAbort, {once: true});
     const timer = setTimeout(onAbort, timeoutMs);
     try {
         const operation = Promise.resolve().then(() => {
+            if (performance.now() >= deadline) onAbort();
             throwIfCaptureAborted(controller.signal);
             return capture(controller.signal);
         });
-        return await awaitCaptureStage(operation, controller.signal);
+        const result = await awaitCaptureStage(operation, controller.signal);
+        // An overdue timer may not run until after Promise delivery. A late
+        // optional raster is not accepted just because its callback arrived first.
+        if (parent.aborted || controller.signal.aborted || performance.now() >= deadline) {
+            onAbort();
+            return null;
+        }
+        return result;
     } catch {
         return null;
     } finally {

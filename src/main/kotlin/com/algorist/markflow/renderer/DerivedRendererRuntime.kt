@@ -24,8 +24,10 @@ interface DerivedRendererRuntime : Disposable {
 
 /**
  * Retain a live owner; retire an unusable one before asking its existing provider for a replacement.
- * If disposal fails, keep the old owner for later cleanup rather than leaking it or creating a
- * competing realm. Callers must check [DerivedRendererRuntime.acceptsRequests] before dispatch.
+ * If disposal is in progress or cleanup is uncertain, retain the quarantined owner; this
+ * selector cannot infer that repeating a partially completed JCEF disposal is safe or proof
+ * that the native realm closed. Callers must check [DerivedRendererRuntime.acceptsRequests]
+ * before dispatch.
  */
 internal fun retainOrReplaceRendererRuntime(
     current: DerivedRendererRuntime?,

@@ -61,6 +61,21 @@ class RendererRuntimeOwnerTest {
     }
 
     @Test
+    fun indeterminateCleanupStaysQuarantinedAcrossRepeatedOwnerSelection() {
+        val quarantined = FakeRuntime(false, canReplaceAfterRetirement = false)
+        var providerCalls = 0
+        repeat(3) {
+            assertSame(quarantined, retainOrReplaceRendererRuntime(quarantined) {
+                providerCalls++
+                FakeRuntime(true)
+            })
+        }
+        assertFalse(quarantined.acceptsRequests)
+        assertEquals(0, quarantined.disposals)
+        assertEquals(0, providerCalls)
+    }
+
+    @Test
     fun unavailableReplacementIsRetainedForCleanupButCannotReceiveRequests() {
         val unavailable = FakeRuntime(false)
         val selected = retainOrReplaceRendererRuntime(null) { unavailable }

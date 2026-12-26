@@ -58,7 +58,9 @@ internal enum class JcefReadyResponseDisposition {
     COMPLETE,
 }
 
-/** Only a dispatched, identity-matched explicit abandoned-engine result can retire on stall. */
+/** A single expired dispatched request invalidates the shared renderer realm; an otherwise
+ * timely response must not outrun the overdue EDT retirement timer. Only a dispatched,
+ * identity-matched explicit abandoned-engine result can retire on stall. */
 internal fun readyResponseDisposition(
     deadlines: JcefReadyRequestDeadlines,
     requestId: String,

@@ -99,6 +99,27 @@ class JcefReadyRequestDeadlinesTest {
     }
 
     @Test
+    fun timelyResponseCannotBypassOverdueSharedRealmRetirement() {
+        var now = 0L
+        val deadlines = JcefReadyRequestDeadlines(10) { now }
+        assertTrue(deadlines.start("old"))
+        now = 9_000_000L
+        assertTrue(deadlines.start("recent"))
+        now = 10_000_000L // EDT timer delayed; old expired but recent has 9 ms left
+        assertTrue(deadlines.expired("old"))
+        assertFalse(deadlines.expired("recent"))
+        assertEquals(
+            JcefReadyResponseDisposition.RETIRE_TIMEOUT,
+            readyResponseDisposition(deadlines, "recent", true, true, "success", null),
+        )
+        deadlines.clear()
+        assertEquals(
+            JcefReadyResponseDisposition.IGNORE,
+            readyResponseDisposition(deadlines, "recent", true, true, "success", null),
+        )
+    }
+
+    @Test
     fun retirementCompletesRemainingCallbacksAndCleanupEvenWhenAConsumerThrows() {
         val trace = mutableListOf<String>()
         completeRendererRetirement(

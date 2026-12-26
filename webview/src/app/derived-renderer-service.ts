@@ -138,8 +138,12 @@ export class DerivedRendererService {
                     lease.release();
                     throw abortError();
                 }
+                const executionDeadline = performance.now() + this.timeoutMs[request.kind];
                 const execution = Promise.resolve().then(() => {
                     if (controller.signal.aborted) throw abortError();
+                    // A delayed microtask cannot begin engine work after the same
+                    // admitted execution deadline used by its result timer.
+                    if (performance.now() >= executionDeadline) throw new DerivedRendererTimeoutError();
                     return backend.render({
                         source: request.source,
                         config: request.config,
@@ -153,7 +157,7 @@ export class DerivedRendererService {
                 void execution.then(lease.release, lease.release);
                 let rendered: DerivedRendererBackendResult;
                 try {
-                    rendered = await withTimeout(execution, this.timeoutMs[request.kind], controller);
+                    rendered = await withTimeout(execution, executionDeadline, controller);
                 } catch (error) {
                     lease.abandon();
                     throw error;
@@ -249,7 +253,7 @@ type AdmissionLease = Readonly<{release: () => void; abandon: () => void}>;
  */
 class SerialAdmission {
     private active: {abandoned: boolean} | null = null;
-    private readonly waiters: Array<() => void> = [];
+    private readonly waiters: Array<() => boolean> = [];
     private readonly capacity: number;
 
     constructor(capacity: number) {
@@ -261,6 +265,7 @@ class SerialAdmission {
         if (this.active === null) return Promise.resolve(this.admitLease());
         if (this.waiters.length >= this.capacity) return Promise.reject(new DerivedRendererQueueFullError());
 
+        const deadline = performance.now() + waitMs;
         return new Promise((resolve, reject) => {
             const cleanup = () => {
                 const index = this.waiters.indexOf(admit);
@@ -270,13 +275,18 @@ class SerialAdmission {
             };
             const admit = () => {
                 cleanup();
-                // JS callbacks are synchronous here; no cancelled waiter may retain a slot.
+                // A backend settlement Promise reaction may beat an overdue timer task.
+                // Admission itself must reject an expired waiter; cancellation wins first.
                 if (signal.aborted) {
                     reject(abortError());
-                    this.next();
-                    return;
+                    return false;
+                }
+                if (performance.now() >= deadline) {
+                    reject(new DerivedRendererQueueTimeoutError());
+                    return false;
                 }
                 resolve(this.admitLease());
+                return true;
             };
             const onAbort = () => {
                 cleanup();
@@ -311,7 +321,12 @@ class SerialAdmission {
 
     private next(): void {
         this.active = null;
-        this.waiters.shift()?.();
+        // Skip expired/cancelled waiters without recursive handoffs. Only actual engine
+        // settlement reaches this path; do not give an abandoned active slot away.
+        let waiter: (() => boolean) | undefined;
+        while ((waiter = this.waiters.shift()) !== undefined) {
+            if (waiter()) return;
+        }
     }
 }
 
@@ -376,7 +391,7 @@ const abortError = (): Error => {
     return error;
 };
 
-const withTimeout = async <T>(promise: Promise<T>, timeoutMs: number, controller: AbortController): Promise<T> => {
+const withTimeout = async <T>(promise: Promise<T>, deadline: number, controller: AbortController): Promise<T> => {
     let timeoutId: ReturnType<typeof setTimeout> | undefined;
     let onAbort: (() => void) | undefined;
     const cancellation = new Promise<never>((_, reject) => {
@@ -388,10 +403,25 @@ const withTimeout = async <T>(promise: Promise<T>, timeoutMs: number, controller
         timeoutId = setTimeout(() => {
             reject(new DerivedRendererTimeoutError());
             controller.abort();
-        }, timeoutMs);
+        }, Math.max(0, Math.ceil(deadline - performance.now())));
     });
     try {
-        return await Promise.race([promise, timeout, cancellation]);
+        const result = await Promise.race([promise, timeout, cancellation]);
+        // Promise delivery precedes overdue timer tasks on a blocked event loop.
+        // The result cannot be accepted once the execution deadline elapsed.
+        if (performance.now() >= deadline) {
+            controller.abort();
+            throw new DerivedRendererTimeoutError();
+        }
+        return result;
+    } catch (error) {
+        // A real cancellation remains cancellation; late backend errors otherwise
+        // retain the same timeout classification as a delivered timer callback.
+        if (!controller.signal.aborted && performance.now() >= deadline) {
+            controller.abort();
+            throw new DerivedRendererTimeoutError();
+        }
+        throw error;
     } finally {
         if (timeoutId !== undefined) clearTimeout(timeoutId);
         if (onAbort) controller.signal.removeEventListener("abort", onAbort);

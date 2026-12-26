@@ -405,6 +405,7 @@ jobs:
               'resource-start-failure-rollback',
               'runtime-create-failure-rollback',
               'temp-root-cleanup-retry',
+              'terminal-startup-retirement-replacement',
               'runtime-create-latency',
               'mermaid-success',
               'mermaid-math-literal-fallback',
@@ -448,6 +449,12 @@ jobs:
           for marker in ('retainedAfterFailure=true', 'rootChanged=true', *resource_markers):
               if marker not in temp_cleanup_detail:
                   raise SystemExit(f"renderer temp-root recovery marker missing {marker}: {temp_cleanup_detail}")
+
+          terminal_detail = str(by_id['terminal-startup-retirement-replacement'].get('detail', ''))
+          for marker in ('callbacks=2', 'typedStartupFailure=true', 'retryable=false', 'reentryBlocked=true',
+                         'oldAccepts=false', 'cleanupComplete=true', 'replacementCalls=1', 'newOwner=true', *resource_markers):
+              if marker not in terminal_detail.split():
+                  raise SystemExit(f"renderer terminal startup replacement marker missing {marker}: {terminal_detail}")
 
           lifecycle_detail = str(by_id['repeated-create-dispose'].get('detail', ''))
           for marker in resource_markers:

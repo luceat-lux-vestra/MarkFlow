@@ -24,6 +24,17 @@ const deferred = () => {
 };
 const artifact = (source = "ok") => ({content: `<svg>${source}</svg>`, mediaType: "image/svg+xml"});
 const flush = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
+// Advance a monotonic clock and timer tasks independently to model a blocked
+// browser event loop whose Promise reactions run before overdue timer tasks.
+const controlledTime = t => {
+    let monotonic = 0;
+    t.mock.timers.enable({apis: ["setTimeout"]});
+    t.mock.method(performance, "now", () => monotonic);
+    return {
+        tick: ms => { monotonic += ms; t.mock.timers.tick(ms); },
+        advanceWithoutTimerTask: ms => { monotonic += ms; }
+    };
+};
 const instance = (backend, options = {}) => new DerivedRendererService({
     backends: {mermaid: {render: backend}, katex: {render: async () => ({content: "math", mediaType: "text/html"})}},
     timeoutMs: {mermaid: 10, katex: 10},
@@ -37,7 +48,7 @@ const render = (service, source, signal, kind = "mermaid") => service.render({
 });
 
 test("queue wait does not consume the later request's execution budget", async t => {
-    t.mock.timers.enable({apis: ["setTimeout"]});
+    const clock = controlledTime(t);
     const firstGate = deferred(), secondGate = deferred();
     const starts = [];
     const service = instance(({source}) => {
@@ -50,19 +61,19 @@ test("queue wait does not consume the later request's execution budget", async t
     const second = render(service, "second");
     await flush();
     assert.deepEqual(starts, ["first"]);
-    t.mock.timers.tick(8);
+    clock.tick(8);
     firstGate.resolve(artifact("first"));
     assert.equal((await first).status, "success");
     await flush();
     assert.deepEqual(starts, ["first", "second"]);
-    t.mock.timers.tick(5); // elapsed 13 since enqueue, only 5 since actual engine start
+    clock.tick(5); // elapsed 13 since enqueue, only 5 since actual engine start
     secondGate.resolve(artifact("second"));
     assert.equal((await second).status, "success");
     service.dispose();
 });
 
 test("queue wait expires before execution and a later request still starts", async t => {
-    t.mock.timers.enable({apis: ["setTimeout"]});
+    const clock = controlledTime(t);
     const gate = deferred();
     const starts = [];
     const service = instance(({source}) => {
@@ -73,7 +84,7 @@ test("queue wait expires before execution and a later request still starts", asy
     await flush();
     const queued = render(service, "queued");
     await flush();
-    t.mock.timers.tick(3);
+    clock.tick(3);
     const expired = await queued;
     assert.equal(expired.code, "TIMEOUT");
     assert.equal(expired.message, "renderer queue wait timed out");
@@ -85,8 +96,111 @@ test("queue wait expires before execution and a later request still starts", asy
     service.dispose();
 });
 
+test("expired queued waiter cannot be admitted by an earlier Promise handoff", async t => {
+    const clock = controlledTime(t);
+    const gate = deferred();
+    const starts = [];
+    const service = instance(({source}) => {
+        starts.push(source);
+        return source === "first" ? gate.promise : Promise.resolve(artifact(source));
+    }, {queueWaitMs: {mermaid: 5}, timeoutMs: {mermaid: 20}});
+    const first = render(service, "first");
+    await flush();
+    const expired = render(service, "expired");
+    await flush();
+    clock.advanceWithoutTimerTask(4);
+    const fresh = render(service, "fresh");
+    await flush();
+    clock.advanceWithoutTimerTask(1); // exact first wait deadline; timers not executed
+    gate.resolve(artifact("first"));
+    assert.equal((await first).status, "success");
+    const rejected = await expired;
+    assert.equal(rejected.code, "TIMEOUT");
+    assert.equal(rejected.message, "renderer queue wait timed out");
+    assert.equal((await fresh).status, "success");
+    assert.deepEqual(starts, ["first", "fresh"]);
+    service.dispose();
+});
+
+test("expired execution admission does not start an engine microtask", async t => {
+    const clock = controlledTime(t);
+    let engineStarts = 0;
+    const service = instance(async () => { engineStarts++; return artifact("unexpected"); },
+        {timeoutMs: {mermaid: 5}});
+    const pending = render(service, "expired engine start");
+    // The synchronous render already queued its admission continuation. Yield
+    // exactly once so it owns the lease and schedules execution, then delay
+    // the backend microtask after the monotonic execution deadline.
+    await Promise.resolve();
+    clock.advanceWithoutTimerTask(5);
+    assert.equal((await pending).code, "TIMEOUT");
+    assert.equal(engineStarts, 0);
+    service.dispose();
+});
+
+test("late actual engine settlement cannot outrun an overdue execution timer", async t => {
+    const clock = controlledTime(t);
+    const gate = deferred();
+    const service = instance(() => gate.promise, {timeoutMs: {mermaid: 5}});
+    const result = render(service, "late");
+    await flush();
+    clock.advanceWithoutTimerTask(5);
+    gate.resolve(artifact("late"));
+    assert.equal((await result).code, "TIMEOUT");
+    service.dispose();
+});
+
+test("late backend rejection is a timeout when its timer task was delayed", async t => {
+    const clock = controlledTime(t);
+    const gate = deferred();
+    const service = instance(() => gate.promise, {timeoutMs: {mermaid: 5}});
+    const pending = render(service, "late error");
+    await flush();
+    clock.advanceWithoutTimerTask(5);
+    gate.reject(new Error("backend failed after deadline"));
+    assert.equal((await pending).code, "TIMEOUT");
+    service.dispose();
+});
+
+test("explicit cancellation remains cancellation when the execution timer task is delayed", async t => {
+    const clock = controlledTime(t);
+    const gate = deferred();
+    const service = instance(() => gate.promise, {timeoutMs: {mermaid: 5}});
+    const controller = new AbortController();
+    const pending = render(service, "cancel", controller.signal);
+    await flush();
+    clock.advanceWithoutTimerTask(5);
+    controller.abort();
+    assert.equal((await pending).code, "CANCELLED");
+    gate.resolve(artifact("late"));
+    service.dispose();
+});
+
+test("expired capture microtask does not begin optional capture work", async t => {
+    const clock = controlledTime(t);
+    const parent = new AbortController();
+    let captureStarts = 0;
+    const result = captureWithinDeadline(async () => { captureStarts++; return "unexpected"; }, parent.signal, 5);
+    clock.advanceWithoutTimerTask(5);
+    assert.equal(await result, null);
+    assert.equal(captureStarts, 0);
+});
+
+test("late optional capture cannot outrun an overdue capture timer", async t => {
+    const clock = controlledTime(t);
+    const gate = deferred();
+    const parent = new AbortController();
+    let signal;
+    const result = captureWithinDeadline(s => { signal = s; return gate.promise; }, parent.signal, 5);
+    await flush();
+    clock.advanceWithoutTimerTask(5);
+    gate.resolve("late presentation");
+    assert.equal(await result, null);
+    assert.equal(signal.aborted, true);
+});
+
 test("noncooperative timed-out engine quarantines its slot until actual settlement", async t => {
-    t.mock.timers.enable({apis: ["setTimeout"]});
+    const clock = controlledTime(t);
     const gate = deferred();
     const starts = [];
     const service = instance(({source}) => {
@@ -95,11 +209,11 @@ test("noncooperative timed-out engine quarantines its slot until actual settleme
     }, {timeoutMs: {mermaid: 5}, queueWaitMs: {mermaid: 7}, maxRetries: {mermaid: 1}});
     const held = render(service, "held");
     await flush();
-    t.mock.timers.tick(5); // execution timeout, retry waits; original still running
+    clock.tick(5); // execution timeout, retry waits; original still running
     await flush();
     assert.deepEqual(starts, ["held"]);
     assert.equal((await render(service, "math", undefined, "katex")).status, "success");
-    t.mock.timers.tick(7);
+    clock.tick(7);
     assert.equal((await held).code, "BACKEND_STALLED");
     assert.deepEqual(starts, ["held"]);
     gate.resolve(artifact("late"));
@@ -110,7 +224,7 @@ test("noncooperative timed-out engine quarantines its slot until actual settleme
 });
 
 test("bounded queue rejects excess admission and queued cancellation frees its place", async t => {
-    t.mock.timers.enable({apis: ["setTimeout"]});
+    controlledTime(t);
     const gate = deferred();
     const starts = [];
     const service = instance(({source}) => {
@@ -135,7 +249,7 @@ test("bounded queue rejects excess admission and queued cancellation frees its p
 });
 
 test("active cancellation settles promptly and subsequent waiting detects a stalled backend", async t => {
-    t.mock.timers.enable({apis: ["setTimeout"]});
+    const clock = controlledTime(t);
     const gate = deferred();
     const service = instance(() => gate.promise);
     const controller = new AbortController();
@@ -145,7 +259,7 @@ test("active cancellation settles promptly and subsequent waiting detects a stal
     assert.equal((await pending).code, "CANCELLED");
     const later = render(service, "later");
     await flush();
-    t.mock.timers.tick(30);
+    clock.tick(30);
     assert.equal((await later).code, "BACKEND_STALLED");
     gate.reject(new Error("late backend failure"));
     await flush();
@@ -153,24 +267,24 @@ test("active cancellation settles promptly and subsequent waiting detects a stal
 });
 
 test("capture completes before deadline and preserves the optional artifact", async t => {
-    t.mock.timers.enable({apis: ["setTimeout"]});
+    const clock = controlledTime(t);
     const gate = deferred();
     const parent = new AbortController();
     const pending = captureWithinDeadline(() => gate.promise, parent.signal, 5);
     await flush();
-    t.mock.timers.tick(4);
+    clock.tick(4);
     gate.resolve("presentation");
     assert.equal(await pending, "presentation");
 });
 
 test("capture timeout aborts bounded stages even if the injected capture promise is held", async t => {
-    t.mock.timers.enable({apis: ["setTimeout"]});
+    const clock = controlledTime(t);
     const gate = deferred();
     const parent = new AbortController();
     let signal;
     const pending = captureWithinDeadline(s => { signal = s; return gate.promise; }, parent.signal, 5);
     await flush();
-    t.mock.timers.tick(5);
+    clock.tick(5);
     assert.equal(await pending, null);
     assert.equal(signal.aborted, true);
     gate.resolve("late");
@@ -178,7 +292,7 @@ test("capture timeout aborts bounded stages even if the injected capture promise
 });
 
 test("parent cancellation interrupts a pending stage and its cleanup, not the deadline clock", async t => {
-    t.mock.timers.enable({apis: ["setTimeout"]});
+    controlledTime(t);
     const gate = deferred();
     const parent = new AbortController();
     let cleaned = false;

@@ -376,18 +376,21 @@ class JcefDerivedRendererRuntime internal constructor(
         stopStartupDeadline()
         startupQueue.markTerminalFailure(message)
         val authoritativeMessage = requireNotNull(startupQueue.terminalFailureMessage)
-        val pending = startupQueue.drain()
-        pending.forEach { request ->
-            activeRequests.remove(request.requestId)
-            callbacks.remove(request.requestId)?.invoke(
-                failureResult(
-                    request,
-                    "BACKEND_UNAVAILABLE",
-                    retryable = false,
-                    authoritativeMessage,
-                )
-            )
+        // This startup queue cannot accept a late handshake or future work. Retire the
+        // realm before completing callbacks so the owner cannot select this dead runtime.
+        // Preserve the actual startup phase message and fail-closed cleanup gate.
+        retireOnEdt { request ->
+            failureResult(request, "BACKEND_UNAVAILABLE", retryable = false, authoritativeMessage)
         }
+    }
+
+    /** Controlled local probe only: exercise the same terminal startup disposition without
+     * relying on browser load speed or changing any configured deadline. */
+    internal fun failPendingStartupForDiagnostics() {
+        ApplicationManager.getApplication().assertIsDispatchThread()
+        check(!System.getProperty(DerivedRendererProbe.OUTPUT_PROPERTY).isNullOrBlank())
+        check(!disposed && !ready && !startupQueue.isEmpty)
+        failStartupTerminal("diagnostic terminal startup failure")
     }
 
     private fun armReadyDeadline() {
@@ -585,10 +588,17 @@ class JcefDerivedRendererRuntime internal constructor(
                 val queryDisposed = runCatching { messageQuery.dispose() }.isSuccess
                 val browserDisposed = runCatching { browser.dispose() }.isSuccess
                 try {
-                    MarkFlowWebviewResourceManager.release()
-                    // Keep replacement blocked during callbacks and on uncertain realm cleanup.
-                    retirementCleanupComplete = handlerRemoved && queryDisposed && browserDisposed
-                    if (!retirementCleanupComplete) LOG.warn("renderer retirement cleanup incomplete; replacement blocked")
+                    val resourceReleased = runCatching { MarkFlowWebviewResourceManager.release() }.isSuccess
+                    // JCEF disposal and handler removal may mark an object disposed/remove its
+                    // Java entry before native cleanup throws. A repeated call returning success
+                    // does not prove it completed. Never replay uncertain release/dispose steps or
+                    // allow a competing realm after partial retirement.
+                    retirementCleanupComplete = handlerRemoved && queryDisposed && browserDisposed && resourceReleased
+                    if (!retirementCleanupComplete) {
+                        LOG.warn("renderer retirement cleanup incomplete; replacement blocked: " +
+                            "handlerRemoved=$handlerRemoved queryDisposed=$queryDisposed " +
+                            "browserDisposed=$browserDisposed resourceReleased=$resourceReleased")
+                    }
                 } finally {
                     liveInstances.decrementAndGet()
                 }
