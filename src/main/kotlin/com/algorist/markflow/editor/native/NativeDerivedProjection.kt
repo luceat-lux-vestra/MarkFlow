@@ -36,19 +36,14 @@ internal data class NativeDerivedProjection(
  * Conservative native renderer-fragment planner for #148.
  *
  * Mermaid recognition reuses parser-proven fenced-code ranges from #145. Math scanning excludes
- * parser-proven fenced-code and inline-code ranges and leaves every ambiguous/unclosed construct as
- * exact source. It never reconstructs Markdown and never creates a mutable secondary model.
+ * all parser-owned literal code (including indented blocks) and leaves every ambiguous/unclosed
+ * construct as exact source. It never reconstructs Markdown and never creates a mutable secondary model.
  */
 internal object NativeDerivedProjectionPlanner {
     fun plan(basePlan: NativeProjectionPlan): List<NativeDerivedProjection> {
         if (basePlan.status != ProjectionPlanStatus.READY) return emptyList()
         val source = basePlan.identity.source
-        val excluded = basePlan.projections
-            .asSequence()
-            .filter { it.kind == NativeProjectionKind.CODE_FENCE || it.kind == NativeProjectionKind.INLINE_CODE }
-            .map { it.sourceRange }
-            .sortedBy { it.startOffset }
-            .toList()
+        val excluded = basePlan.literalCodeRanges()
 
         val mermaid = basePlan.projections
             .asSequence()
@@ -56,6 +51,7 @@ internal object NativeDerivedProjectionPlanner {
             .mapNotNull { projection -> mermaidProjection(source, projection.sourceRange) }
             .toList()
         val math = mathProjections(source, excluded)
+            .filterNot { fragment -> excluded.intersectsSourceRange(fragment.sourceRange) }
 
         return (mermaid + math)
             .sortedWith(

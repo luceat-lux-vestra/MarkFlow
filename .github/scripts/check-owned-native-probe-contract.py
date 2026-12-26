@@ -253,6 +253,16 @@ def validate(workflow, helper):
         "'realWideNarrowViewport=true', 'editorSchemes=light,dark', 'gridPaint=true', 'editUndoRedo=true', 'automaticRefresh=true',",
         "'tableSaveReopen=true', 'tableSourceStable=true',",
         "raise SystemExit(f'owned FileEditor empty/ragged table evidence incomplete: {tables}')",
+        'if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e \'"literal-code-editor-lifecycle"\' "$SOURCE_SHA" -- "$probe_source_path"; then',
+        'fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires literal-code-editor-lifecycle evidence; the historical producer is missing that case or could not be inspected"',
+        "    'literal-code-editor-lifecycle',\n",
+        "literal_code = str(by_id['literal-code-editor-lifecycle'].get('detail', ''))",
+        "literal_code_tokens = set(literal_code.split())",
+        "if not all(marker in literal_code_tokens for marker in (",
+        "'literalContexts=indent,quote,list,fence,inline', 'ordinaryMixed=true', 'editorSchemes=light,dark',",
+        "'standaloneReveal=true', 'zeroLiteralDerivedRequests=true', 'zeroLiteralImageWork=true',",
+        "'ordinaryMathReferencePreserved=true', 'noNavigation=true', 'editUndoRedo=true',",
+        "raise SystemExit(f'owned FileEditor literal code evidence incomplete: {literal_code}')",
         'if set(by_id) != required:',
         'history = str(by_id[\'history-state-reopen\'].get(\'detail\', \'\'))',
         "'platformHistoryXml=true', 'caretSelectionRestored=true', 'persistedScroll=true', 'sourceStable=true',",
@@ -410,7 +420,7 @@ def validate_table_evidence(helper):
     # Execute the actual isolated marker validator, including the rejection branch, rather than
     # testing a parallel reconstruction of its conditions.
     start = "tables = str(by_id['empty-ragged-table-editor-lifecycle'].get('detail', ''))"
-    end = "history = str(by_id['history-state-reopen'].get('detail', ''))"
+    end = "literal_code = str(by_id['literal-code-editor-lifecycle'].get('detail', ''))"
     code = compile(start + helper.split(start, 1)[1].split(end, 1)[0], 'owned-table-evidence', 'exec')
     markers = (
         'tableRows=5', 'tableColumns=3', 'alignment=true', 'explicitEmptyAnchors=true', 'virtualPadding=true', 'overflowIgnored=true',
@@ -440,6 +450,38 @@ def validate_table_evidence(helper):
     print(f'Owned empty/ragged table evidence: strict PASS plus {rejected} rejecting controls PASS')
 
 
+def validate_literal_code_evidence(helper):
+    start = "literal_code = str(by_id['literal-code-editor-lifecycle'].get('detail', ''))"
+    end = "history = str(by_id['history-state-reopen'].get('detail', ''))"
+    code = compile(start + helper.split(start, 1)[1].split(end, 1)[0], 'owned-literal-code-evidence', 'exec')
+    markers = (
+        'literalContexts=indent,quote,list,fence,inline', 'ordinaryMixed=true', 'editorSchemes=light,dark',
+        'standaloneReveal=true', 'zeroLiteralDerivedRequests=true', 'zeroLiteralImageWork=true',
+        'ordinaryMathReferencePreserved=true', 'noNavigation=true', 'editUndoRedo=true',
+        'saveReopen=true', 'sourceStable=true', 'automaticRefresh=true',
+    )
+
+    def accepts(detail):
+        try:
+            exec(code, {'by_id': {'literal-code-editor-lifecycle': {'detail': detail}}})
+            return True
+        except SystemExit:
+            return False
+
+    require(accepts(' '.join(markers)), 'complete literal code proof rejected')
+    rejected = 0
+    for index, marker in enumerate(markers):
+        for bad in (None, 'prefix' + marker, marker + 'suffix'):
+            tokens = list(markers)
+            if bad is None:
+                tokens.pop(index)
+            else:
+                tokens[index] = bad
+            require(not accepts(' '.join(tokens)), f'corrupt literal code proof accepted: {marker}: {bad}')
+            rejected += 1
+    print(f'Owned literal code evidence: strict PASS plus {rejected} rejecting controls PASS')
+
+
 def main():
     workflow, helper = (Path(p).read_text() for p in sys.argv[1:])
 
@@ -447,6 +489,7 @@ def main():
     validate_restart_seed_observation(helper)
     validate_restart_evidence(helper)
     validate_table_evidence(helper)
+    validate_literal_code_evidence(helper)
 
     mutations = [
         (workflow.replace("  NATIVE_FLOOR_PLATFORM: '2026.3'", "  NATIVE_FLOOR_PLATFORM: '2026.2.3'", 1), helper),
@@ -466,6 +509,11 @@ def main():
         (workflow, helper.replace("    'empty-ragged-table-editor-lifecycle',\n", '', 1)),
         (workflow, helper.replace("'tableRows=5'", "'tableRows=0'", 1)),
         (workflow, helper.replace("table_tokens = set(tables.split())", "table_tokens = tables", 1)),
+        (workflow, helper.replace('grep -Fq -e \'"literal-code-editor-lifecycle"\'', 'grep -Fq -e \'"other-case"\'', 1)),
+        (workflow, helper.replace("    'literal-code-editor-lifecycle',\n", '', 1)),
+        (workflow, helper.replace("'zeroLiteralDerivedRequests=true'", "'zeroLiteralDerivedRequests=false'", 1)),
+        (workflow, helper.replace("literal_code_tokens = set(literal_code.split())", "literal_code_tokens = literal_code", 1)),
+        (workflow, helper.replace("raise SystemExit(f'owned FileEditor literal code evidence incomplete: {literal_code}')", "pass", 1)),
         (workflow, helper.replace("raise SystemExit(f'owned FileEditor empty/ragged table evidence incomplete: {tables}')", "pass", 1)),
         (workflow.replace("navigation_tokens = set(navigation.split())", "navigation_tokens = navigation", 1), helper),
         (workflow, helper.replace("'automaticRefresh=true', 'saveReopen=true', 'sourceStable=true',", "'sourceStable=true',", 1)),

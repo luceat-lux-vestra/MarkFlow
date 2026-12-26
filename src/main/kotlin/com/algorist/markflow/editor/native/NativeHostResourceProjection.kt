@@ -20,7 +20,7 @@ internal data class NativeHostResourceProjection(
  * Conservative #147 scanner layered on the parser-proven #145 plan. References use the
  * parser-owned source range and destination before scanning explicit inline targets.
  *
- * Code spans/fences and reference-definition lines are excluded. Supported host intents are
+ * Parser-owned literal code and reference-definition lines are excluded. Supported host intents are
  * limited to document-relative image targets and explicit HTTP(S) links. Unsupported/ambiguous
  * constructs remain exact source and acquire no host capability.
  */
@@ -34,12 +34,7 @@ internal object NativeHostResourceProjectionPlanner {
     fun plan(basePlan: NativeProjectionPlan): List<NativeHostResourceProjection> {
         if (basePlan.status != ProjectionPlanStatus.READY) return emptyList()
         val source = basePlan.identity.source
-        val parserExcluded = basePlan.projections
-            .asSequence()
-            .filter { it.kind == NativeProjectionKind.CODE_FENCE || it.kind == NativeProjectionKind.INLINE_CODE }
-            .map { it.sourceRange }
-            .sortedBy { it.startOffset }
-            .toList()
+        val parserExcluded = basePlan.literalCodeRanges()
         val definitions = collectDefinitions(source, parserExcluded)
         val excluded = (parserExcluded + definitions.ranges).sortedBy { it.startOffset }
         val output = mutableListOf<NativeHostResourceProjection>()
@@ -152,11 +147,13 @@ internal object NativeHostResourceProjectionPlanner {
 
         output += wrappedHttpAutolinkResources(basePlan, source)
 
-        return output.sortedWith(
-            compareBy<NativeHostResourceProjection> { it.sourceRange.startOffset }
-                .thenBy { it.sourceRange.endOffset }
-                .thenBy { it.kind.ordinal }
-        )
+        return output
+            .filterNot { resource -> parserExcluded.intersectsSourceRange(resource.sourceRange) }
+            .sortedWith(
+                compareBy<NativeHostResourceProjection> { it.sourceRange.startOffset }
+                    .thenBy { it.sourceRange.endOffset }
+                    .thenBy { it.kind.ordinal }
+            )
     }
 
     internal fun exactReferenceDestination(source: String, destination: ProjectionRange, image: Boolean): String? {
