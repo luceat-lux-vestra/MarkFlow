@@ -201,21 +201,8 @@ evidence = json.loads(path.read_text(encoding='utf-8'))
 expected_jcef = os.environ['EXPECT_JCEF'] == 'true'
 expect_process_restart = os.environ['EXPECT_PROCESS_RESTART'] == 'true'
 
-# Always emit the raw proof ledger before enforcing PASS so an INCOMPLETE/FAIL
-# remains diagnosable from the Actions log without downloading the artifact.
-print(
-    f"owned FileEditor raw evidence: verdict={evidence.get('verdict')} "
-    f"mode={'JCEF' if expected_jcef else 'NO_JCEF'} "
-    f"ideBuild={evidence.get('ideBuild')}"
-)
-for case in evidence.get('cases') or []:
-    print(
-        f"case {case.get('id')}: outcome={case.get('outcome')} "
-        f"detail={case.get('detail')}"
-    )
-for snapshot in evidence.get('resourceSnapshots') or []:
-    print(f"resource: {snapshot}")
-
+# The pinned marker CLI has already printed the raw proof before validating
+# markers. The full ledger, schema and lifecycle gates remain mandatory below.
 if evidence.get('ideBuild') != os.environ['NATIVE_EXPECTED_IDE_BUILD']:
     raise SystemExit(f"unexpected owned FileEditor IDE build: {evidence.get('ideBuild')}")
 if evidence.get('schemaVersion') != 1:

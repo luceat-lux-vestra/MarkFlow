@@ -58,12 +58,41 @@ def validate_report(report: dict, expect_jcef: bool) -> None:
         validate_marker_case(case_id, rows[0].get('detail'), expect_jcef)
 
 
+def print_raw_ledger(report: dict, expect_jcef: bool) -> None:
+    # Emit the actual report before any marker or full ledger rejection. In an
+    # incomplete run the earlier non-marker case can be the root cause.
+    if not isinstance(report, dict):
+        raise ValueError('owned FileEditor invalid runtime evidence object')
+    print(
+        f"owned FileEditor raw evidence: verdict={report.get('verdict')} "
+        f"mode={'JCEF' if expect_jcef else 'NO_JCEF'} "
+        f"ideBuild={report.get('ideBuild')}"
+    )
+    cases = report.get('cases')
+    if isinstance(cases, list):
+        for case in cases:
+            if isinstance(case, dict):
+                print(f"case {case.get('id')}: outcome={case.get('outcome')} detail={case.get('detail')}")
+            else:
+                print('case: invalid evidence row')
+    snapshots = report.get('resourceSnapshots')
+    if isinstance(snapshots, list):
+        for snapshot in snapshots:
+            print(f"resource: {snapshot}")
+    sys.stdout.flush()
+
+
 def main() -> None:
     if len(sys.argv) != 3 or sys.argv[2] not in ('true', 'false'):
         raise SystemExit('usage: owned_native_evidence_markers.py <evidence.json> <true|false>')
     try:
-        report = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
-        validate_report(report, sys.argv[2] == 'true')
+        path = Path(sys.argv[1])
+        if not path.is_file():
+            raise ValueError(f'owned FileEditor runtime evidence did not produce {path}')
+        report = json.loads(path.read_text(encoding='utf-8'))
+        expect_jcef = sys.argv[2] == 'true'
+        print_raw_ledger(report, expect_jcef)
+        validate_report(report, expect_jcef)
     except (OSError, ValueError) as error:
         raise SystemExit(str(error)) from None
     print('Owned FileEditor exact table, literal and mixed renderer markers PASS')

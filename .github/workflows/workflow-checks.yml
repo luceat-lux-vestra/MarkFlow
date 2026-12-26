@@ -92,7 +92,7 @@ jobs:
           python3 .github/scripts/targeted-e2e-selection.py --self-test
           python3 .github/scripts/targeted-e2e-selection.py --root . --self-test
           bash .github/scripts/install-starter-jcef-apparmor.sh --self-test
-          python3 .github/scripts/check-owned-native-probe-contract.py .github/workflows/native-runtime-evidence.yml .github/scripts/run-owned-native-file-editor-probe.sh
+          python3 -I .github/scripts/check-owned-native-probe-contract.py .github/workflows/native-runtime-evidence.yml .github/scripts/run-owned-native-file-editor-probe.sh
 
       - name: Verify full differential cadence regression fixtures
         run: python3 .github/scripts/check-full-differential-cadence.py

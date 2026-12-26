@@ -9,6 +9,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+# Resolve the exact repository sibling even when Python uses isolated mode.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from owned_native_evidence_markers import validate_marker_case, validate_report
 
 DIRECT = {
@@ -533,12 +535,29 @@ def validate_marker_report_cli(table, literal, common):
     with tempfile.TemporaryDirectory() as tmp:
         evidence = Path(tmp) / 'evidence.json'
 
-        def run(report, mode: str, *, should_pass: bool) -> None:
+        def run(report, mode: str, *, should_pass: bool) -> subprocess.CompletedProcess[str]:
             evidence.write_text(json.dumps(report), encoding='utf-8')
             result = subprocess.run([sys.executable, '-I', str(validator), str(evidence), mode],
                                     cwd=tmp, capture_output=True, text=True, check=False)
             require((result.returncode == 0) == should_pass, 'owned marker CLI verdict mismatch')
             require('Traceback' not in result.stderr, 'owned marker CLI obscured evidence verdict')
+            return result
+
+        for expect_jcef, mode in ((True, 'true'), (False, 'false')):
+            report = {
+                'expectJcef': expect_jcef, 'verdict': 'INCOMPLETE', 'ideBuild': 'fixture-IDE',
+                'cases': [{'id': 'runtime-boundary', 'outcome': 'FAIL', 'detail': 'controlled first-case failure'}],
+                'resourceSnapshots': [{'name': 'baseline', 'ownedEditors': 0}],
+            }
+            result = run(report, mode, should_pass=False)
+            require('owned FileEditor raw evidence: verdict=INCOMPLETE mode=' + ('JCEF' if expect_jcef else 'NO_JCEF') +
+                    ' ideBuild=fixture-IDE' in result.stdout, 'incomplete marker proof omitted raw ledger')
+            require('case runtime-boundary: outcome=FAIL detail=controlled first-case failure' in result.stdout,
+                    'incomplete marker proof omitted original case failure')
+            require("resource: {'name': 'baseline', 'ownedEditors': 0}" in result.stdout,
+                    'incomplete marker proof omitted resource snapshot')
+            require('markers PASS' not in result.stdout, 'incomplete marker proof reported success')
+            rejected += 1
 
         for expect_jcef, mode, marker, wrong in (
             (True, 'true', 'jcefArtifacts=2', 'noJcefSourceFallback=true'),
@@ -568,12 +587,23 @@ def validate_marker_report_cli(table, literal, common):
                     broken['cases'][-1]['detail'] = ' '.join(common)
                 else:
                     broken['cases'][-1]['detail'] += ' ' + wrong
-                run(broken, mode, should_pass=False)
+                result = run(broken, mode, should_pass=False)
+                if mutation in ('failed-case', 'missing-marker'):
+                    row = broken['cases'][-1]
+                    require(f"case {row['id']}: outcome={row['outcome']} detail={row['detail']}" in result.stdout,
+                            'rejected marker proof omitted its original case detail')
+                    require('markers PASS' not in result.stdout, 'rejected marker proof reported success')
                 rejected += 1
         evidence.write_text('{malformed', encoding='utf-8')
         invalid = subprocess.run([sys.executable, '-I', str(validator), str(evidence), 'true'],
                                  cwd=tmp, capture_output=True, text=True, check=False)
         require(invalid.returncode != 0 and 'Traceback' not in invalid.stderr, 'malformed marker JSON must fail closed')
+        rejected += 1
+        evidence.unlink()
+        missing = subprocess.run([sys.executable, '-I', str(validator), str(evidence), 'true'],
+                                 cwd=tmp, capture_output=True, text=True, check=False)
+        require(missing.returncode != 0 and 'runtime evidence did not produce' in missing.stderr,
+                'missing marker evidence must preserve the diagnostic and fail closed')
         rejected += 1
     print(f'Owned pinned marker CLI: both modes PASS plus {rejected} rejecting controls PASS')
 
