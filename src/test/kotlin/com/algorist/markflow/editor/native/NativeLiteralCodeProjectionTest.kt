@@ -159,6 +159,36 @@ Real ${'$'}ok${'$'} and ${'$'}${'$'}display${'$'}${'$'}.
     }
 
     @Test
+    fun overlappingImageIntentRequiresParserSelectedDestination() {
+        // Safely ambiguous image description: the parser and lexical label scanner disagree on
+        // the destination. Do not invoke a resolver or grant either inferred destination.
+        val delimiter = 96.toChar()
+        val ambiguous = "![${delimiter}](a.png (${delimiter}](b(c.png))"
+        val source = "$ambiguous [ordinary](https://example.invalid/prose)"
+        val base = plan(source)
+        val image = base.parserOwnedImageRanges.single()
+        val selected = requireNotNull(base.parserInlineDestinationRanges[image])
+        assertEquals("b(c.png)", source.substring(selected.startOffset, selected.endOffset))
+        assertEquals(listOf("https://example.invalid/prose"),
+            NativeHostResourceProjectionPlanner.plan(base).map { it.target })
+    }
+
+    @Test
+    fun overlappingEnclosingLinkRequiresExactParserActivation() {
+        val source = "[![Example `\$x\$`](diagram.png)](https://example.invalid/outer)"
+        val base = plan(source)
+        val link = base.projections.single { it.kind == NativeProjectionKind.LINK }
+        val destination = requireNotNull(base.parserInlineDestinationRanges[link.sourceRange])
+        assertEquals("https://example.invalid/outer", source.substring(destination.startOffset, destination.endOffset))
+        val valid = NativeHostResourceProjectionPlanner.plan(base).single()
+        assertEquals(link.contentRanges.single(), valid.activationRange)
+        val wrongActivation = base.copy(projections = base.projections.map {
+            if (it == link) it.copy(contentRanges = listOf(ProjectionRange(1, 2))) else it
+        })
+        assertTrue(NativeHostResourceProjectionPlanner.plan(wrongActivation).isEmpty())
+    }
+
+    @Test
     fun parserLiteralOnlyMetadataCannotGrantAPartialHostResource() {
         // A synthetic range models presentation-suppressed code, but no parser-owned outer
         // IMAGE/LINK has been established. The metadata can subtract, never add host authority.

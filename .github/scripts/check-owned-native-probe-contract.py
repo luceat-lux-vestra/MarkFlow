@@ -262,7 +262,7 @@ def validate(workflow, helper):
         "'literalContexts=indent,quote,list,fence,inline', 'ordinaryMixed=true', 'editorSchemes=light,dark',",
         "'standaloneReveal=true', 'zeroLiteralDerivedRequests=true', 'zeroLiteralImageWork=true',",
         "'ordinaryMathReferencePreserved=true', 'imageDescriptionLiteral=true', 'outerImageHostPreserved=true',",
-        "'enclosingLinkHostPreserved=true', 'noNavigation=true', 'editUndoRedo=true',",
+        "'enclosingLinkHostPreserved=true', 'parserDestinationAgreement=true', 'noNavigation=true', 'editUndoRedo=true',",
         "raise SystemExit(f'owned FileEditor literal code evidence incomplete: {literal_code}')",
         'if set(by_id) != required:',
         'history = str(by_id[\'history-state-reopen\'].get(\'detail\', \'\'))',
@@ -459,7 +459,7 @@ def validate_literal_code_evidence(helper):
         'literalContexts=indent,quote,list,fence,inline', 'ordinaryMixed=true', 'editorSchemes=light,dark',
         'standaloneReveal=true', 'zeroLiteralDerivedRequests=true', 'zeroLiteralImageWork=true',
         'ordinaryMathReferencePreserved=true', 'imageDescriptionLiteral=true', 'outerImageHostPreserved=true',
-        'enclosingLinkHostPreserved=true', 'noNavigation=true', 'editUndoRedo=true',
+        'enclosingLinkHostPreserved=true', 'parserDestinationAgreement=true', 'noNavigation=true', 'editUndoRedo=true',
         'saveReopen=true', 'sourceStable=true', 'automaticRefresh=true',
     )
 

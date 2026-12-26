@@ -42,9 +42,9 @@ internal object NativeHostResourceProjectionPlanner {
         val projectedLiteral = SourceRangeExclusions(basePlan.projections.literalProjectionRanges())
         val definitions = collectDefinitions(source, literal)
         val excluded = SourceRangeExclusions(projectedLiteral.ranges + definitions.ranges)
-        val literalContainerRanges = basePlan.parserOwnedImageRanges +
-            basePlan.projections.asSequence().filter { it.kind == NativeProjectionKind.LINK }
-                .map { it.sourceRange }.toSet()
+        val linksByRange = basePlan.projections.asSequence()
+            .filter { it.kind == NativeProjectionKind.LINK }
+            .associateBy { it.sourceRange }
         val output = mutableListOf<NativeHostResourceProjection>()
         // Index exact parser-owned reference syntax by start. Reference authority does not require
         // the legacy line scanner to recognize the definition (e.g. inside block quotes or list
@@ -161,8 +161,9 @@ internal object NativeHostResourceProjectionPlanner {
                 val range = resource.sourceRange
                 projectedLiteral.intersects(range) ||
                     (literal.intersects(range) && (
-                        range !in literalContainerRanges || literal.covering(range.startOffset) != null ||
-                            literal.covering(range.endOffset - 1) != null
+                        literal.covering(range.startOffset) != null ||
+                            literal.covering(range.endOffset - 1) != null ||
+                            !matchesParserContainerDestination(basePlan, resource, linksByRange)
                         ))
             }
             .sortedWith(
@@ -170,6 +171,31 @@ internal object NativeHostResourceProjectionPlanner {
                     .thenBy { it.sourceRange.endOffset }
                     .thenBy { it.kind.ordinal }
             )
+    }
+
+    /**
+     * A literal span within an image description can make a lexical bracket/target scan disagree
+     * with the parser even when the enclosing source endpoints agree. The overlap exception
+     * therefore preserves an existing intent only if both the parser-selected destination and,
+     * for links, activation range agree exactly. Mismatches remain source, not a new host intent.
+     */
+    private fun matchesParserContainerDestination(
+        plan: NativeProjectionPlan,
+        resource: NativeHostResourceProjection,
+        linksByRange: Map<ProjectionRange, NativeProjection>,
+    ): Boolean {
+        val range = resource.sourceRange
+        val image = resource.kind == NativeHostResourceKind.LOCAL_IMAGE
+        val destination = if (image) {
+            if (range !in plan.parserOwnedImageRanges || resource.activationRange != null) return false
+            plan.imageReferenceDestinations[range] ?: plan.parserInlineDestinationRanges[range]
+        } else {
+            val link = linksByRange[range] ?: return false
+            val activation = link.contentRanges.singleOrNull() ?: return false
+            if (resource.activationRange != activation) return false
+            link.resolvedReferenceDestination ?: plan.parserInlineDestinationRanges[range]
+        } ?: return false
+        return exactReferenceDestination(plan.identity.source, destination, image) == resource.target
     }
 
     internal fun exactReferenceDestination(source: String, destination: ProjectionRange, image: Boolean): String? {

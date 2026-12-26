@@ -152,6 +152,9 @@ internal data class NativeProjectionPlan(
     // can contain code spans even though their children have no ordinary projection.
     val parserLiteralCodeRanges: List<ProjectionRange> = projections.literalProjectionRanges(),
     val parserOwnedImageRanges: Set<ProjectionRange> = emptySet(),
+    // Exact parser-selected inline destination for an IMAGE or LINK source range. This is
+    // comparison evidence for existing host intents, never a new resource-intent producer.
+    val parserInlineDestinationRanges: Map<ProjectionRange, ProjectionRange> = emptyMap(),
 )
 
 /**
@@ -223,6 +226,7 @@ internal object NativeMarkdownProjectionPlanner {
                 imageReferenceDestinations = imageReferenceDestinations.toMap(),
                 parserLiteralCodeRanges = rangeAuthority.literalCode,
                 parserOwnedImageRanges = rangeAuthority.images,
+                parserInlineDestinationRanges = rangeAuthority.inlineDestinations,
             )
         } catch (failure: Exception) {
             if (failure is ProcessCanceledException) throw failure
@@ -830,11 +834,19 @@ internal object NativeMarkdownProjectionPlanner {
     private data class ParserRangeAuthority(
         val literalCode: List<ProjectionRange>,
         val images: Set<ProjectionRange>,
+        val inlineDestinations: Map<ProjectionRange, ProjectionRange>,
     )
 
     private fun validateTree(root: ASTNode, source: String): ParserRangeAuthority {
         val literalCode = mutableListOf<ProjectionRange>()
         val images = linkedSetOf<ProjectionRange>()
+        val inlineDestinations = linkedMapOf<ProjectionRange, ProjectionRange>()
+        fun inlineDestination(node: ASTNode): ProjectionRange? {
+            if (node.type != MarkdownElementTypes.INLINE_LINK) return null
+            val destination = node.children.singleOrNull { it.type == MarkdownElementTypes.LINK_DESTINATION }
+                ?: return null
+            return projectionRangeOrNull(destination.startOffset, destination.endOffset, source)
+        }
         fun validate(node: ASTNode, parent: ASTNode?, index: Int) {
             check(node.startOffset >= 0)
             check(node.endOffset >= node.startOffset)
@@ -854,13 +866,21 @@ internal object NativeMarkdownProjectionPlanner {
                 when (node.type) {
                     MarkdownElementTypes.CODE_SPAN, MarkdownElementTypes.CODE_FENCE, MarkdownElementTypes.CODE_BLOCK ->
                         literalCode += ProjectionRange(node.startOffset, node.endOffset)
-                    MarkdownElementTypes.IMAGE -> images += ProjectionRange(node.startOffset, node.endOffset)
+                    MarkdownElementTypes.IMAGE -> {
+                        val range = ProjectionRange(node.startOffset, node.endOffset)
+                        images += range
+                        node.children.singleOrNull { it.type == MarkdownElementTypes.INLINE_LINK }
+                            ?.let(::inlineDestination)?.let { inlineDestinations[range] = it }
+                    }
+                    MarkdownElementTypes.INLINE_LINK -> inlineDestination(node)?.let {
+                        inlineDestinations[ProjectionRange(node.startOffset, node.endOffset)] = it
+                    }
                 }
             }
             node.children.forEachIndexed { childIndex, child -> validate(child, node, childIndex) }
         }
         validate(root, null, -1)
-        return ParserRangeAuthority(literalCode.toList(), images.toSet())
+        return ParserRangeAuthority(literalCode.toList(), images.toSet(), inlineDestinations.toMap())
     }
 
     private val BLOCK_KINDS = setOf(

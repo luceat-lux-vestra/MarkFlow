@@ -1094,6 +1094,8 @@ A *rich* paragraph.
             val imageReference = "\$image-reference\$"
             val imageOuter = "\$image-outer\$"
             val localAsset = "literal-control.png"
+            val delimiter = 96.toChar()
+            val ambiguousImage = "![${delimiter}](a.png (${delimiter}](b(c.png))"
             val mixed = """
                 > Quoted paragraph.
                 >
@@ -1114,6 +1116,8 @@ A *rich* paragraph.
                 ![Reference `$imageReference`][literal-image]
 
                 [![Enclosing `$imageOuter`]($localAsset)](https://example.invalid/outer)
+
+                $ambiguousImage
 
                 Real ${'$'}x+1${'$'} [ordinary](https://example.invalid/ordinary) [real][actual].
 
@@ -1188,6 +1192,13 @@ A *rich* paragraph.
                                     projection.kind == NativeProjectionKind.INLINE_CODE && projection.sourceRange.contains(offset)
                                 }
                         })
+                        val ambiguousStart = expected.indexOf(ambiguousImage)
+                        check(ambiguousStart >= 0)
+                        val ambiguousRange = ProjectionRange(ambiguousStart, ambiguousStart + ambiguousImage.length)
+                        check(ambiguousRange in plan.parserOwnedImageRanges)
+                        val chosenDestination = requireNotNull(plan.parserInlineDestinationRanges[ambiguousRange])
+                        check(expected.substring(chosenDestination.startOffset, chosenDestination.endOffset) == "b(c.png)")
+                        check(resources.none { it.sourceRange.intersects(ambiguousRange.startOffset, ambiguousRange.endOffset) })
                         val containingResources = resources.filter { literal.intersects(it.sourceRange) }
                         check(containingResources.map { it.target } == expectedTargets.take(3))
                         check(containingResources.take(2).all {
@@ -1300,7 +1311,7 @@ A *rich* paragraph.
             return "literalContexts=indent,quote,list,fence,inline ordinaryMixed=true editorSchemes=light,dark " +
                 "standaloneReveal=true zeroLiteralDerivedRequests=true zeroLiteralImageWork=true " +
                 "ordinaryMathReferencePreserved=true imageDescriptionLiteral=true outerImageHostPreserved=true " +
-                "enclosingLinkHostPreserved=true noNavigation=true editUndoRedo=true automaticRefresh=true " +
+                "enclosingLinkHostPreserved=true parserDestinationAgreement=true noNavigation=true editUndoRedo=true automaticRefresh=true " +
                 "saveReopen=true sourceStable=true"
         }
 

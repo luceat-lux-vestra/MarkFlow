@@ -284,7 +284,7 @@ if not all(marker in literal_code_tokens for marker in (
     'literalContexts=indent,quote,list,fence,inline', 'ordinaryMixed=true', 'editorSchemes=light,dark',
     'standaloneReveal=true', 'zeroLiteralDerivedRequests=true', 'zeroLiteralImageWork=true',
     'ordinaryMathReferencePreserved=true', 'imageDescriptionLiteral=true', 'outerImageHostPreserved=true',
-    'enclosingLinkHostPreserved=true', 'noNavigation=true', 'editUndoRedo=true',
+    'enclosingLinkHostPreserved=true', 'parserDestinationAgreement=true', 'noNavigation=true', 'editUndoRedo=true',
     'saveReopen=true', 'sourceStable=true', 'automaticRefresh=true',
 )):
     raise SystemExit(f'owned FileEditor literal code evidence incomplete: {literal_code}')
