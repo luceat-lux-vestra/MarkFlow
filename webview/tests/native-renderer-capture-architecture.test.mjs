@@ -3,6 +3,7 @@ import {readFile} from "node:fs/promises";
 import test from "node:test";
 
 const bootstrap = await readFile(new URL("../src/renderer/derived-renderer-bootstrap.ts", import.meta.url), "utf8");
+const captureDimensions = await readFile(new URL("../src/app/derived-renderer-capture-dimensions.ts", import.meta.url), "utf8");
 const mermaidBrowserAcceptance = await readFile(new URL("./mermaid-browser-acceptance.html", import.meta.url), "utf8");
 const packageJson = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
 const packageLock = JSON.parse(await readFile(new URL("../package-lock.json", import.meta.url), "utf8"));
@@ -64,9 +65,14 @@ test("capture wiring tolerates formatting but requires deadline, owner and pre-s
 });
 
 test("capture is bounded before raster allocation", () => {
-    assert.match(bootstrap, /MAX_CAPTURE_DIMENSION = 4096/);
-    assert.match(bootstrap, /MAX_CAPTURE_PIXELS = 8 \* 1024 \* 1024/);
-    assert.match(bootstrap, /Math\.sqrt\(MAX_CAPTURE_PIXELS \/ \(width \* height\)\)/);
+    assert.match(bootstrap, /import \{boundedDimensions, MAX_CAPTURE_DIMENSION\} from "\.\.\/app\/derived-renderer-capture-dimensions"/);
+    assert.match(captureDimensions, /MAX_CAPTURE_DIMENSION = 4096/);
+    assert.match(captureDimensions, /MAX_CAPTURE_PIXELS = 8 \* 1024 \* 1024/);
+    assert.match(captureDimensions, /Math\.sqrt\(MAX_CAPTURE_PIXELS \/ \(width \* height\)\)/);
+    assert.match(functionSection("captureSvg", "measureSvgDimensions"),
+        /const dimensions = boundedDimensions\(rawDimensions\.width, rawDimensions\.height\);[\s\S]*?rasterizeSvg\(serialized, dimensions\.width, dimensions\.height, signal\)/);
+    assert.match(functionSection("captureKatex", "cloneWithComputedStyles"),
+        /const dimensions = boundedDimensions\(rect\.width, rect\.height\);[\s\S]*?rasterizeSvg\(foreignObjectSvg, dimensions\.width, dimensions\.height, signal\)/);
     assert.match(bootstrap, /canvas\.width = width/);
     assert.match(bootstrap, /canvas\.height = height/);
 });

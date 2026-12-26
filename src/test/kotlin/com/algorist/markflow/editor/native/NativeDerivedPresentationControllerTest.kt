@@ -459,6 +459,57 @@ class NativeDerivedPresentationControllerTest : BasePlatformTestCase() {
         assertEquals(1, controller.evidenceSnapshot().ownedInlays)
     }
 
+    fun testRasterBudgetRejectionKeepsExactSourceAndReleasesDerivedFolds() {
+        myFixture.configureByText("raster-budget-fallback.md", representativeSource())
+        val editor = myFixture.editor
+        editor.caretModel.moveToOffset(editor.document.text.indexOf("Plain body") + 2)
+        val original = editor.document.text
+        val originalStamp = editor.document.modificationStamp
+        val runtime = DeferredRuntime()
+        val decodeTasks = ArrayDeque<() -> Unit>()
+        val controller = NativeDerivedPresentationController(
+            editor = editor,
+            runtime = runtime,
+            settingsProvider = { runtimeSettings() },
+            richPresentationEnabled = { true },
+            executeArtifactDecode = { decodeTasks.addLast(it) },
+        )
+        Disposer.register(testRootDisposable, controller)
+
+        // Match actual PNG dimensions to the metadata. Otherwise a rejected
+        // result could merely be the independent PNG/metadata mismatch guard.
+        fun png(width: Int, height: Int): DerivedRendererPresentationArtifact {
+            val output = ByteArrayOutputStream()
+            check(ImageIO.write(BufferedImage(width, height, BufferedImage.TYPE_BYTE_GRAY), "png", output))
+            return DerivedRendererPresentationArtifact(
+                mediaType = "image/png",
+                contentBase64 = Base64.getEncoder().encodeToString(output.toByteArray()),
+                width = width,
+                height = height,
+            )
+        }
+        val rejected = listOf(png(2897, 2897), png(4097, 1), png(1, 4097))
+        controller.applyPlan(plan(configGeneration = 1L))
+        assertEquals(3, runtime.rendered.size)
+        assertEquals(3, controller.evidenceSnapshot().ownedFolds)
+        for ((rendered, artifact) in runtime.rendered.zip(rejected)) {
+            rendered.callback(successWithPng(rendered.request).copy(presentationArtifact = artifact))
+        }
+        assertEquals(3, decodeTasks.size)
+        while (decodeTasks.isNotEmpty()) decodeTasks.removeFirst().invoke()
+        UIUtil.dispatchAllInvocationEvents()
+        val evidence = controller.evidenceSnapshot()
+        assertEquals(0, evidence.pendingRequests)
+        assertEquals(3L, evidence.missingArtifacts)
+        assertEquals(0L, evidence.rendererFailures)
+        assertEquals(0, evidence.decodedArtifacts)
+        assertEquals(0, evidence.ownedInlays)
+        assertEquals(0, evidence.ownedFolds)
+        assertEquals(0, evidence.collapsedFolds)
+        assertEquals(original, editor.document.text)
+        assertEquals(originalStamp, editor.document.modificationStamp)
+    }
+
     fun testMermaidPresentationWidthUsesNativeArtifactSafetyBound() {
         assertNull(normalizeMermaidPresentationWidth(0))
         assertEquals(1, normalizeMermaidPresentationWidth(1))
