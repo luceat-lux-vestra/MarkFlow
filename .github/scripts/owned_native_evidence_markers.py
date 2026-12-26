@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""Exact marker checks shared by the real owned-editor gate and its fixtures."""
+
+import json
+import sys
+from pathlib import Path
+
+TABLE = 'empty-ragged-table-editor-lifecycle'
+LITERAL = 'literal-code-editor-lifecycle'
+COMPLETION = 'derived-runtime-completion-recovery'
+
+MARKERS = {
+    TABLE: (
+        'tableRows=5', 'tableColumns=3', 'alignment=true', 'explicitEmptyAnchors=true', 'virtualPadding=true', 'overflowIgnored=true',
+        'unrelatedMarkdown=true', 'parserReferencePreserved=true', 'activeReveal=true', 'halfOpenEnd=true', 'independentEditors=true',
+        'realWideNarrowViewport=true', 'editorSchemes=light,dark', 'gridPaint=true', 'editUndoRedo=true', 'automaticRefresh=true',
+        'tableSaveReopen=true', 'tableSourceStable=true',
+    ),
+    LITERAL: (
+        'literalContexts=indent,quote,list,fence,inline', 'ordinaryMixed=true', 'editorSchemes=light,dark',
+        'standaloneReveal=true', 'zeroLiteralDerivedRequests=true', 'zeroLiteralImageWork=true',
+        'ordinaryMathReferencePreserved=true', 'imageDescriptionLiteral=true', 'outerImageHostPreserved=true',
+        'enclosingLinkHostPreserved=true', 'parserDestinationAgreement=true', 'noNavigation=true', 'editUndoRedo=true',
+        'saveReopen=true', 'sourceStable=true', 'automaticRefresh=true',
+    ),
+    COMPLETION: (
+        'mixedFragments=2', 'initialGenerationComplete=true', 'editedGenerationComplete=true',
+        'undoGenerationComplete=true', 'derivedAutomaticRefresh=true', 'derivedSourceRestored=true',
+        'derivedOwnerDisposed=true',
+    ),
+}
+
+
+def validate_marker_case(case_id: str, detail: str, expect_jcef: bool) -> None:
+    if not isinstance(detail, str) or type(expect_jcef) is not bool:
+        raise ValueError(f'owned FileEditor invalid marker detail or mode: {case_id}')
+    required = set(MARKERS[case_id])
+    tokens = set(detail.split())
+    if not required <= tokens:
+        raise ValueError(f'owned FileEditor required markers missing: {case_id}: {sorted(required - tokens)}')
+    if case_id == COMPLETION:
+        expected_mode = 'jcefArtifacts=2' if expect_jcef else 'noJcefSourceFallback=true'
+        unexpected_mode = 'noJcefSourceFallback=true' if expect_jcef else 'jcefArtifacts=2'
+        if expected_mode not in tokens or unexpected_mode in tokens:
+            raise ValueError(f'owned FileEditor mixed renderer completion mode mismatch: {case_id}')
+
+
+def validate_report(report: dict, expect_jcef: bool) -> None:
+    if not isinstance(report, dict) or type(expect_jcef) is not bool or report.get('expectJcef') is not expect_jcef:
+        raise ValueError('owned FileEditor marker report mode mismatch')
+    cases = report.get('cases')
+    if not isinstance(cases, list) or not all(isinstance(case, dict) for case in cases):
+        raise ValueError('owned FileEditor invalid marker report case list')
+    for case_id in MARKERS:
+        rows = [case for case in cases if case.get('id') == case_id]
+        if len(rows) != 1 or rows[0].get('outcome') != 'PASS':
+            raise ValueError(f'owned FileEditor needs exactly one passing marker case: {case_id}')
+        validate_marker_case(case_id, rows[0].get('detail'), expect_jcef)
+
+
+def main() -> None:
+    if len(sys.argv) != 3 or sys.argv[2] not in ('true', 'false'):
+        raise SystemExit('usage: owned_native_evidence_markers.py <evidence.json> <true|false>')
+    try:
+        report = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
+        validate_report(report, sys.argv[2] == 'true')
+    except (OSError, ValueError) as error:
+        raise SystemExit(str(error)) from None
+    print('Owned FileEditor exact table, literal and mixed renderer markers PASS')
+
+
+if __name__ == '__main__':
+    main()

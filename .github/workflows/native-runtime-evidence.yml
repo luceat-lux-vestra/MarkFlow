@@ -139,6 +139,7 @@ jobs:
               globs.extend([
                   ".github/scripts/runtime-package.py",
                   ".github/scripts/run-owned-native-file-editor-probe.sh",
+                  ".github/scripts/owned_native_evidence_markers.py",
                   ".github/workflows/build.yml",
                   ".github/scripts/pr-ci-evidence-scope.py",
               ])
@@ -1018,12 +1019,15 @@ jobs:
         run: |
           set -euo pipefail
           helper="$(mktemp "$RUNNER_TEMP/markflow-owned-probe.XXXXXX")"
+          marker_validator="$(mktemp "$RUNNER_TEMP/markflow-owned-markers.XXXXXX")"
           if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
             [[ "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]
             gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/.github/scripts/run-owned-native-file-editor-probe.sh?ref=$WORKFLOW_SHA" > "$helper"
+            gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/.github/scripts/owned_native_evidence_markers.py?ref=$WORKFLOW_SHA" > "$marker_validator"
           else
             [ "$GITHUB_EVENT_NAME" = pull_request ] || [ "$GITHUB_EVENT_NAME" = push ]
             cp .github/scripts/run-owned-native-file-editor-probe.sh "$helper"
+            cp .github/scripts/owned_native_evidence_markers.py "$marker_validator"
           fi
           if [ "$GITHUB_EVENT_NAME" != workflow_dispatch ] || { [ -f build/runtime-package/plugin.zip ] && [ -f build/runtime-package/manifest.json ]; }; then
             printf 'package_sha256=%s\n' "$(sha256sum build/runtime-package/plugin.zip | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
@@ -1032,6 +1036,9 @@ jobs:
           [ -s "$helper" ]
           printf 'helper_path=%s\n' "$helper" >> "$GITHUB_OUTPUT"
           printf 'helper_sha256=%s\n' "$(sha256sum "$helper" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
+          [ -s "$marker_validator" ]
+          printf 'marker_validator_path=%s\n' "$marker_validator" >> "$GITHUB_OUTPUT"
+          printf 'marker_validator_sha256=%s\n' "$(sha256sum "$marker_validator" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
 
       # No-JCEF runs first: the JCEF runtime can leave a JetBrains user daemon.
       - name: Run runIdeForOwnedNativeFileEditorRuntimeNoJcefProbe in isolated worktree
@@ -1042,12 +1049,16 @@ jobs:
           SOURCE_SHA: ${{ needs.target.outputs.source_sha }}
           PROBE_RUNNER: ${{ steps.owned_inputs.outputs.helper_path }}
           PROBE_RUNNER_SHA256: ${{ steps.owned_inputs.outputs.helper_sha256 }}
+          PROBE_MARKER_VALIDATOR: ${{ steps.owned_inputs.outputs.marker_validator_path }}
+          PROBE_MARKER_VALIDATOR_SHA256: ${{ steps.owned_inputs.outputs.marker_validator_sha256 }}
           EXPECTED_PACKAGE_SHA256: ${{ steps.owned_inputs.outputs.package_sha256 }}
           EXPECTED_MANIFEST_SHA256: ${{ steps.owned_inputs.outputs.manifest_sha256 }}
         run: |
           set -euo pipefail
           [[ "$PROBE_RUNNER_SHA256" =~ ^[0-9a-f]{64}$ ]]
           [ "$(sha256sum "$PROBE_RUNNER" | cut -d ' ' -f1)" = "$PROBE_RUNNER_SHA256" ]
+          [[ "$PROBE_MARKER_VALIDATOR_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          [ "$(sha256sum "$PROBE_MARKER_VALIDATOR" | cut -d ' ' -f1)" = "$PROBE_MARKER_VALIDATOR_SHA256" ]
           bash "$PROBE_RUNNER" jcef-plugin-absent
 
       - name: Run runIdeForOwnedNativeFileEditorRuntimeProbe in isolated worktree
@@ -1058,12 +1069,16 @@ jobs:
           SOURCE_SHA: ${{ needs.target.outputs.source_sha }}
           PROBE_RUNNER: ${{ steps.owned_inputs.outputs.helper_path }}
           PROBE_RUNNER_SHA256: ${{ steps.owned_inputs.outputs.helper_sha256 }}
+          PROBE_MARKER_VALIDATOR: ${{ steps.owned_inputs.outputs.marker_validator_path }}
+          PROBE_MARKER_VALIDATOR_SHA256: ${{ steps.owned_inputs.outputs.marker_validator_sha256 }}
           EXPECTED_PACKAGE_SHA256: ${{ steps.owned_inputs.outputs.package_sha256 }}
           EXPECTED_MANIFEST_SHA256: ${{ steps.owned_inputs.outputs.manifest_sha256 }}
         run: |
           set -euo pipefail
           [[ "$PROBE_RUNNER_SHA256" =~ ^[0-9a-f]{64}$ ]]
           [ "$(sha256sum "$PROBE_RUNNER" | cut -d ' ' -f1)" = "$PROBE_RUNNER_SHA256" ]
+          [[ "$PROBE_MARKER_VALIDATOR_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          [ "$(sha256sum "$PROBE_MARKER_VALIDATOR" | cut -d ' ' -f1)" = "$PROBE_MARKER_VALIDATOR_SHA256" ]
           bash "$PROBE_RUNNER" jcef-enabled
 
       - name: Upload owned native FileEditor runtime evidence (jcef-enabled)

@@ -7,6 +7,19 @@ const mermaidBrowserAcceptance = await readFile(new URL("./mermaid-browser-accep
 const packageJson = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
 const packageLock = JSON.parse(await readFile(new URL("../package-lock.json", import.meta.url), "utf8"));
 
+// Named top-level function boundaries keep the checks local to the actual
+// renderer emission, SVG measurement and KaTeX capture paths.
+const functionSection = (name, next) => {
+    const start = `\nconst ${name} = `;
+    const end = `\nconst ${next} = `;
+    const from = bootstrap.indexOf(start);
+    const to = bootstrap.indexOf(end, from + start.length);
+    assert(from >= 0 && to > from, `missing function section ${name}`);
+    assert.equal(bootstrap.lastIndexOf(start), from, `duplicate function ${name}`);
+    assert.equal(bootstrap.lastIndexOf(end), to, `duplicate function ${next}`);
+    return bootstrap.slice(from, to);
+};
+
 test("native presentation capture is optional alongside the original renderer artifact", () => {
     assert.match(bootstrap, /mediaType: result\.mediaType/);
     assert.match(bootstrap, /content: result\.content/);
@@ -14,10 +27,14 @@ test("native presentation capture is optional alongside the original renderer ar
     assert.match(bootstrap, /presentationContentBase64: presentation\?\.contentBase64 \?\? null/);
     assert.match(bootstrap, /presentationWidth: presentation\?\.width \?\? null/);
     assert.match(bootstrap, /presentationHeight: presentation\?\.height \?\? null/);
-    assert.match(bootstrap, /await captureWithinDeadline\([\s\S]*captureForNativePresentation\(request\.kind, config, result, signal\)[\s\S]*CAPTURE_TIMEOUT_MS/);
-    assert.match(bootstrap, /CAPTURE_TIMEOUT_MS\s*=\s*5000|CAPTURE_TIMEOUT_MS\s*=\s*5_000/);
-    assert.equal(bootstrap.match(/await awaitSharedCaptureReadiness\(document\.fonts\.ready, signal\)/g)?.length, 2);
-    assert.match(bootstrap, /await captureWithinDeadline\([\s\S]*?\);\s*if \(!isCurrent\(\)\) return;\s*send\(/);
+    const emit = functionSection("emitResult", "captureForNativePresentation");
+    assert.match(emit, /const presentation = await captureWithinDeadline\(\s*signal => captureForNativePresentation\(request\.kind, config, result, signal\),\s*controller\.signal,\s*CAPTURE_TIMEOUT_MS\s*\);\s*if \(!isCurrent\(\)\) return;\s*send\(\{\s*type: "result"/);
+    assert.match(bootstrap, /CAPTURE_TIMEOUT_MS\s*=\s*(?:5000|5_000)\s*;/);
+    for (const capturePath of [functionSection("measureSvgDimensions", "captureKatex"),
+        functionSection("captureKatex", "cloneWithComputedStyles")]) {
+        assert.match(capturePath, /^\s*await awaitSharedCaptureReadiness\(document\.fonts\.ready, signal\);\s*$/m);
+    }
+    assert.doesNotMatch(bootstrap, /await\s+document\.fonts\.ready\b/);
 });
 
 test("capture is bounded before raster allocation", () => {

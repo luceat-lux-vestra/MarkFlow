@@ -183,6 +183,12 @@ else
 fi
 phase=evidence
 export EVIDENCE_PATH="$evidence" EXPECT_JCEF="$expect_jcef" EXPECT_PROCESS_RESTART="$expect_process_restart"
+# Use the same normal, separately pinned marker validator exercised by fixture
+# tests. Never execute strings extracted from the historical worktree here.
+[[ "${PROBE_MARKER_VALIDATOR_SHA256:?}" =~ ^[0-9a-f]{64}$ ]] || fail 'invalid marker validator digest'
+[[ -f "${PROBE_MARKER_VALIDATOR:?}" && ! -L "$PROBE_MARKER_VALIDATOR" ]] || fail 'missing pinned marker validator'
+[[ "$(sha256sum "$PROBE_MARKER_VALIDATOR" | cut -d ' ' -f1)" = "$PROBE_MARKER_VALIDATOR_SHA256" ]] || fail 'marker validator digest mismatch'
+python3 -I "$PROBE_MARKER_VALIDATOR" "$evidence" "$expect_jcef"
 python3 - <<'PY'
 import json
 import os
@@ -273,25 +279,6 @@ if not all(marker in reference_tokens for marker in (
     'automaticRefresh=true', 'saveReopen=true', 'sourceStable=true',
 )):
     raise SystemExit(f'owned FileEditor reference-resolution evidence incomplete: {references}')
-tables = str(by_id['empty-ragged-table-editor-lifecycle'].get('detail', ''))
-table_tokens = set(tables.split())
-if not all(marker in table_tokens for marker in (
-    'tableRows=5', 'tableColumns=3', 'alignment=true', 'explicitEmptyAnchors=true', 'virtualPadding=true', 'overflowIgnored=true',
-    'unrelatedMarkdown=true', 'parserReferencePreserved=true', 'activeReveal=true', 'halfOpenEnd=true', 'independentEditors=true',
-    'realWideNarrowViewport=true', 'editorSchemes=light,dark', 'gridPaint=true', 'editUndoRedo=true', 'automaticRefresh=true',
-    'tableSaveReopen=true', 'tableSourceStable=true',
-)):
-    raise SystemExit(f'owned FileEditor empty/ragged table evidence incomplete: {tables}')
-literal_code = str(by_id['literal-code-editor-lifecycle'].get('detail', ''))
-literal_code_tokens = set(literal_code.split())
-if not all(marker in literal_code_tokens for marker in (
-    'literalContexts=indent,quote,list,fence,inline', 'ordinaryMixed=true', 'editorSchemes=light,dark',
-    'standaloneReveal=true', 'zeroLiteralDerivedRequests=true', 'zeroLiteralImageWork=true',
-    'ordinaryMathReferencePreserved=true', 'imageDescriptionLiteral=true', 'outerImageHostPreserved=true',
-    'enclosingLinkHostPreserved=true', 'parserDestinationAgreement=true', 'noNavigation=true', 'editUndoRedo=true',
-    'saveReopen=true', 'sourceStable=true', 'automaticRefresh=true',
-)):
-    raise SystemExit(f'owned FileEditor literal code evidence incomplete: {literal_code}')
 history = str(by_id['history-state-reopen'].get('detail', ''))
 if not all(marker in history for marker in (
     'platformHistoryXml=true', 'caretSelectionRestored=true', 'persistedScroll=true', 'sourceStable=true',
@@ -306,19 +293,6 @@ else:
     for marker in ('renderRequests=0', 'rendererFactories=0', 'sourceEditingAlive=true'):
         if marker not in derived:
             raise SystemExit(f'owned FileEditor no-JCEF degradation missing {marker}: {derived}')
-
-derived_completion = str(by_id['derived-runtime-completion-recovery'].get('detail', ''))
-derived_completion_tokens = set(derived_completion.split())
-if not all(marker in derived_completion_tokens for marker in (
-    'mixedFragments=2', 'initialGenerationComplete=true', 'editedGenerationComplete=true',
-    'undoGenerationComplete=true', 'derivedAutomaticRefresh=true', 'derivedSourceRestored=true',
-    'derivedOwnerDisposed=true',
-)):
-    raise SystemExit(f'owned FileEditor mixed renderer completion evidence incomplete: {derived_completion}')
-expected_completion_mode = 'jcefArtifacts=2' if expected_jcef else 'noJcefSourceFallback=true'
-unexpected_completion_mode = 'noJcefSourceFallback=true' if expected_jcef else 'jcefArtifacts=2'
-if expected_completion_mode not in derived_completion_tokens or unexpected_completion_mode in derived_completion_tokens:
-    raise SystemExit(f'owned FileEditor mixed renderer completion mode mismatch: {derived_completion}')
 
 snapshots = evidence.get('resourceSnapshots') or []
 names = {snapshot.get('name') for snapshot in snapshots}

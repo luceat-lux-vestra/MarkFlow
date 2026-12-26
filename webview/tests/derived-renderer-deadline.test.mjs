@@ -28,11 +28,23 @@ const flush = async () => { for (let i = 0; i < 12; i++) await Promise.resolve()
 // browser event loop whose Promise reactions run before overdue timer tasks.
 const controlledTime = t => {
     let monotonic = 0;
+    let nextRead;
     t.mock.timers.enable({apis: ["setTimeout"]});
-    t.mock.method(performance, "now", () => monotonic);
+    t.mock.method(performance, "now", () => {
+        if (nextRead) {
+            const notify = nextRead;
+            nextRead = undefined;
+            notify(monotonic);
+        }
+        return monotonic;
+    });
     return {
         tick: ms => { monotonic += ms; t.mock.timers.tick(ms); },
-        advanceWithoutTimerTask: ms => { monotonic += ms; }
+        advanceWithoutTimerTask: ms => { monotonic += ms; },
+        observeNextRead: () => new Promise(resolve => {
+            assert.equal(nextRead, undefined, "only one outstanding clock observation");
+            nextRead = resolve;
+        })
     };
 };
 const instance = (backend, options = {}) => new DerivedRendererService({
@@ -122,16 +134,17 @@ test("expired queued waiter cannot be admitted by an earlier Promise handoff", a
     service.dispose();
 });
 
-test("expired execution admission does not start an engine microtask", async t => {
+test("expired execution admission does not start an engine microtask", {timeout: 1_000}, async t => {
     const clock = controlledTime(t);
     let engineStarts = 0;
     const service = instance(async () => { engineStarts++; return artifact("unexpected"); },
         {timeoutMs: {mermaid: 5}});
+    // This immediate, uncached slot has no queue-wait clock. Observe its
+    // admitted execution clock read itself, not an assumed number of yields.
+    const admitted = clock.observeNextRead();
     const pending = render(service, "expired engine start");
-    // The synchronous render already queued its admission continuation. Yield
-    // exactly once so it owns the lease and schedules execution, then delay
-    // the backend microtask after the monotonic execution deadline.
-    await Promise.resolve();
+    assert.equal(await admitted, 0);
+    assert.equal(engineStarts, 0, "clock must be observed before backend invocation");
     clock.advanceWithoutTimerTask(5);
     assert.equal((await pending).code, "TIMEOUT");
     assert.equal(engineStarts, 0);
@@ -223,7 +236,8 @@ test("noncooperative timed-out engine quarantines its slot until actual settleme
     service.dispose();
 });
 
-test("bounded queue rejects excess admission and queued cancellation frees its place", async t => {
+test("bounded queue rejects excess admission and queued cancellation frees its place", {timeout: 1_000}, async t => {
+    // Keep the clock frozen: explicit settlement/cancellation must complete independently of timer tasks.
     controlledTime(t);
     const gate = deferred();
     const starts = [];
@@ -291,7 +305,8 @@ test("capture timeout aborts bounded stages even if the injected capture promise
     await flush();
 });
 
-test("parent cancellation interrupts a pending stage and its cleanup, not the deadline clock", async t => {
+test("parent cancellation interrupts a pending stage and its cleanup, not the deadline clock", {timeout: 1_000}, async t => {
+    // Keep the clock frozen: explicit settlement/cancellation must complete independently of timer tasks.
     controlledTime(t);
     const gate = deferred();
     const parent = new AbortController();
@@ -307,6 +322,30 @@ test("parent cancellation interrupts a pending stage and its cleanup, not the de
     assert.equal(cleaned, true);
     gate.reject(new Error("late capture failure"));
     await flush();
+});
+
+test("fresh capture rejection returns no presentation and detaches parent cancellation", {timeout: 1_000}, async t => {
+    controlledTime(t);
+    const parent = new AbortController();
+    let signal;
+    const result = await captureWithinDeadline(async child => {
+        signal = child;
+        throw new Error("controlled capture rejection");
+    }, parent.signal, 5);
+    assert.equal(result, null);
+    assert.equal(signal.aborted, false);
+    parent.abort();
+    assert.equal(signal.aborted, false, "completed capture must detach its parent listener");
+});
+
+test("parent abort between scheduling and capture invocation prevents work", {timeout: 1_000}, async t => {
+    controlledTime(t);
+    const parent = new AbortController();
+    let calls = 0;
+    const result = captureWithinDeadline(async () => { calls++; return "unexpected"; }, parent.signal, 5);
+    parent.abort();
+    assert.equal(await result, null);
+    assert.equal(calls, 0);
 });
 
 test("already-cancelled capture does not start its work", async () => {
