@@ -43,7 +43,7 @@ internal object NativeDerivedProjectionPlanner {
     fun plan(basePlan: NativeProjectionPlan): List<NativeDerivedProjection> {
         if (basePlan.status != ProjectionPlanStatus.READY) return emptyList()
         val source = basePlan.identity.source
-        val excluded = basePlan.literalCodeRanges()
+        val excluded = SourceRangeExclusions(basePlan.literalCodeRanges())
 
         val mermaid = basePlan.projections
             .asSequence()
@@ -51,7 +51,7 @@ internal object NativeDerivedProjectionPlanner {
             .mapNotNull { projection -> mermaidProjection(source, projection.sourceRange) }
             .toList()
         val math = mathProjections(source, excluded)
-            .filterNot { fragment -> excluded.intersectsSourceRange(fragment.sourceRange) }
+            .filterNot { fragment -> excluded.intersects(fragment.sourceRange) }
 
         return (mermaid + math)
             .sortedWith(
@@ -114,12 +114,13 @@ internal object NativeDerivedProjectionPlanner {
 
     private fun mathProjections(
         source: String,
-        excluded: List<ProjectionRange>,
+        excluded: SourceRangeExclusions,
     ): List<NativeDerivedProjection> {
         val output = mutableListOf<NativeDerivedProjection>()
         var index = 0
+        val cursor = excluded.cursor()
         while (index < source.length) {
-            val excludedRange = excluded.firstOrNull { range -> range.covers(index) }
+            val excludedRange = cursor.covering(index)
             if (excludedRange != null) {
                 index = excludedRange.endOffset
                 continue
@@ -161,11 +162,11 @@ internal object NativeDerivedProjectionPlanner {
         source: String,
         start: Int,
         display: Boolean,
-        excluded: List<ProjectionRange>,
+        excluded: SourceRangeExclusions,
     ): Int? {
         var index = start
         while (index < source.length) {
-            if (excluded.any { range -> range.covers(index) }) return null
+            if (excluded.covering(index) != null) return null
             if (!display && source[index] == '\n') return null
             if (source[index] == '$' && !isEscaped(source, index)) {
                 if (display) {
@@ -178,9 +179,6 @@ internal object NativeDerivedProjectionPlanner {
         }
         return null
     }
-
-    private fun ProjectionRange.covers(offset: Int): Boolean =
-        offset >= startOffset && offset < endOffset
 
     private fun isEscaped(source: String, offset: Int): Boolean {
         var slashes = 0

@@ -128,6 +128,96 @@ Real ${'$'}ok${'$'} and ${'$'}${'$'}display${'$'}${'$'}.
         assertTrue(NativeHostResourceProjectionPlanner.plan(base).isEmpty())
     }
 
+    @Test
+    fun imageDescriptionLiteralCodeIsExcludedWithoutLosingOuterParserAuthority() {
+        val examples = listOf(
+            "![Example `\$x\$`](diagram.png) Real \$ok\$" to
+                listOf(NativeHostResourceKind.LOCAL_IMAGE to "diagram.png"),
+            "![Example `\$x\$`][image]\n\n[image]: diagram.png\n" to
+                listOf(NativeHostResourceKind.LOCAL_IMAGE to "diagram.png"),
+            "[![Example `\$x\$`](diagram.png)](https://example.invalid/outer)\n" to
+                listOf(NativeHostResourceKind.EXTERNAL_LINK to "https://example.invalid/outer"),
+            "![Example `[text](https://example.invalid/literal)`](diagram.png) [valid](https://example.invalid/prose)\n" to
+                listOf(
+                    NativeHostResourceKind.LOCAL_IMAGE to "diagram.png",
+                    NativeHostResourceKind.EXTERNAL_LINK to "https://example.invalid/prose",
+                ),
+        )
+        for ((source, expectedHost) in examples) {
+            val base = plan(source)
+            check(base.parserOwnedImageRanges.size == 1)
+            val literalOffset = source.indexOf('`') + 1
+            val literal = base.literalCodeRanges().single()
+            assertTrue(literal.contains(literalOffset))
+            assertFalse(base.projections.any { it.kind == NativeProjectionKind.INLINE_CODE })
+            assertEquals(
+                if (source.contains("Real")) listOf("ok") else emptyList(),
+                NativeDerivedProjectionPlanner.plan(base).map { it.source },
+            )
+            assertEquals(expectedHost, NativeHostResourceProjectionPlanner.plan(base).map { it.kind to it.target })
+        }
+    }
+
+    @Test
+    fun parserLiteralOnlyMetadataCannotGrantAPartialHostResource() {
+        // A synthetic range models presentation-suppressed code, but no parser-owned outer
+        // IMAGE/LINK has been established. The metadata can subtract, never add host authority.
+        val source = "[literal](https://example.invalid/literal) [prose](https://example.invalid/prose)"
+        val start = source.indexOf("literal")
+        val end = source.indexOf(' ')
+        val base = NativeProjectionPlan(
+            identity = ProjectionSourceIdentity(1L, source, 0L),
+            projections = emptyList(),
+            status = ProjectionPlanStatus.READY,
+            parserLiteralCodeRanges = listOf(ProjectionRange(start, end)),
+        )
+        val expected = listOf("https://example.invalid/prose")
+        assertEquals(expected, NativeHostResourceProjectionPlanner.plan(base).map { it.target })
+        // Even a purported exact LINK range cannot escape when a literal span crosses its end.
+        val partial = base.copy(projections = listOf(
+            NativeProjection(NativeProjectionKind.LINK, ProjectionRange(0, end), block = false),
+        ))
+        assertEquals(expected, NativeHostResourceProjectionPlanner.plan(partial).map { it.target })
+    }
+
+    @Test
+    fun exclusionUnionAndIndexedLookupMatchHalfOpenNaiveSemantics() {
+        val unmerged = listOf(
+            ProjectionRange(12, 18), ProjectionRange(2, 7), ProjectionRange(3, 5),
+            ProjectionRange(5, 12), ProjectionRange(25, 28), ProjectionRange(27, 31),
+            ProjectionRange(45, 48), ProjectionRange(2, 7),
+        )
+        val index = SourceRangeExclusions(unmerged)
+        assertEquals(listOf(ProjectionRange(2, 18), ProjectionRange(25, 31), ProjectionRange(45, 48)), index.ranges)
+        val cursor = index.cursor()
+        for (offset in 0..50) {
+            val covered = unmerged.any { it.contains(offset) }
+            assertEquals(covered, index.covering(offset) != null)
+            assertEquals(covered, cursor.covering(offset) != null)
+            for (end in (offset + 1)..52) {
+                assertEquals(unmerged.any { it.intersects(offset, end) }, index.intersects(offset, end))
+            }
+        }
+    }
+
+    @Test
+    fun manyLiteralBlocksPreserveOnlyTheOrdinaryControls() {
+        for (count in listOf(16, 128, 512)) {
+            val source = buildString {
+                repeat(count) {
+                    append("Ordinary paragraph with no resource or math.\n\n")
+                    append("    \$hidden\$ ![hidden](hidden.png)\n\n")
+                }
+                append("Visible \$ok\$ [prose](https://example.invalid/prose).\n")
+            }
+            val base = plan(source)
+            assertEquals(count, base.literalCodeRanges().size)
+            assertEquals(listOf("ok"), NativeDerivedProjectionPlanner.plan(base).map { it.source })
+            assertEquals(listOf("https://example.invalid/prose"),
+                NativeHostResourceProjectionPlanner.plan(base).map { it.target })
+        }
+    }
+
     private fun plan(source: String): NativeProjectionPlan =
         NativeMarkdownProjectionPlanner.plan(
             ProjectionSnapshot(ProjectionSourceIdentity(1L, source, 0L)),

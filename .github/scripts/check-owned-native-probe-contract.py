@@ -261,7 +261,8 @@ def validate(workflow, helper):
         "if not all(marker in literal_code_tokens for marker in (",
         "'literalContexts=indent,quote,list,fence,inline', 'ordinaryMixed=true', 'editorSchemes=light,dark',",
         "'standaloneReveal=true', 'zeroLiteralDerivedRequests=true', 'zeroLiteralImageWork=true',",
-        "'ordinaryMathReferencePreserved=true', 'noNavigation=true', 'editUndoRedo=true',",
+        "'ordinaryMathReferencePreserved=true', 'imageDescriptionLiteral=true', 'outerImageHostPreserved=true',",
+        "'enclosingLinkHostPreserved=true', 'noNavigation=true', 'editUndoRedo=true',",
         "raise SystemExit(f'owned FileEditor literal code evidence incomplete: {literal_code}')",
         'if set(by_id) != required:',
         'history = str(by_id[\'history-state-reopen\'].get(\'detail\', \'\'))',
@@ -457,7 +458,8 @@ def validate_literal_code_evidence(helper):
     markers = (
         'literalContexts=indent,quote,list,fence,inline', 'ordinaryMixed=true', 'editorSchemes=light,dark',
         'standaloneReveal=true', 'zeroLiteralDerivedRequests=true', 'zeroLiteralImageWork=true',
-        'ordinaryMathReferencePreserved=true', 'noNavigation=true', 'editUndoRedo=true',
+        'ordinaryMathReferencePreserved=true', 'imageDescriptionLiteral=true', 'outerImageHostPreserved=true',
+        'enclosingLinkHostPreserved=true', 'noNavigation=true', 'editUndoRedo=true',
         'saveReopen=true', 'sourceStable=true', 'automaticRefresh=true',
     )
 

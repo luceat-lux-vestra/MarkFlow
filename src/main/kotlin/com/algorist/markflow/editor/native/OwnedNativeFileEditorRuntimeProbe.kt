@@ -1090,6 +1090,10 @@ A *rich* paragraph.
             val ordinaryLiteral = "\$hidden-ordinary\$ ![literal](literal-missing.png) [literal](https://example.invalid/literal)"
             val nestedLiteral = "\$hidden-nested\$ ![nested](nested-missing.png) [nested](https://example.invalid/nested)"
             val ordinary = "    $ordinaryLiteral\n\nTail caret.\n"
+            val imageInline = "\$image-inline\$"
+            val imageReference = "\$image-reference\$"
+            val imageOuter = "\$image-outer\$"
+            val localAsset = "literal-control.png"
             val mixed = """
                 > Quoted paragraph.
                 >
@@ -1105,20 +1109,35 @@ A *rich* paragraph.
 
                 Inline `$ordinaryLiteral`.
 
+                ![Inline `$imageInline`]($localAsset)
+
+                ![Reference `$imageReference`][literal-image]
+
+                [![Enclosing `$imageOuter`]($localAsset)](https://example.invalid/outer)
+
                 Real ${'$'}x+1${'$'} [ordinary](https://example.invalid/ordinary) [real][actual].
 
                 [actual]: https://example.invalid/reference
+                [literal-image]: $localAsset
 
                 Tail caret.
             """.trimIndent() + "\n"
-            val expectedTargets = listOf("https://example.invalid/ordinary", "https://example.invalid/reference")
+            val expectedTargets = listOf(
+                localAsset, localAsset, "https://example.invalid/outer",
+                "https://example.invalid/ordinary", "https://example.invalid/reference",
+            )
 
             // Exercise the production owned FileEditor and its actual presentation owners, not
             // an independently constructed planner/controller. No external navigation gesture is
-            // performed and no real image is referenced by the prose.
+            // performed. Positive image intents use a generated fixture-local image only.
             for ((index, source) in listOf(ordinary, mixed).withIndex()) {
                 val mixedCase = index == 1
                 val fixture = createFixture("owned-runtime-literal-$index.md", source)
+                if (mixedCase) {
+                    // The only permitted positive host image is an inert fixture-local PNG.
+                    val pixelImage = BufferedImage(2, 2, BufferedImage.TYPE_INT_ARGB)
+                    check(javax.imageio.ImageIO.write(pixelImage, "png", fixture.path.resolveSibling(localAsset).toFile()))
+                }
                 val manager = project.getService(FileEditorManager::class.java)
                 fun select(owned: MarkFlowOwnedNativeFileEditor) = onEdt {
                     manager.setSelectedEditor(fixture.file, MarkFlowOwnedNativeFileEditorProvider.EDITOR_TYPE_ID)
@@ -1157,16 +1176,40 @@ A *rich* paragraph.
                     check(resources.map { it.target } == if (mixedCase) expectedTargets else emptyList()) {
                         "literal code leaked host intent or parser-owned prose reference was lost: $resources"
                     }
-                    val literal = plan.literalCodeRanges()
-                    check(derived.none { literal.intersectsSourceRange(it.sourceRange) } &&
-                        resources.none { literal.intersectsSourceRange(it.sourceRange) })
+                    val literal = SourceRangeExclusions(plan.literalCodeRanges())
+                    check(derived.none { literal.intersects(it.sourceRange) })
+                    if (mixedCase) {
+                        val embeddedCode = listOf("image-inline", "image-reference", "image-outer")
+                        check(embeddedCode.all { marker ->
+                            val offset = expected.indexOf(marker)
+                            check(offset >= 0)
+                            literal.covering(offset) != null &&
+                                plan.projections.none { projection ->
+                                    projection.kind == NativeProjectionKind.INLINE_CODE && projection.sourceRange.contains(offset)
+                                }
+                        })
+                        val containingResources = resources.filter { literal.intersects(it.sourceRange) }
+                        check(containingResources.map { it.target } == expectedTargets.take(3))
+                        check(containingResources.take(2).all {
+                            it.kind == NativeHostResourceKind.LOCAL_IMAGE && it.sourceRange in plan.parserOwnedImageRanges
+                        } && containingResources.last().kind == NativeHostResourceKind.EXTERNAL_LINK &&
+                            plan.projections.any {
+                                it.kind == NativeProjectionKind.LINK && it.sourceRange == containingResources.last().sourceRange
+                            })
+                    } else {
+                        check(resources.none { literal.intersects(it.sourceRange) })
+                    }
                     val derivedEvidence = requireNotNull(current.derivedEvidenceSnapshot())
                     val hostEvidence = requireNotNull(current.hostResourceEvidenceSnapshot())
                     check(derivedEvidence.planIdentity == plan.identity && hostEvidence.planIdentity == plan.identity)
-                    check(hostEvidence.localImages == 0 && hostEvidence.pendingImageLoads == 0 &&
-                        hostEvidence.decodedImages == 0 && hostEvidence.imageFailures == 0L &&
-                        hostEvidence.navigationAccepted == 0L)
-                    check(hostEvidence.externalLinks == if (mixedCase) 2 else 0)
+                    check(hostEvidence.imageFailures == 0L && hostEvidence.navigationAccepted == 0L)
+                    if (mixedCase) {
+                        check(hostEvidence.localImages == 2 && hostEvidence.pendingImageLoads <= 2 &&
+                            hostEvidence.decodedImages <= 2 && hostEvidence.externalLinks == 3)
+                    } else {
+                        check(hostEvidence.localImages == 0 && hostEvidence.pendingImageLoads == 0 &&
+                            hostEvidence.decodedImages == 0 && hostEvidence.externalLinks == 0)
+                    }
                     if (mixedCase) {
                         check(derivedEvidence.derivedFragments == 1)
                         if (expectJcef) {
@@ -1256,7 +1299,8 @@ A *rich* paragraph.
             }
             return "literalContexts=indent,quote,list,fence,inline ordinaryMixed=true editorSchemes=light,dark " +
                 "standaloneReveal=true zeroLiteralDerivedRequests=true zeroLiteralImageWork=true " +
-                "ordinaryMathReferencePreserved=true noNavigation=true editUndoRedo=true automaticRefresh=true " +
+                "ordinaryMathReferencePreserved=true imageDescriptionLiteral=true outerImageHostPreserved=true " +
+                "enclosingLinkHostPreserved=true noNavigation=true editUndoRedo=true automaticRefresh=true " +
                 "saveReopen=true sourceStable=true"
         }
 
