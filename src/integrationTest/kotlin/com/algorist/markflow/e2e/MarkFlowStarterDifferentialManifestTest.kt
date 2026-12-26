@@ -368,6 +368,52 @@ class MarkFlowStarterDifferentialManifestTest {
 
     @Test
     fun boundedManifestCasesCaptureActualReferenceAndNative() {
+        val requested = System.getProperty("markflow.differential.caseIds")
+        // Isolated evidence branch only: this exact manual selection runs a
+        // paired diagnostic, never full acceptance. Each arm owns a separate
+        // Starter IDE process and project. Do not rerun a failed arm.
+        if (requested != "mermaid-class,mermaid-state") {
+            captureManifestCases(requested)
+            return
+        }
+        require(System.getProperty("markflow.differential.contract") == "capture")
+        require(System.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch")
+        require(System.getProperty("markflow.differential.sourceOwnershipDiagnostic") != "true" &&
+            System.getProperty("markflow.differential.sourceRangeCaptureDiagnostic") != "true")
+        val output = Path.of("").toAbsolutePath().normalize()
+            .resolve("build/e2e-evidence/derived-content/differential-manifest")
+        check(!Files.exists(output.resolve("preview-ab-outcomes.txt"))) {
+            "Paired diagnostic refuses stale or repeated evidence"
+        }
+        val reused = runCatching {
+            captureManifestCases(requested, "A-reused")
+        }
+        // B is a predeclared independent counterfactual, not a retry: even if
+        // A fails, retain that failure and run B exactly once, fresh IDE/project.
+        val fresh = runCatching {
+            captureManifestCases("mermaid-state", "B-fresh")
+        }
+        Files.createDirectories(output)
+        Files.writeString(output.resolve("preview-ab-outcomes.txt"),
+            "schema=markflow-preview-ab-diagnostic/v1\n" +
+                "mode=EVIDENCE_ONLY_NOT_ACCEPTANCE\n" +
+                "A_reused=" + (if (reused.isSuccess) "PASS\n" else "FAIL\n"),
+            StandardCharsets.UTF_8)
+        Files.writeString(output.resolve("preview-ab-outcomes.txt"),
+            "B_fresh=" + (if (fresh.isSuccess) "PASS\n" else "FAIL\n") +
+                "A_failure=" + (reused.exceptionOrNull()?.toString() ?: "NONE") + "\n" +
+                "B_failure=" + (fresh.exceptionOrNull()?.toString() ?: "NONE") + "\n",
+            StandardCharsets.UTF_8, java.nio.file.StandardOpenOption.APPEND)
+        // Both outcomes remain visible and normal targeted checks are NOT
+        // promoted to green when either arm fails.
+        reused.exceptionOrNull()?.let { cause ->
+            fresh.exceptionOrNull()?.let { other -> cause.addSuppressed(other) }
+            throw cause
+        }
+        fresh.getOrThrow()
+    }
+
+    private fun captureManifestCases(explicitCaseIds: String?, diagnosticArm: String? = null) {
         val root = Path.of("").toAbsolutePath().normalize()
         val manifest = Files.readAllBytes(root.resolve("fixtures/differential-acceptance/corpus.tsv"))
         val inventory = inventory(root, String(manifest, StandardCharsets.UTF_8))
@@ -418,7 +464,6 @@ class MarkFlowStarterDifferentialManifestTest {
             ",md-setext-headings,md-unordered-list,mermaid-sequence" +
             ",mermaid-class,mermaid-state,mermaid-flowchart-large--block-01" +
             ",mermaid-flowchart-large--block-02"
-        val explicitCaseIds = System.getProperty("markflow.differential.caseIds")
         val selectedIds = if (contract == "acceptance" || contract == "controlled-capture") {
             check(explicitCaseIds == null) {
                 "Full #353 acceptance cannot be reduced with differentialCaseIds"
@@ -579,7 +624,13 @@ class MarkFlowStarterDifferentialManifestTest {
         val plugin = Path.of(requireNotNull(System.getProperty("path.to.build.plugin")))
         val version = requireNotNull(System.getProperty("markflow.test.platformVersion"))
         check(version == "2026.3")
-        val output = root.resolve("build/e2e-evidence/derived-content/differential-manifest")
+        val outputRoot = root.resolve("build/e2e-evidence/derived-content/differential-manifest")
+        // Keep A's normal summary at the path required by the targeted gate;
+        // B's independent source/evidence stays in a separate directory.
+        val output = if (diagnosticArm == "B-fresh") outputRoot.resolve("B-fresh") else outputRoot
+        if (diagnosticArm != null) {
+            check(!Files.exists(output.resolve("summary.json"))) { "Stale diagnostic arm output" }
+        }
         Files.createDirectories(output)
         val progressFile = System.getenv("MARKFLOW_DIFFERENTIAL_PROGRESS_FILE")
             ?.takeIf { it.isNotBlank() }
@@ -672,7 +723,8 @@ class MarkFlowStarterDifferentialManifestTest {
             prepareMarkdownFixtureProject(project)
             heartbeat("starter-launch")
             val context = Starter.newContext(
-                testName = when (contract) {
+                testName = if (diagnosticArm != null) "markflow-preview-ab-" + diagnosticArm
+                else when (contract) {
                     "acceptance" -> "markflow-353-full-manifest-real-pairs"
                     "controlled-capture" -> "markflow-353-full-controlled-manifest"
                     else -> "markflow-353-bounded-manifest-real-pairs"
@@ -2278,6 +2330,74 @@ class MarkFlowStarterDifferentialManifestTest {
                                 var referencePaintPngNanos = 0L
                                 var referencePaintBlankPngNanos = 0L
                                 var referencePaintPredicateNanos = 0L
+                                // Read-only observations are made after the existing readiness
+                                // wait (or on failure), so the comparison doesn't change the
+                                // tested renderer/reload path or its deadline.
+                                fun recordPreviewAbObservation(phase: String) {
+                                    if (diagnosticArm == null) return
+                                    val stem = "preview-ab-" + phase
+                                    // Retain the real screen before remote queries so a driver
+                                    // failure cannot erase the terminal error observation.
+                                    reference?.let { bounds ->
+                                        check(ImageIO.write(robot.createScreenCapture(bounds),
+                                            "png", dest.resolve(stem + ".png").toFile()))
+                                    }
+                                    val expected = requireNotNull(lastRefStamp)
+                                    val host = driver.withContext(OnDispatcher.EDT) {
+                                        val actual = preview.sourceText(remoteRef)
+                                        val stamp = preview.sourceStamp(remoteRef)
+                                        val unsaved = preview.sourceUnsaved(remoteRef)
+                                        check(actual == normalizedSource && stamp == expected && !unsaved) {
+                                            "Preview A/B lost exact authoritative source identity: " + entry.id
+                                        }
+                                        "source_matches=true\nsource_stamp=" + stamp + "\nunsaved=false\n" +
+                                            "source_sha256=" + sha(actual.toByteArray(StandardCharsets.UTF_8)) + "\n" +
+                                            preview.referenceBrowserIdentity(remoteRef) +
+                                            preview.previewLifecycleEvidence(remoteRef)
+                                    }
+                                    Files.writeString(dest.resolve(stem + ".txt"),
+                                        "arm=" + diagnosticArm + "\ncase_id=" + entry.id +
+                                            "\nreused=" + reusedFromPreviousCase + "\n" + host,
+                                        StandardCharsets.UTF_8)
+                                    // Distinguish a genuine rendered state/class diagram from a
+                                    // stale prior SVG, an error, a wrong document, or tiny SVG icons.
+                                    val dom = driver.ui.jcef().callJs("""
+                                        (() => {
+                                          const svgs = Array.from(document.querySelectorAll('svg'));
+                                          const sized = svgs.filter(svg => {
+                                            const r = svg.getBoundingClientRect();
+                                            return r.width > 40 && r.height > 40;
+                                          });
+                                          return [
+                                            'schema=markflow-preview-ab-dom/v1',
+                                            'heading=' + ((document.querySelector('h1') || {}).textContent || '').trim(),
+                                            'svg_count=' + svgs.length,
+                                            'sized_svg_count=' + sized.length,
+                                            'svg_labels=' + JSON.stringify(sized.map(svg => (svg.textContent || '').slice(0, 2000))),
+                                            'svg_bounds=' + JSON.stringify(sized.map(svg => {
+                                              const r = svg.getBoundingClientRect(); return [r.width, r.height];
+                                            })),
+                                            'body_text=' + JSON.stringify((document.body?.innerText || '').slice(0, 4000))
+                                          ].join('\n');
+                                        })()
+                                    """.trimIndent())
+                                    Files.writeString(dest.resolve(stem + ".txt"), dom + "\n",
+                                        StandardCharsets.UTF_8, java.nio.file.StandardOpenOption.APPEND)
+                                    if (phase == "ready") {
+                                        val fields = parseKeyValueLines(dom)
+                                        val heading = if (entry.id == "mermaid-state")
+                                            "Mermaid State Diagram Example" else "Mermaid Class Diagram Example"
+                                        val labels = if (entry.id == "mermaid-state")
+                                            listOf("Booting", "Ready", "Editing", "Syncing", "Disposed")
+                                        else listOf("MarkFlowEditor", "WebviewBridge", "MarkdownParser")
+                                        check(fields["schema"] == "markflow-preview-ab-dom/v1" &&
+                                            fields["heading"] == heading &&
+                                            fields["sized_svg_count"] == "1" &&
+                                            labels.all { label -> fields["svg_labels"]?.contains(label) == true }) {
+                                            "Preview A/B did not prove exact source-owned Mermaid SVG: " + entry.id
+                                        }
+                                    }
+                                }
                                 try {
                                     if (refIndex > 0) {
                                         if (!previousBytes.contentEquals(entry.bytes)) {
@@ -2528,6 +2648,7 @@ class MarkFlowStarterDifferentialManifestTest {
                                             )
                                         }
                                     }
+                                    recordPreviewAbObservation("ready")
                                     fun captureReferencePaint(): Boolean {
                                         referencePaintAttempts++
                                         val idleStart = System.nanoTime()
@@ -3161,6 +3282,16 @@ class MarkFlowStarterDifferentialManifestTest {
                                     states[entry.id] = "CAPTURED_UNVERIFIED"
                                     heartbeat("case-complete", entry.id)
                                 } catch (cause: Throwable) {
+                                    if (diagnosticArm != null) {
+                                        // Preserve the original failure even if the driver can no
+                                        // longer provide reference evidence. Missing proof is
+                                        // INCONCLUSIVE, not a failed/slow renderer attribution.
+                                        runCatching { recordPreviewAbObservation("failed") }
+                                            .exceptionOrNull()?.let { observationFailure ->
+                                                Files.writeString(dest.resolve("preview-ab-observation-failure.txt"),
+                                                    observationFailure.toString() + "\n", StandardCharsets.UTF_8)
+                                            }
+                                    }
                                     refFailure = cause
                                     heartbeat("case-failed", entry.id)
                                     Files.writeString(dest.resolve("failure.txt"),
