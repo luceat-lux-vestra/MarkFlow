@@ -126,13 +126,19 @@ test("Mermaid timeout retries exactly once and can recover", async () => {
     instance.dispose();
 });
 
-test("retry exhaustion returns typed timeout", async () => {
+test("cooperative retry exhaustion returns typed execution timeout", async () => {
     let calls = 0;
     const instance = service({
         backends: {
-            mermaid: {render: async () => {
+            mermaid: {render: async ({signal}) => {
                 calls += 1;
-                await new Promise(() => {});
+                await new Promise((_, reject) => {
+                    signal.addEventListener("abort", () => {
+                        const error = new Error("aborted");
+                        error.name = "AbortError";
+                        reject(error);
+                    }, {once: true});
+                });
             }},
             katex: {render: success("x", "text/html")}
         },
@@ -142,6 +148,7 @@ test("retry exhaustion returns typed timeout", async () => {
     const result = await render(instance);
     assert.equal(result.status, "failure");
     assert.equal(result.code, "TIMEOUT");
+    assert.equal(result.message, "renderer execution timed out");
     assert.equal(result.retryable, true);
     assert.equal(calls, 2);
     instance.dispose();

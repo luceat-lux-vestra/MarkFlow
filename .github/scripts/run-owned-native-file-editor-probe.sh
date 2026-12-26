@@ -52,6 +52,9 @@ if [[ "$GITHUB_EVENT_NAME" = workflow_dispatch ]]; then
   if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e '"literal-code-editor-lifecycle"' "$SOURCE_SHA" -- "$probe_source_path"; then
     fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires literal-code-editor-lifecycle evidence; the historical producer is missing that case or could not be inspected"
   fi
+  if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e '"derived-runtime-completion-recovery"' "$SOURCE_SHA" -- "$probe_source_path"; then
+    fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires derived-runtime-completion-recovery evidence; the historical producer is missing that case or could not be inspected"
+  fi
 fi
 
 root="$RUNNER_TEMP/markflow-owned-native"
@@ -236,6 +239,7 @@ required = {
     'history-state-reopen',
     'provider-selection-persistence-finding',
     'lazy-derived-runtime-boundary',
+    'derived-runtime-completion-recovery',
     'resource-sweep-1-5-20',
     'final-lifecycle',
 }
@@ -302,6 +306,19 @@ else:
     for marker in ('renderRequests=0', 'rendererFactories=0', 'sourceEditingAlive=true'):
         if marker not in derived:
             raise SystemExit(f'owned FileEditor no-JCEF degradation missing {marker}: {derived}')
+
+derived_completion = str(by_id['derived-runtime-completion-recovery'].get('detail', ''))
+derived_completion_tokens = set(derived_completion.split())
+if not all(marker in derived_completion_tokens for marker in (
+    'mixedFragments=2', 'initialGenerationComplete=true', 'editedGenerationComplete=true',
+    'undoGenerationComplete=true', 'derivedAutomaticRefresh=true', 'derivedSourceRestored=true',
+    'derivedOwnerDisposed=true',
+)):
+    raise SystemExit(f'owned FileEditor mixed renderer completion evidence incomplete: {derived_completion}')
+expected_completion_mode = 'jcefArtifacts=2' if expected_jcef else 'noJcefSourceFallback=true'
+unexpected_completion_mode = 'noJcefSourceFallback=true' if expected_jcef else 'jcefArtifacts=2'
+if expected_completion_mode not in derived_completion_tokens or unexpected_completion_mode in derived_completion_tokens:
+    raise SystemExit(f'owned FileEditor mixed renderer completion mode mismatch: {derived_completion}')
 
 snapshots = evidence.get('resourceSnapshots') or []
 names = {snapshot.get('name') for snapshot in snapshots}

@@ -14,7 +14,10 @@ test("native presentation capture is optional alongside the original renderer ar
     assert.match(bootstrap, /presentationContentBase64: presentation\?\.contentBase64 \?\? null/);
     assert.match(bootstrap, /presentationWidth: presentation\?\.width \?\? null/);
     assert.match(bootstrap, /presentationHeight: presentation\?\.height \?\? null/);
-    assert.match(bootstrap, /captureForNativePresentation\(request\.kind, config, result\)\.catch\(\(\) => null\)/);
+    assert.match(bootstrap, /await captureWithinDeadline\([\s\S]*captureForNativePresentation\(request\.kind, config, result, signal\)[\s\S]*CAPTURE_TIMEOUT_MS/);
+    assert.match(bootstrap, /CAPTURE_TIMEOUT_MS\s*=\s*5000|CAPTURE_TIMEOUT_MS\s*=\s*5_000/);
+    assert.equal(bootstrap.match(/await awaitSharedCaptureReadiness\(document\.fonts\.ready, signal\)/g)?.length, 2);
+    assert.match(bootstrap, /await captureWithinDeadline\([\s\S]*?\);\s*if \(!isCurrent\(\)\) return;\s*send\(/);
 });
 
 test("capture is bounded before raster allocation", () => {
@@ -33,7 +36,7 @@ test("responsive Mermaid info SVGs measure live layout instead of collapsing to 
 
     assert.match(bootstrap, /const staticWidth = parsePositiveDimension\(svg\.getAttribute\("width"\)\) \?\? viewBox\?\.width/);
     assert.match(bootstrap, /const staticHeight = parsePositiveDimension\(svg\.getAttribute\("height"\)\) \?\? viewBox\?\.height/);
-    assert.match(bootstrap, /await measureSvgDimensions\(svg\)/);
+    assert.match(bootstrap, /await measureSvgDimensions\(svg, signal\)/);
     assert.match(bootstrap, /document\.importNode\(svg, true\)/);
     assert.match(bootstrap, /wrapper\.style\.width = `\$\{MAX_CAPTURE_DIMENSION\}px`/);
     assert.match(bootstrap, /measured\.getBoundingClientRect\(\)/);

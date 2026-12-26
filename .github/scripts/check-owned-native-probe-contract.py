@@ -264,6 +264,20 @@ def validate(workflow, helper):
         "'ordinaryMathReferencePreserved=true', 'imageDescriptionLiteral=true', 'outerImageHostPreserved=true',",
         "'enclosingLinkHostPreserved=true', 'parserDestinationAgreement=true', 'noNavigation=true', 'editUndoRedo=true',",
         "raise SystemExit(f'owned FileEditor literal code evidence incomplete: {literal_code}')",
+        'if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e \'"derived-runtime-completion-recovery"\' "$SOURCE_SHA" -- "$probe_source_path"; then',
+        'fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires derived-runtime-completion-recovery evidence; the historical producer is missing that case or could not be inspected"',
+        "    'derived-runtime-completion-recovery',\n",
+        "derived_completion = str(by_id['derived-runtime-completion-recovery'].get('detail', ''))",
+        "derived_completion_tokens = set(derived_completion.split())",
+        "if not all(marker in derived_completion_tokens for marker in (",
+        "'mixedFragments=2', 'initialGenerationComplete=true', 'editedGenerationComplete=true',",
+        "'undoGenerationComplete=true', 'derivedAutomaticRefresh=true', 'derivedSourceRestored=true',",
+        "'derivedOwnerDisposed=true',",
+        "expected_completion_mode = 'jcefArtifacts=2' if expected_jcef else 'noJcefSourceFallback=true'",
+        "unexpected_completion_mode = 'noJcefSourceFallback=true' if expected_jcef else 'jcefArtifacts=2'",
+        "if expected_completion_mode not in derived_completion_tokens or unexpected_completion_mode in derived_completion_tokens:",
+        "raise SystemExit(f'owned FileEditor mixed renderer completion evidence incomplete: {derived_completion}')",
+        "raise SystemExit(f'owned FileEditor mixed renderer completion mode mismatch: {derived_completion}')",
         'if set(by_id) != required:',
         'history = str(by_id[\'history-state-reopen\'].get(\'detail\', \'\'))',
         "'platformHistoryXml=true', 'caretSelectionRestored=true', 'persistedScroll=true', 'sourceStable=true',",
@@ -484,6 +498,48 @@ def validate_literal_code_evidence(helper):
     print(f'Owned literal code evidence: strict PASS plus {rejected} rejecting controls PASS')
 
 
+def validate_derived_completion_evidence(helper):
+    start = "derived_completion = str(by_id['derived-runtime-completion-recovery'].get('detail', ''))"
+    end = "snapshots = evidence.get('resourceSnapshots') or []"
+    code = compile(start + helper.split(start, 1)[1].split(end, 1)[0], 'owned-derived-completion-evidence', 'exec')
+    common = (
+        'mixedFragments=2', 'initialGenerationComplete=true', 'editedGenerationComplete=true',
+        'undoGenerationComplete=true', 'derivedAutomaticRefresh=true', 'derivedSourceRestored=true',
+        'derivedOwnerDisposed=true',
+    )
+
+    def accepts(detail, expect_jcef):
+        try:
+            exec(code, {
+                'by_id': {'derived-runtime-completion-recovery': {'detail': detail}},
+                'expected_jcef': expect_jcef,
+            })
+            return True
+        except SystemExit:
+            return False
+
+    rejected = 0
+    for expect_jcef, mode, wrong_mode in (
+        (True, 'jcefArtifacts=2', 'noJcefSourceFallback=true'),
+        (False, 'noJcefSourceFallback=true', 'jcefArtifacts=2'),
+    ):
+        markers = common + (mode,)
+        require(accepts(' '.join(markers), expect_jcef), 'complete mixed renderer proof rejected')
+        for index, marker in enumerate(markers):
+            for bad in (None, 'prefix' + marker, marker + 'suffix'):
+                tokens = list(markers)
+                if bad is None:
+                    tokens.pop(index)
+                else:
+                    tokens[index] = bad
+                require(not accepts(' '.join(tokens), expect_jcef), f'corrupt mixed renderer proof accepted: {marker}: {bad}')
+                rejected += 1
+        require(not accepts(' '.join(common + (wrong_mode,)), expect_jcef), 'wrong renderer mode accepted')
+        require(not accepts(' '.join(markers + (wrong_mode,)), expect_jcef), 'contradictory renderer modes accepted')
+        rejected += 2
+    print(f'Owned mixed renderer completion evidence: both modes PASS plus {rejected} rejecting controls PASS')
+
+
 def main():
     workflow, helper = (Path(p).read_text() for p in sys.argv[1:])
 
@@ -492,6 +548,7 @@ def main():
     validate_restart_evidence(helper)
     validate_table_evidence(helper)
     validate_literal_code_evidence(helper)
+    validate_derived_completion_evidence(helper)
 
     mutations = [
         (workflow.replace("  NATIVE_FLOOR_PLATFORM: '2026.3'", "  NATIVE_FLOOR_PLATFORM: '2026.2.3'", 1), helper),
@@ -515,6 +572,12 @@ def main():
         (workflow, helper.replace("    'literal-code-editor-lifecycle',\n", '', 1)),
         (workflow, helper.replace("'zeroLiteralDerivedRequests=true'", "'zeroLiteralDerivedRequests=false'", 1)),
         (workflow, helper.replace("literal_code_tokens = set(literal_code.split())", "literal_code_tokens = literal_code", 1)),
+        (workflow, helper.replace('grep -Fq -e \'"derived-runtime-completion-recovery"\'', 'grep -Fq -e \'"other-case"\'', 1)),
+        (workflow, helper.replace("    'derived-runtime-completion-recovery',\n", '', 1)),
+        (workflow, helper.replace("'initialGenerationComplete=true'", "'initialGenerationComplete=false'", 1)),
+        (workflow, helper.replace("derived_completion_tokens = set(derived_completion.split())", "derived_completion_tokens = derived_completion", 1)),
+        (workflow, helper.replace("raise SystemExit(f'owned FileEditor mixed renderer completion evidence incomplete: {derived_completion}')", "pass", 1)),
+        (workflow, helper.replace(" or unexpected_completion_mode in derived_completion_tokens", "", 1)),
         (workflow, helper.replace("raise SystemExit(f'owned FileEditor literal code evidence incomplete: {literal_code}')", "pass", 1)),
         (workflow, helper.replace("raise SystemExit(f'owned FileEditor empty/ragged table evidence incomplete: {tables}')", "pass", 1)),
         (workflow.replace("navigation_tokens = set(navigation.split())", "navigation_tokens = navigation", 1), helper),

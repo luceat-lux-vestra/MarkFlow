@@ -8,6 +8,7 @@ import com.algorist.markflow.renderer.DerivedRendererRuntimeRequest
 import com.algorist.markflow.renderer.DerivedRendererRuntimeResult
 import com.google.gson.Gson
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.util.registry.Registry
 import com.intellij.ui.jcef.JBCefBrowser
 import com.intellij.ui.jcef.JBCefBrowserBase
@@ -43,12 +44,23 @@ class JcefDerivedRendererRuntime internal constructor(
     private val callbacks = LinkedHashMap<String, (DerivedRendererRuntimeResult) -> Unit>()
     private val activeRequests = LinkedHashMap<String, DerivedRendererRuntimeRequest>()
     private val startupQueue = JcefStartupRequestQueue<DerivedRendererRuntimeRequest>(MAX_PENDING_REQUESTS)
+    private val readyDeadlines = JcefReadyRequestDeadlines(READY_REQUEST_TIMEOUT_MILLIS)
+    private var readyDeadlineTimer: Timer? = null
 
     @Volatile
     private var disposed = false
 
     @Volatile
     private var ready = false
+
+    override val acceptsRequests: Boolean
+        get() = !disposed
+
+    @Volatile
+    private var retirementCleanupComplete = false
+
+    override val canReplaceAfterRetirement: Boolean
+        get() = retirementCleanupComplete
 
     // Startup has two independent bounded phases. Cold entry loading must not consume the
     // much shorter host<->page ready-handshake budget.
@@ -137,6 +149,20 @@ class JcefDerivedRendererRuntime internal constructor(
                 return@onEdt
             }
 
+            // The cold startup queue already enforces this bound. Preserve its phase-specific
+            // diagnostics, and retain the same admission ceiling after the page is ready.
+            if (ready && activeRequests.size >= MAX_PENDING_REQUESTS) {
+                callback(
+                    failureResult(
+                        request,
+                        "BACKEND_UNAVAILABLE",
+                        retryable = true,
+                        "renderer request admission reached its configured bound",
+                    )
+                )
+                return@onEdt
+            }
+
             activeRequests[request.requestId] = request
             callbacks[request.requestId] = callback
             if (!ready) {
@@ -179,16 +205,23 @@ class JcefDerivedRendererRuntime internal constructor(
         onEdt {
             val request = activeRequests.remove(requestId) ?: return@onEdt
             startupQueue.remove(requestId)
+            readyDeadlines.remove(requestId)
+            armReadyDeadline()
             if (!ready && startupQueue.isEmpty) stopStartupDeadline()
-            callbacks.remove(requestId)?.invoke(
-                failureResult(request, "CANCELLED", retryable = false, "renderer request was cancelled")
-            )
-            if (!disposed && ready) {
-                browser.cefBrowser.executeJavaScript(
-                    "window.__markflowDerivedRendererCancel?.(${quoteJs(requestId)});",
-                    entryUrl,
-                    0,
+            try {
+                callbacks.remove(requestId)?.invoke(
+                    failureResult(request, "CANCELLED", retryable = false, "renderer request was cancelled")
                 )
+            } finally {
+                if (!disposed && ready) {
+                    runCatching {
+                        browser.cefBrowser.executeJavaScript(
+                            "window.__markflowDerivedRendererCancel?.(${quoteJs(requestId)});",
+                            entryUrl,
+                            0,
+                        )
+                    }.onFailure { retireUnresponsiveRuntime("BACKEND_UNAVAILABLE", "renderer cancellation bridge failed") }
+                }
             }
         }
     }
@@ -357,15 +390,55 @@ class JcefDerivedRendererRuntime internal constructor(
         }
     }
 
+    private fun armReadyDeadline() {
+        readyDeadlineTimer?.stop()
+        readyDeadlineTimer = null
+        if (disposed || !ready) return
+        val delay = readyDeadlines.nextDelayMillis() ?: return
+        readyDeadlineTimer = Timer(delay) {
+            if (disposed || !ready) return@Timer
+            if (readyDeadlines.anyExpired()) {
+                retireUnresponsiveRuntime("TIMEOUT", "renderer host dispatch deadline expired")
+            } else {
+                armReadyDeadline()
+            }
+        }.apply {
+            isRepeats = false
+            start()
+        }
+    }
+
+    private fun retireUnresponsiveRuntime(code: String, message: String) {
+        retireOnEdt { request -> failureResult(request, code, retryable = true, message) }
+    }
+
     private fun handleResult(envelope: WireEnvelope) {
         val requestId = envelope.requestId?.takeIf(String::isNotBlank) ?: return
-        val request = activeRequests.remove(requestId) ?: return
-        val callback = callbacks.remove(requestId) ?: return
-        startupQueue.remove(requestId)
-
+        val request = activeRequests[requestId] ?: return
         val identityMatches = envelope.sourceGeneration == request.identity.sourceGeneration &&
             envelope.configGeneration == request.identity.configGeneration
         val kindMatches = envelope.kind == request.kind.wireName
+        // A delayed Swing timer must not legitimize a response that arrived after the wall deadline.
+        when (
+            readyResponseDisposition(readyDeadlines, requestId, identityMatches, kindMatches, envelope.status, envelope.code)
+        ) {
+            JcefReadyResponseDisposition.IGNORE -> return
+            JcefReadyResponseDisposition.RETIRE_TIMEOUT -> {
+                retireUnresponsiveRuntime("TIMEOUT", "renderer host dispatch deadline expired")
+                return
+            }
+            JcefReadyResponseDisposition.RETIRE_STALLED -> {
+                retireUnresponsiveRuntime("BACKEND_STALLED", "renderer engine did not settle after cancellation")
+                return
+            }
+            JcefReadyResponseDisposition.COMPLETE -> Unit
+        }
+        val callback = callbacks.remove(requestId) ?: return
+        activeRequests.remove(requestId)
+        startupQueue.remove(requestId)
+        readyDeadlines.remove(requestId)
+        armReadyDeadline()
+
         if (!identityMatches || !kindMatches) {
             callback(failureResult(request, "RENDER_FAILED", retryable = true, "renderer response identity mismatch"))
             return
@@ -427,11 +500,15 @@ class JcefDerivedRendererRuntime internal constructor(
         val encoded = Base64.getEncoder().encodeToString(
             gson.toJson(wire).toByteArray(StandardCharsets.UTF_8)
         )
-        browser.cefBrowser.executeJavaScript(
-            "window.__markflowDerivedRendererRenderBase64?.(\"$encoded\");",
-            entryUrl,
-            0,
-        )
+        check(readyDeadlines.start(request.requestId)) { "renderer request already dispatched" }
+        armReadyDeadline()
+        runCatching {
+            browser.cefBrowser.executeJavaScript(
+                "window.__markflowDerivedRendererRenderBase64?.(\"$encoded\");",
+                entryUrl,
+                0,
+            )
+        }.onFailure { retireUnresponsiveRuntime("BACKEND_UNAVAILABLE", "renderer dispatch bridge failed") }
     }
 
     private fun installRequestPolicy(entryUrl: String) {
@@ -479,28 +556,44 @@ class JcefDerivedRendererRuntime internal constructor(
         requestHandler = handler
     }
 
-    private fun disposeOnEdt() {
+    private fun disposeOnEdt() = retireOnEdt(::disposedResult)
+
+    private fun retireOnEdt(resultFor: (DerivedRendererRuntimeRequest) -> DerivedRendererRuntimeResult) {
         if (disposed) return
         disposed = true
         ready = false
         stopStartupDeadline()
+        readyDeadlineTimer?.stop()
+        readyDeadlineTimer = null
+        readyDeadlines.clear()
         val pendingCallbacks = callbacks.toMap()
         val pendingRequests = activeRequests.toMap()
         callbacks.clear()
         activeRequests.clear()
         startupQueue.drain()
-        pendingCallbacks.forEach { (requestId, callback) ->
-            pendingRequests[requestId]?.let { callback(disposedResult(it)) }
+        val completions = pendingCallbacks.mapNotNull { (requestId, callback) ->
+            pendingRequests[requestId]?.let { request -> { callback(resultFor(request)) } }
         }
-
-        requestHandler?.let { handler ->
-            runCatching { browser.jbCefClient.removeRequestHandler(handler, browser.cefBrowser) }
-        }
-        requestHandler = null
-        runCatching { messageQuery.dispose() }
-        runCatching { browser.dispose() }
-        MarkFlowWebviewResourceManager.release()
-        liveInstances.decrementAndGet()
+        completeRendererRetirement(
+            completions = completions,
+            onCallbackFailure = { failure -> LOG.warn("renderer retirement callback failed: ${failure.javaClass.name}") },
+            cleanup = {
+                val handlerRemoved = requestHandler?.let { handler ->
+                    runCatching { browser.jbCefClient.removeRequestHandler(handler, browser.cefBrowser) }.isSuccess
+                } ?: true
+                requestHandler = null
+                val queryDisposed = runCatching { messageQuery.dispose() }.isSuccess
+                val browserDisposed = runCatching { browser.dispose() }.isSuccess
+                try {
+                    MarkFlowWebviewResourceManager.release()
+                    // Keep replacement blocked during callbacks and on uncertain realm cleanup.
+                    retirementCleanupComplete = handlerRemoved && queryDisposed && browserDisposed
+                    if (!retirementCleanupComplete) LOG.warn("renderer retirement cleanup incomplete; replacement blocked")
+                } finally {
+                    liveInstances.decrementAndGet()
+                }
+            },
+        )
     }
 
     private fun validate(request: DerivedRendererRuntimeRequest): String? {
@@ -569,7 +662,11 @@ class JcefDerivedRendererRuntime internal constructor(
     )
 
     companion object {
+        private val LOG = Logger.getInstance(JcefDerivedRendererRuntime::class.java)
         private const val MAX_PENDING_REQUESTS = 64
+        // Page budgets allow at most two Mermaid attempts (16s queue + 8s execution each)
+        // and 5s optional capture. Keep a separate, conservative host wall ceiling.
+        private const val READY_REQUEST_TIMEOUT_MILLIS = 65_000
         private const val MAX_MERMAID_SOURCE_CHARS = 64 * 1024
         private const val MAX_KATEX_SOURCE_CHARS = 32 * 1024
         private const val MAX_CONFIG_CHARS = 16 * 1024

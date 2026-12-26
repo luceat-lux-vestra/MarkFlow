@@ -5,6 +5,7 @@ import com.algorist.markflow.renderer.DerivedRendererPresentationArtifact
 import com.algorist.markflow.renderer.DerivedRendererRuntime
 import com.algorist.markflow.renderer.DerivedRendererRuntimeRequest
 import com.algorist.markflow.renderer.DerivedRendererRuntimeResult
+import com.algorist.markflow.renderer.retainOrReplaceRendererRuntime
 import com.algorist.markflow.settings.MarkFlowSettingsService
 import com.algorist.markflow.settings.state.MarkFlowRuntimeSettings
 import com.google.gson.Gson
@@ -256,9 +257,7 @@ internal class NativeDerivedPresentationController(
             return
         }
 
-        val selectedRuntime = runtime
-            ?: runtimeProvider?.invoke()?.also { runtime = it }
-            ?: run {
+        val selectedRuntime = runtimeForRequest() ?: run {
                 rendererFailures += projectionsToRender.size
                 return
             }
@@ -314,9 +313,7 @@ internal class NativeDerivedPresentationController(
             removeErrorInlay(key)
         }
 
-        val selectedRuntime = runtime
-            ?: runtimeProvider?.invoke()?.also { runtime = it }
-            ?: run {
+        val selectedRuntime = runtimeForRequest() ?: run {
                 rendererFailures += mermaid.size
                 return
             }
@@ -752,6 +749,11 @@ internal class NativeDerivedPresentationController(
             (caret.offset >= range.startOffset && caret.offset < range.endOffset) ||
                 (caret.hasSelection() && range.intersects(caret.selectionStart, caret.selectionEnd))
         }
+    }
+
+    private fun runtimeForRequest(): DerivedRendererRuntime? {
+        runtime = retainOrReplaceRendererRuntime(runtime, runtimeProvider)
+        return runtime?.takeIf { it.acceptsRequests }
     }
 
     private fun cancelPending(
