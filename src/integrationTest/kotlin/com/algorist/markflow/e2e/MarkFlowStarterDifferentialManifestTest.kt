@@ -42,6 +42,162 @@ class MarkFlowStarterDifferentialManifestTest {
             if (split <= 0) null else line.substring(0, split) to line.substring(split + 1)
         }.toMap()
 
+    // #750: evidence only, never another readiness attempt or an acceptance rule.
+    // Keep the original wait's returned strings in memory. On success no new
+    // driver calls or diagnostic files are produced.
+    private class MermaidReferenceWaitObservation {
+        private val startedNanos = System.nanoTime()
+        private var pollCount = 0
+        private var first: String? = null
+        private var last: String? = null
+
+        fun observe(value: String): String {
+            if (pollCount == 0) first = value
+            last = value
+            pollCount++
+            return value
+        }
+
+        fun timeoutLedger(failure: Throwable, context: String): String =
+            "schema=markflow-reference-mermaid-timeout/v1\n" +
+                "original_outcome=FAIL\noriginal_deadline_seconds=25\n" +
+                "poll_count=$pollCount\nwait_elapsed_ns=" + (System.nanoTime() - startedNanos) + "\n" +
+                context + "\noriginal_exception=" + failure.toString() + "\n" +
+                "first_original_result_begin\n" + (first ?: "NOT_OBSERVED").take(4096) +
+                "\nfirst_original_result_end\nlast_original_result_begin\n" +
+                (last ?: "NOT_OBSERVED").take(4096) + "\nlast_original_result_end\n"
+    }
+
+    private fun isMermaidReadinessTimeout(failure: WaitForException, caseId: String): Boolean =
+        failure.timeout == 25.seconds && failure.errorMessage.startsWith(
+            "Failed: Bundled Preview Mermaid SVG rendered for: $caseId. Actual: "
+        )
+
+    private enum class MermaidFailureCapture { STORED, UNAVAILABLE, STOPPED }
+
+    private fun captureMermaidReferenceTimeout(
+        destination: Path,
+        original: Throwable,
+        ledger: String,
+        readHost: () -> String,
+        readDom: () -> String,
+    ) {
+        val diagnosticStartedNanos = System.nanoTime()
+        fun remember(secondary: Exception): Boolean {
+            if (secondary !== original) original.addSuppressed(secondary)
+            if (secondary is InterruptedException) Thread.currentThread().interrupt()
+            return secondary is InterruptedException || secondary is java.util.concurrent.CancellationException
+        }
+        fun sample(name: String, capture: () -> String): MermaidFailureCapture {
+            val started = System.nanoTime()
+            try {
+                val evidence = capture()
+                Files.writeString(destination.resolve("reference-mermaid-timeout-$name.txt"),
+                    evidence + "\nsample_status=RECORDED_NOT_ACCEPTANCE\n" +
+                        "sample_started_after_timeout_capture_ns=" + (started - diagnosticStartedNanos) + "\n" +
+                        "sample_elapsed_ns=" + (System.nanoTime() - started) + "\n",
+                    StandardCharsets.UTF_8)
+                return MermaidFailureCapture.STORED
+            } catch (secondary: Exception) {
+                if (remember(secondary)) return MermaidFailureCapture.STOPPED
+                try {
+                    Files.writeString(destination.resolve("reference-mermaid-timeout-$name-unavailable.txt"),
+                        "sample_status=UNAVAILABLE\n" + secondary.toString() + "\n", StandardCharsets.UTF_8)
+                } catch (writeFailure: Exception) {
+                    if (remember(writeFailure)) return MermaidFailureCapture.STOPPED
+                }
+                return MermaidFailureCapture.UNAVAILABLE
+            }
+        }
+        // Persist original failure before any additional driver access. If
+        // persistence is unavailable, do not delay the original failure for
+        // more observations that may not survive. A host failure does not
+        // erase independently obtainable DOM evidence. No retry or reload.
+        if (sample("original") { ledger } != MermaidFailureCapture.STORED || Thread.currentThread().isInterrupted) return
+        if (sample("host", readHost) == MermaidFailureCapture.STOPPED || Thread.currentThread().isInterrupted) return
+        sample("dom", readDom)
+    }
+
+    private fun referenceMermaidTimeoutDomProbe(): String = """
+        (() => {
+          const excluded = 'style,script,defs,metadata,title,desc,symbol,clipPath,mask,pattern,marker';
+          function rendered(element) {
+            if (!element || !element.isConnected || element.closest(excluded)) return false;
+            for (let current = element; current; current = current.parentElement) {
+              const css = getComputedStyle(current);
+              if (css.display === 'none' || css.visibility === 'hidden' ||
+                  css.visibility === 'collapse' || Number(css.opacity) === 0) return false;
+            }
+            const r = element.getBoundingClientRect();
+            return Number.isFinite(r.width) && Number.isFinite(r.height) && r.width > 0 && r.height > 0;
+          }
+          function visibleLabels(element) {
+            const labels = new Set();
+            if (!rendered(element)) return [];
+            const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+            for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+              if (!rendered(node.parentElement)) continue;
+              const value = (node.nodeValue || '').trim().replace(/\s+/g, ' ');
+              if (value && value.length <= 256) labels.add(value);
+            }
+            return Array.from(labels);
+          }
+          const svgs = Array.from(document.querySelectorAll('svg'));
+          const sized = svgs.filter(svg => {
+            const r = svg.getBoundingClientRect();
+            return rendered(svg) && r.width > 40 && r.height > 40;
+          });
+          const labels = sized.slice(0,20).map(svg => Array.from(new Set(
+            Array.from(svg.querySelectorAll('text,foreignObject,foreignobject')).slice(0,100).flatMap(visibleLabels))).slice(0,100));
+          const hasLabels = required => labels.some(values => required.every(value => values.includes(value)));
+          const headings = Array.from(document.querySelectorAll('h1')).filter(rendered);
+          // These are observations only, not a claim of extension readiness.
+          // Mermaid may replace a source container with SVG; report what exists.
+          const sourceHosts = Array.from(document.querySelectorAll('[md-src-pos]')).slice(0, 50);
+          const diagramHosts = Array.from(document.querySelectorAll(
+            'pre,code,[class*=mermaid],[id*=mermaid],[data-mermaid],[data-diagram]')).slice(0, 30);
+          const describe = element => ({tag: element.tagName, source:element.getAttribute('md-src-pos'),
+            class:String(element.getAttribute('class')||'').slice(0,120), visible:rendered(element),
+            text:visibleLabels(element).slice(0,25)});
+          const errors = Array.from(document.querySelectorAll('.error-text'));
+          const describeError = element => {
+            const host = element.closest('.mermaid');
+            return {visible:rendered(element), mermaid_host:host !== null,
+              message:String(element.textContent || '').trim().replace(/\s+/g, ' ').slice(0,512),
+              source:element.closest('[md-src-pos]')?.getAttribute('md-src-pos') || null,
+              host_svg_count:host ? host.querySelectorAll('svg').length : null};
+          };
+          return [
+            'schema=markflow-reference-mermaid-timeout-dom/v1',
+            'error_text_count=' + errors.length,
+            'error_text_rows=' + JSON.stringify(errors.slice(0,20).map(describeError)),
+            'svg_inventory=' + JSON.stringify(svgs.slice(0,20).map(svg => ({
+              class:String(svg.getAttribute('class') || '').slice(0,120),
+              opacity:svg.getAttribute('opacity'), visible:rendered(svg),
+              source:svg.closest('[md-src-pos]')?.getAttribute('md-src-pos') || null,
+              parent_tag:svg.parentElement?.tagName || null,
+              parent_class:String(svg.parentElement?.getAttribute('class') || '').slice(0,120)}))),
+            'document_ready_state=' + document.readyState,
+            'heading_count=' + headings.length,
+            'heading=' + (headings.length === 1 ? visibleLabels(headings[0]).join(' ') : 'NOT_UNIQUE'),
+            'heading_source_pos=' + (headings.length === 1 ? headings[0].getAttribute('md-src-pos') : 'NONE'),
+            'svg_count=' + svgs.length,
+            'sized_svg_count=' + sized.length,
+            'svg_labels=' + JSON.stringify(labels),
+            'minimal_labels_exact=' + hasLabels(['Rendered correctly?','Mermaid is working']),
+            'class_labels_exact=' + hasLabels(['MarkFlowEditor','WebviewBridge','MarkdownParser']),
+            'state_labels_exact=' + hasLabels(['Booting','Ready','Editing','Syncing','Disposed']),
+            'svg_bounds=' + JSON.stringify(sized.slice(0,20).map(svg => {
+              const r = svg.getBoundingClientRect(); return [r.width,r.height];
+            })),
+            'source_hosts=' + JSON.stringify(sourceHosts.map(describe)),
+            'diagram_hosts=' + JSON.stringify(diagramHosts.map(describe)),
+            'mermaid_global_type=' + typeof window.mermaid,
+            'script_src_count=' + document.querySelectorAll('script[src]').length
+          ].join('\n');
+        })()
+    """.trimIndent()
+
     private fun referenceDomSwapFingerprintProbe(): String =
         """
         (() => {
@@ -2484,48 +2640,89 @@ class MarkFlowStarterDifferentialManifestTest {
                                         )
                                     }
                                     if (entry.id.startsWith("mermaid-")) {
-                                        if (entry.id == "mermaid-flowchart-minimal" ||
-                                            entry.id == "mermaid-gantt"
-                                        ) {
-                                            val requiredLabel = if (entry.id == "mermaid-gantt") {
-                                                "MarkFlow Example Schedule"
+                                        val waitObservation = MermaidReferenceWaitObservation()
+                                        try {
+                                            if (entry.id == "mermaid-flowchart-minimal" ||
+                                                entry.id == "mermaid-gantt"
+                                            ) {
+                                                val requiredLabel = if (entry.id == "mermaid-gantt") {
+                                                    "MarkFlow Example Schedule"
+                                                } else {
+                                                    "Rendered correctly?"
+                                                }
+                                                waitFor(
+                                                    message = "Bundled Preview Mermaid SVG rendered for: " + entry.id,
+                                                    timeout = 25.seconds,
+                                                    getter = {
+                                                        driver.ui.jcef().callJs(
+                                                            mermaidReferenceSvgProbe(requiredLabel)
+                                                        ).let(waitObservation::observe)
+                                                    },
+                                                    checker = {
+                                                        it.startsWith(
+                                                            "schema=markflow-reference-mermaid-svg-dom-geometry/v1\n"
+                                                        )
+                                                    },
+                                                )
                                             } else {
-                                                "Rendered correctly?"
+                                                waitFor(
+                                                    message = "Bundled Preview Mermaid SVG rendered for: " + entry.id,
+                                                    timeout = 25.seconds,
+                                                    getter = {
+                                                        driver.ui.jcef().callJs(
+                                                            """
+                                                                (() => {
+                                                                  const svgs = Array.from(document.querySelectorAll('svg'));
+                                                                  const sized = svgs.filter(svg => {
+                                                                    const r = svg.getBoundingClientRect();
+                                                                    return r.width > 40 && r.height > 40;
+                                                                  });
+                                                                  return sized.length > 0 ? 'MERMAID_SVG_READY:' + sized.length : 'WAITING:' + svgs.length;
+                                                                })()
+                                                            """.trimIndent()
+                                                        ).let(waitObservation::observe)
+                                                    },
+                                                    checker = { it.startsWith("MERMAID_SVG_READY:") },
+                                                )
                                             }
-                                            waitFor(
-                                                message = "Bundled Preview Mermaid SVG rendered for: " + entry.id,
-                                                timeout = 25.seconds,
-                                                getter = {
-                                                    driver.ui.jcef().callJs(
-                                                        mermaidReferenceSvgProbe(requiredLabel)
-                                                    )
+                                        } catch (failure: WaitForException) {
+                                            // A nested driver/component "document loaded" wait
+                                            // may also throw WaitForException; preserve it as-is.
+                                            if (!isMermaidReadinessTimeout(failure, entry.id)) throw failure
+                                            // This is the SAME original timeout, not a new check.
+                                            // The snapshots happen after failure and may show a
+                                            // later state; they cannot reclassify the failed wait.
+                                            captureMermaidReferenceTimeout(dest, failure,
+                                                waitObservation.timeoutLedger(failure,
+                                                    "source_head=$sourceHead\ncase_id=" + entry.id +
+                                                        "\nreused=$reusedFromPreviousCase\n" +
+                                                        "expected_panel_identity=$baselinePanelIdentity\n" +
+                                                        "expected_cef_identity=$baselineCefIdentity\n" +
+                                                        "expected_stamp=$lastRefStamp\n" +
+                                                        "expected_source_sha256=" + sha(normalizedSource.toByteArray(StandardCharsets.UTF_8)) +
+                                                        "\nsnapshot_phase=AFTER_ORIGINAL_TIMEOUT"),
+                                                readHost = {
+                                                    driver.withContext(OnDispatcher.EDT) {
+                                                        val current = preview.sourceText(remoteRef)
+                                                        val stamp = preview.sourceStamp(remoteRef)
+                                                        "source_matches=" + (current == normalizedSource) + "\n" +
+                                                            "source_stamp_matches=" + (lastRefStamp != null && stamp == lastRefStamp) + "\n" +
+                                                            "source_stamp=$stamp\nunsaved=" + preview.sourceUnsaved(remoteRef) + "\n" +
+                                                            "source_sha256=" + sha(current.toByteArray(StandardCharsets.UTF_8)) + "\n" +
+                                                            preview.referenceBrowserIdentity(remoteRef)
+                                                    }
                                                 },
-                                                checker = {
-                                                    it.startsWith(
-                                                        "schema=markflow-reference-mermaid-svg-dom-geometry/v1\n"
-                                                    )
+                                                readDom = {
+                                                    // Pinned SDK's raw worker has a 3000ms JS
+                                                    // execution bound and does not introduce the
+                                                    // callJs document-ready wait / finder injection.
+                                                    driver.ui.jcef().jcefWorker.callJs(referenceMermaidTimeoutDomProbe(), 3_000)
+                                                        .also { check(it.startsWith("schema=markflow-reference-mermaid-timeout-dom/v1\n")) {
+                                                            "Unexpected timeout DOM observation schema: " + it.take(128)
+                                                        } }
                                                 },
                                             )
-                                        } else {
-                                            waitFor(
-                                                message = "Bundled Preview Mermaid SVG rendered for: " + entry.id,
-                                                timeout = 25.seconds,
-                                                getter = {
-                                                    driver.ui.jcef().callJs(
-                                                        """
-                                                            (() => {
-                                                              const svgs = Array.from(document.querySelectorAll('svg'));
-                                                              const sized = svgs.filter(svg => {
-                                                                const r = svg.getBoundingClientRect();
-                                                                return r.width > 40 && r.height > 40;
-                                                              });
-                                                              return sized.length > 0 ? 'MERMAID_SVG_READY:' + sized.length : 'WAITING:' + svgs.length;
-                                                            })()
-                                                        """.trimIndent()
-                                                    )
-                                                },
-                                                checker = { it.startsWith("MERMAID_SVG_READY:") },
-                                            )
+                                            throw failure
                                         }
                                     }
                                     fun captureReferencePaint(): Boolean {
