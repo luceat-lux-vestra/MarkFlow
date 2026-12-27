@@ -185,6 +185,7 @@ class NativeDerivedPresentationControllerTest : BasePlatformTestCase() {
         val htmlCallbacks = mutableListOf<(NativeRawHtmlRenderResult) -> Unit>()
         val cancelled = ProcessCanceledException()
         var failTransition = false
+        var layoutFailures = 0
         var enabled = true
         var parent: NativePresentationController? = null
         try {
@@ -194,6 +195,7 @@ class NativeDerivedPresentationControllerTest : BasePlatformTestCase() {
                 writeEnabled = { enabled = it },
                 refreshGeometry = {
                     if (failTransition && !failPlanning && !enabled) {
+                        layoutFailures++
                         error("synthetic folding layout failure")
                     }
                 },
@@ -289,14 +291,38 @@ class NativeDerivedPresentationControllerTest : BasePlatformTestCase() {
             assertEquals(stamp, editor.document.modificationStamp)
             assertEquals(source.indexOf("Plain body") + 2, editor.caretModel.offset)
 
-            failTransition = false
             if (!failPlanning) {
-                // The failed ON layout acquisition restored the prior flag.
-                // A normal settled caret activity must retry without a source
-                // edit or a ScreenReader OFF/ON toggle.
-                assertTrue(enabled)
-                assertTrue(lease.restorationDeferred)
-                assertFalse(lease.sourceVisibilityRequired)
+                // Keep the injected layout failure persistent across two separate
+                // ordinary caret activities. Each bounded queued retry must stay
+                // source-only, roll back safely and leave future retry eligible.
+                assertEquals(1, layoutFailures)
+                repeat(2) {
+                    val expectedFailures = layoutFailures + 1
+                    val offset = editor.caretModel.offset + 1
+                    editor.caretModel.moveToOffset(offset)
+                    awaitCleanupFixtureCondition { layoutFailures >= expectedFailures }
+                    UIUtil.dispatchAllInvocationEvents()
+                    assertEquals("one retry per settled activity, not a self-scheduled loop", expectedFailures, layoutFailures)
+                    assertTrue(ScreenReader.isActive())
+                    assertTrue(enabled)
+                    assertTrue(lease.restorationDeferred)
+                    assertFalse(lease.sourceVisibilityRequired)
+                    assertNull(owner.currentPlan)
+                    assertEquals(0, owner.evidenceSnapshot().headingFolds)
+                    assertEquals(0, owner.tableEvidenceSnapshot().ownedInlays)
+                    assertEquals(0, owner.footnoteEvidenceSnapshot().ownedInlays)
+                    assertEquals(0, host.evidenceSnapshot().ownedImageInlays)
+                    assertEquals(0, raw.evidenceSnapshot().ownedInlays)
+                    assertEquals(0, derived.evidenceSnapshot().ownedInlays)
+                    assertEquals(3, runtime.rendered.size)
+                    assertEquals(offset, editor.caretModel.offset)
+                    assertEquals(source, editor.document.text)
+                    assertEquals(stamp, editor.document.modificationStamp)
+                }
+
+                // Only the next ordinary activity after the layout repair may
+                // recover the ON lease, without a source edit or mode toggle.
+                failTransition = false
                 val retryOffset = editor.caretModel.offset + 1
                 editor.caretModel.moveToOffset(retryOffset)
                 awaitCleanupFixtureCondition { !enabled && owner.currentPlan != null }
@@ -314,6 +340,7 @@ class NativeDerivedPresentationControllerTest : BasePlatformTestCase() {
                 assertEquals(0, derived.evidenceSnapshot().ownedInlays)
                 assertEquals(3, runtime.rendered.size)
             }
+            failTransition = false
             ScreenReader.setActive(false)
             assertTrue(owner.evidenceSnapshot().headingFolds > 0)
             assertTrue(owner.tableEvidenceSnapshot().ownedInlays > 0)
@@ -342,6 +369,84 @@ class NativeDerivedPresentationControllerTest : BasePlatformTestCase() {
             Thread.sleep(10)
         }
         assertTrue("fixture callback did not reach the required evidence before its deadline", condition())
+    }
+
+    fun testDeferredAccessibilityRecoveryDoesNotRelabelPlannerFailureAsLayout() {
+        val source = "# Heading\n\nplain source\n"
+        myFixture.configureByText("deferred-planner-failure.md", source)
+        val editor = myFixture.editor
+        val caret = source.indexOf("plain source") + 2
+        editor.caretModel.moveToOffset(caret)
+        val stamp = editor.document.modificationStamp
+        val initial = ScreenReader.isActive()
+        val plannerFailure = IllegalStateException("synthetic unexpected planner failure")
+        var failLayout = false
+        var failPlanner = false
+        var enabled = true
+        var parent: NativePresentationController? = null
+        try {
+            ScreenReader.setActive(false)
+            val lease = OwnedScreenReaderFoldingLease(
+                readEnabled = { enabled },
+                writeEnabled = { enabled = it },
+                refreshGeometry = { if (failLayout && !enabled) error("synthetic invalid layout") },
+            )
+            val owner = NativePresentationController(
+                editor = editor,
+                planner = { snapshot ->
+                    if (failPlanner) throw plannerFailure
+                    NativeMarkdownProjectionPlanner.plan(snapshot)
+                },
+                screenReaderFoldingLease = lease,
+            )
+            parent = owner
+            assertTrue(owner.evidenceSnapshot().headingFolds > 0)
+            failLayout = true
+            ScreenReader.setActive(true)
+            assertTrue(lease.restorationDeferred)
+            assertTrue(enabled)
+            assertNull(owner.currentPlan)
+
+            // The same deferred callback path used by settled caret activity must
+            // propagate a planner failure after the lease itself has recovered.
+            failLayout = false
+            failPlanner = true
+            val actual = runCatching { owner.refreshDeferredAccessibility() }.exceptionOrNull()
+            assertSame(plannerFailure, actual)
+            assertFalse(enabled)
+            assertTrue(lease.sourceVisibilityRequired)
+            assertFalse(lease.restorationDeferred)
+            assertNull(owner.currentPlan)
+            assertEquals(0, owner.evidenceSnapshot().headingFolds)
+            assertEquals(source, editor.document.text)
+            assertEquals(stamp, editor.document.modificationStamp)
+            assertEquals(caret, editor.caretModel.offset)
+
+            failPlanner = false
+            editor.caretModel.moveToOffset(caret + 1)
+            awaitCleanupFixtureCondition { owner.currentPlan != null }
+            assertTrue(ScreenReader.isActive())
+            assertEquals(0, owner.evidenceSnapshot().headingFolds)
+            ScreenReader.setActive(false)
+            assertTrue(owner.evidenceSnapshot().headingFolds > 0)
+            assertEquals(source, editor.document.text)
+            assertEquals(stamp, editor.document.modificationStamp)
+
+            // The synchronous transition uses the same phase-specific boundary:
+            // an ordinary planner ISE is unexpected, not a layout warning.
+            failPlanner = true
+            assertSame(plannerFailure, runCatching { ScreenReader.setActive(true) }.exceptionOrNull())
+            assertTrue(ScreenReader.isActive())
+            assertNull(owner.currentPlan)
+            assertEquals(0, owner.evidenceSnapshot().headingFolds)
+            assertEquals(source, editor.document.text)
+            assertEquals(stamp, editor.document.modificationStamp)
+        } finally {
+            failLayout = false
+            failPlanner = false
+            parent?.let(Disposer::dispose)
+            ScreenReader.setActive(initial)
+        }
     }
 
     fun testNestedScreenReaderModeDoesNotStartRendererForObsoletePlan() {

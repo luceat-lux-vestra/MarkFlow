@@ -1,12 +1,114 @@
 package com.algorist.markflow.editor.native
 
+import com.intellij.openapi.diagnostic.ControlFlowException
 import com.intellij.openapi.progress.ProcessCanceledException
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.CancellationException
 
 class NativePresentationDisposalStepsTest {
+    @Test
+    fun recoverableAccessibilityBoundaryDoesNotClassifyControlFlowOrUnexpectedErrorsAsLayout() {
+        assertTrue(IllegalStateException("synthetic invalid geometry").isRecoverableNativeAccessibilityLayoutFailure())
+        assertFalse(ProcessCanceledException().isRecoverableNativeAccessibilityLayoutFailure())
+        assertFalse(CancellationException().isRecoverableNativeAccessibilityLayoutFailure())
+        val controlMarker = object : IllegalStateException(), ControlFlowException {}
+        assertFalse(controlMarker.isRecoverableNativeAccessibilityLayoutFailure())
+        assertFalse(IllegalArgumentException().isRecoverableNativeAccessibilityLayoutFailure())
+        assertFalse(LinkageError().isRecoverableNativeAccessibilityLayoutFailure())
+    }
+
+    @Test
+    fun deferredLeaseFailuresReportOnlyAfterSourceCleanupAndCriticalOrOrdinaryFailuresEscape() {
+        val layout = IllegalStateException("synthetic invalid geometry")
+        val reports = mutableListOf<IllegalStateException>()
+        var attempts = 0
+        var sourceCleanups = 0
+        repeat(2) {
+            val success = reconcileNativeAccessibilityLease(
+                reconcile = { attempts++; throw layout },
+                revokeSource = { sourceCleanups++ },
+                revokeAfterSuccess = true,
+                reportRecoverableLayout = reports::add,
+            )
+            assertFalse(success)
+        }
+        assertEquals(2, attempts)
+        assertEquals(2, sourceCleanups)
+        assertEquals(listOf(layout, layout), reports)
+
+        // Exactly the same lease exception outside an explicit deferred recovery
+        // still escapes after source cleanup.
+        val ordinary = runCatching {
+            reconcileNativeAccessibilityLease(
+                reconcile = { attempts++; throw layout },
+                revokeSource = { sourceCleanups++ },
+                revokeAfterSuccess = true,
+                reportRecoverableLayout = null,
+            )
+        }.exceptionOrNull()
+        assertSame(layout, ordinary)
+
+        val critical = listOf(ProcessCanceledException(), CancellationException(), IllegalArgumentException(), LinkageError())
+        critical.forEach { expected ->
+            val actual = runCatching {
+                reconcileNativeAccessibilityLease(
+                    reconcile = { attempts++; throw expected },
+                    revokeSource = { sourceCleanups++ },
+                    revokeAfterSuccess = false,
+                    reportRecoverableLayout = reports::add,
+                )
+            }.exceptionOrNull()
+            assertSame(expected, actual)
+        }
+        assertEquals(7, attempts)
+        assertEquals(7, sourceCleanups)
+        assertEquals(listOf(layout, layout), reports)
+    }
+
+    @Test
+    fun deferredLeaseRecoveryDoesNotHideSourceCleanupFailureEvenIfLayoutAlsoFails() {
+        val reports = mutableListOf<IllegalStateException>()
+        val sourceFailure = IllegalStateException("synthetic source-owner failure")
+        val actual = runCatching {
+            reconcileNativeAccessibilityLease(
+                reconcile = {},
+                revokeSource = { throw sourceFailure },
+                revokeAfterSuccess = true,
+                reportRecoverableLayout = reports::add,
+            )
+        }.exceptionOrNull()
+        assertSame(sourceFailure, actual)
+        assertTrue(reports.isEmpty())
+
+        val layout = IllegalStateException("synthetic layout failure")
+        val both = runCatching {
+            reconcileNativeAccessibilityLease(
+                reconcile = { throw layout },
+                revokeSource = { throw sourceFailure },
+                revokeAfterSuccess = false,
+                reportRecoverableLayout = reports::add,
+            )
+        }.exceptionOrNull()
+        assertSame(layout, both)
+        assertArrayEquals(arrayOf(sourceFailure), layout.suppressed)
+        assertTrue(reports.isEmpty())
+
+        var cleanupCalled = false
+        assertTrue(reconcileNativeAccessibilityLease(
+            reconcile = {},
+            revokeSource = { cleanupCalled = true },
+            revokeAfterSuccess = false,
+            reportRecoverableLayout = reports::add,
+        ))
+        assertFalse(cleanupCalled)
+        assertTrue(reports.isEmpty())
+    }
+
     @Test
     fun eachOwnerRunsOnceAndLaterRestoreFailureDoesNotMaskFirstFailure() {
         val steps = mutableListOf<String>()
