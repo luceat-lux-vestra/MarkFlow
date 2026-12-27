@@ -284,7 +284,9 @@ internal class NativeHostResourcePresentationController(
     }
 
     private fun isCurrent(identity: ProjectionSourceIdentity): Boolean =
-        currentPlanIdentity == identity && matchesCurrentIdentity(identity)
+        // This predicate is used only for image results/install, not explicit link navigation.
+        runCatching(richPresentationEnabled).getOrDefault(false) &&
+            currentPlanIdentity == identity && matchesCurrentIdentity(identity)
 
     private fun matchesCurrentIdentity(identity: ProjectionSourceIdentity): Boolean =
         ProjectionSnapshot.capture(editor.document, identity.configGeneration).identity == identity

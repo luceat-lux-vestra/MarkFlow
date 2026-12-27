@@ -132,6 +132,7 @@ internal class NativeDerivedPresentationController(
     private var disposed = false
     private var viewportRefreshGeneration = 0L
     private var mermaidDecodeGeneration = 0L
+    private var planDecodeGeneration = 0L
     private var lastObservedVisibleAreaWidth = editor.scrollingModel.visibleArea.width
     private var lastRequestedPresentationWidth: Int? = null
     private var staleResultsRejected = 0L
@@ -205,6 +206,9 @@ internal class NativeDerivedPresentationController(
         requireAlive()
         ApplicationManager.getApplication().assertIsDispatchThread()
 
+        // A same-source reapplication (notably screen reader ON/OFF) still revokes
+        // asynchronous decodes. Document/config identity alone cannot distinguish it.
+        planDecodeGeneration++
         val nextDerived = NativeDerivedProjectionPlanner.plan(plan)
         val richEnabled = runCatching(richPresentationEnabled).getOrDefault(false)
         val presentationWidth = currentPresentationWidth()
@@ -600,6 +604,7 @@ internal class NativeDerivedPresentationController(
         expected: PendingRequest,
         artifact: DerivedRendererPresentationArtifact,
     ) {
+        val decodeGeneration = planDecodeGeneration
         val mermaidGeneration = mermaidDecodeGeneration.takeIf {
             expected.projection.kind == NativeDerivedProjectionKind.MERMAID
         }
@@ -607,7 +612,8 @@ internal class NativeDerivedPresentationController(
             val decodedArtifact = decodeArtifact(artifact)
             ApplicationManager.getApplication().invokeLater {
                 if (disposed || editor.isDisposed) return@invokeLater
-                if (!isCurrent(expected.planIdentity) ||
+                if (decodeGeneration != planDecodeGeneration ||
+                    !isCurrent(expected.planIdentity) ||
                     (mermaidGeneration != null && mermaidGeneration != mermaidDecodeGeneration)
                 ) {
                     staleResultsRejected += 1
@@ -738,7 +744,8 @@ internal class NativeDerivedPresentationController(
     }
 
     private fun isCurrent(identity: ProjectionSourceIdentity): Boolean =
-        currentPlanIdentity == identity && matchesCurrentIdentity(identity)
+        runCatching(richPresentationEnabled).getOrDefault(false) &&
+            currentPlanIdentity == identity && matchesCurrentIdentity(identity)
 
     private fun matchesCurrentIdentity(identity: ProjectionSourceIdentity): Boolean =
         ProjectionSnapshot.capture(editor.document, identity.configGeneration).identity == identity

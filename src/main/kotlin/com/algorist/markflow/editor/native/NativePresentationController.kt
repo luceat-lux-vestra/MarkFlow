@@ -2,6 +2,7 @@ package com.algorist.markflow.editor.native
 
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.event.CaretEvent
 import com.intellij.openapi.editor.event.CaretListener
@@ -9,6 +10,7 @@ import com.intellij.openapi.editor.event.DocumentEvent
 import com.intellij.openapi.editor.event.DocumentListener
 import com.intellij.openapi.editor.event.SelectionEvent
 import com.intellij.openapi.editor.event.SelectionListener
+import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.util.Disposer
 import com.intellij.util.ui.accessibility.ScreenReader
 
@@ -102,6 +104,9 @@ internal class NativePresentationController(
         editor = editor,
         postMouseActivityReconciliation = ::schedulePostMouseActivityReconciliation,
     )
+    // Explicitly disposed by this owner, including legacy/direct dispose() callers that
+    // do not enter the IntelliJ Disposer tree. The listener is process-global.
+    private val screenReaderListenerLifetime = Disposer.newDisposable("MarkFlow native screen reader listener")
     private var disposed = false
     private var refreshRequestGeneration = 0L
     private var activityRefreshRequestGeneration = 0L
@@ -145,6 +150,11 @@ internal class NativePresentationController(
         editor.caretModel.addCaretListener(caretListener, this)
         editor.selectionModel.addSelectionListener(selectionListener, this)
         try {
+            // One platform listener for this owned editor, disposed with the parent owner.
+            // No caret, document mutation or renderer callback is required to reveal source.
+            ScreenReader.addPropertyChangeListener(ScreenReader.SCREEN_READER_ACTIVE_PROPERTY, screenReaderListenerLifetime) {
+                refreshForScreenReaderTransition()
+            }
             refreshNow()
         } catch (failure: Throwable) {
             // Constructor failure must not strand listeners or child presentation owners whose
@@ -285,6 +295,25 @@ internal class NativePresentationController(
     fun rawHtmlEvidenceSnapshot(): NativeRawHtmlPresentationEvidence? =
         rawHtmlPresentation?.evidenceSnapshot()
 
+    private fun refreshForScreenReaderTransition() {
+        val application = ApplicationManager.getApplication()
+        // ScreenReader's property notification can occur outside the EDT. Check lifetime and
+        // read the current mode only in the editor's owner thread. An EDT transition revokes
+        // old presentation and pending generations before a queued renderer completion.
+        val refresh: () -> Unit = {
+            if (!disposed && !editor.isDisposed) {
+                try {
+                    refreshNow()
+                } catch (cancelled: ProcessCanceledException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    LOG.warn("MarkFlow native accessibility presentation refresh failed", failure)
+                }
+            }
+        }
+        if (application.isDispatchThread) refresh() else application.invokeLater(refresh)
+    }
+
     private fun scheduleRefresh() {
         if (disposed) return
         val request = ++refreshRequestGeneration
@@ -348,6 +377,7 @@ internal class NativePresentationController(
     override fun dispose() {
         if (disposed) return
         ApplicationManager.getApplication().assertIsDispatchThread()
+        Disposer.dispose(screenReaderListenerLifetime)
         refreshRequestGeneration += 1
         activityRefreshRequestGeneration += 1
         ordinaryPresentation.dispose()
@@ -358,5 +388,9 @@ internal class NativePresentationController(
         rawHtmlPresentation?.let(Disposer::dispose)
         currentPlan = null
         disposed = true
+    }
+
+    companion object {
+        private val LOG = Logger.getInstance(NativePresentationController::class.java)
     }
 }

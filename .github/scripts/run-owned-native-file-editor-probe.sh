@@ -55,6 +55,9 @@ if [[ "$GITHUB_EVENT_NAME" = workflow_dispatch ]]; then
   if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e '"derived-runtime-completion-recovery"' "$SOURCE_SHA" -- "$probe_source_path"; then
     fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires derived-runtime-completion-recovery evidence; the historical producer is missing that case or could not be inspected"
   fi
+  if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e '"screen-reader-transition-two-editors"' "$SOURCE_SHA" -- "$probe_source_path"; then
+    fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires screen-reader-transition-two-editors evidence; the historical producer is missing that case or could not be inspected"
+  fi
 fi
 
 root="$RUNNER_TEMP/markflow-owned-native"
@@ -233,6 +236,7 @@ required = {
     'provider-selection-persistence-finding',
     'lazy-derived-runtime-boundary',
     'derived-runtime-completion-recovery',
+    'screen-reader-transition-two-editors',
     'resource-sweep-1-5-20',
     'final-lifecycle',
 }

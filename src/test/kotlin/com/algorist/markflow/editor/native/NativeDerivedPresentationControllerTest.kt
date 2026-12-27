@@ -11,6 +11,7 @@ import com.intellij.openapi.editor.markup.TextAttributes
 import com.intellij.openapi.util.Disposer
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import com.intellij.util.ui.UIUtil
+import com.intellij.util.ui.accessibility.ScreenReader
 import java.awt.Color
 import java.awt.Graphics
 import java.awt.Rectangle
@@ -47,6 +48,116 @@ class NativeDerivedPresentationControllerTest : BasePlatformTestCase() {
         assertEquals(0, runtime.rendered.size)
         assertEquals(sourceBefore, myFixture.editor.document.text)
         Disposer.dispose(controller)
+    }
+
+    fun testScreenReaderTransitionRevokesSameIdentityDecodeAndReleasesListener() {
+        myFixture.configureByText("screen-reader-transition.md", representativeSource())
+        val editor = myFixture.editor
+        editor.caretModel.moveToOffset(editor.document.text.indexOf("Plain body") + 2)
+        val source = editor.document.text
+        val stamp = editor.document.modificationStamp
+        val initial = ScreenReader.isActive()
+        val runtime = DeferredRuntime(callbackOnCancel = true)
+        val decodes = ArrayDeque<() -> Unit>()
+        ScreenReader.setActive(false)
+        var parent: NativePresentationController? = null
+        try {
+            val derived = NativeDerivedPresentationController(
+                editor = editor,
+                runtime = runtime,
+                settingsProvider = { runtimeSettings() },
+                presentationWidthProvider = { 731 },
+                executeArtifactDecode = { decodes.addLast(it) },
+            )
+            val owner = NativePresentationController(editor, configGeneration = { 1L }, derivedPresentation = derived)
+            parent = owner
+            val originalPlan = owner.currentPlan!!.identity
+            val old = runtime.rendered.toList()
+            assertEquals(3, old.size)
+            val oldMath = old.first { it.request.kind.wireName == "katex" }
+            oldMath.callback(successWithPng(oldMath.request))
+            assertEquals(1, decodes.size)
+
+            ScreenReader.setActive(true)
+            assertEquals(originalPlan, owner.currentPlan!!.identity)
+            val fallback = derived.evidenceSnapshot()
+            assertEquals(0, fallback.pendingRequests)
+            assertEquals(0, fallback.ownedFolds)
+            assertEquals(0, fallback.ownedInlays)
+            assertEquals(0, fallback.decodedArtifacts)
+            assertEquals(2, runtime.cancelled.size)
+            assertEquals(0L, fallback.rendererFailures)
+
+            ScreenReader.setActive(false)
+            assertEquals(originalPlan, owner.currentPlan!!.identity)
+            val fresh = runtime.rendered.drop(old.size)
+            assertEquals(3, fresh.size)
+            decodes.removeFirst().invoke() // Same document/config identity; old decode must be revoked.
+            UIUtil.dispatchAllInvocationEvents()
+            assertEquals(1L, derived.evidenceSnapshot().staleResultsRejected)
+            assertEquals(0, derived.evidenceSnapshot().decodedArtifacts)
+            assertEquals(0, derived.evidenceSnapshot().ownedInlays)
+
+            old.filter { it !== oldMath }.forEach { it.callback(successWithPng(it.request)) }
+            assertTrue(decodes.isEmpty())
+            fresh.forEach { it.callback(successWithPng(it.request)) }
+            assertEquals(3, decodes.size)
+            while (decodes.isNotEmpty()) decodes.removeFirst().invoke()
+            UIUtil.dispatchAllInvocationEvents()
+            val restored = derived.evidenceSnapshot()
+            assertEquals(3, restored.decodedArtifacts)
+            assertEquals(3, restored.ownedInlays)
+            assertEquals(3, restored.collapsedFolds)
+            assertEquals(source, editor.document.text)
+            assertEquals(stamp, editor.document.modificationStamp)
+
+            // Existing native-controller tests also call dispose() directly. The global
+            // listener must retire under either path, then the parent Disposer can finish
+            // disposing registered editor listeners without disposing the runtime twice.
+            owner.dispose()
+            val requestCount = runtime.rendered.size
+            ScreenReader.setActive(true)
+            ScreenReader.setActive(false)
+            assertEquals(requestCount, runtime.rendered.size)
+            Disposer.dispose(owner)
+            parent = null
+            assertEquals(1, runtime.disposeCalls)
+        } finally {
+            parent?.let(Disposer::dispose)
+            ScreenReader.setActive(initial)
+        }
+    }
+
+    fun testActiveModeRejectsRendererResultBeforeOwnerRefreshCanRun() {
+        myFixture.configureByText("screen-reader-callback.md", representativeSource())
+        val editor = myFixture.editor
+        editor.caretModel.moveToOffset(editor.document.text.indexOf("Plain body") + 2)
+        val source = editor.document.text
+        val stamp = editor.document.modificationStamp
+        val runtime = DeferredRuntime()
+        val decodes = ArrayDeque<() -> Unit>()
+        var enabled = true
+        val controller = NativeDerivedPresentationController(
+            editor = editor,
+            runtime = runtime,
+            settingsProvider = { runtimeSettings() },
+            richPresentationEnabled = { enabled },
+            executeArtifactDecode = { decodes.addLast(it) },
+        )
+        Disposer.register(testRootDisposable, controller)
+        val current = plan(1L)
+        controller.applyPlan(current)
+        enabled = false
+        val rendered = runtime.rendered.first()
+        rendered.callback(successWithPng(rendered.request))
+        assertTrue(decodes.isEmpty())
+        assertEquals(1L, controller.evidenceSnapshot().staleResultsRejected)
+        assertEquals(0, controller.evidenceSnapshot().collapsedFolds)
+        controller.applyPlan(current)
+        assertEquals(0, controller.evidenceSnapshot().ownedFolds)
+        assertEquals(0, controller.evidenceSnapshot().ownedInlays)
+        assertEquals(source, editor.document.text)
+        assertEquals(stamp, editor.document.modificationStamp)
     }
 
     fun testPendingRendererReservesExpandedSourceFoldsBeforeForeignMarkdownFoldingCanClaimExactRanges() {

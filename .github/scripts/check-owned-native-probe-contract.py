@@ -265,6 +265,9 @@ def validate(workflow, helper):
         'if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e \'"derived-runtime-completion-recovery"\' "$SOURCE_SHA" -- "$probe_source_path"; then',
         'fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires derived-runtime-completion-recovery evidence; the historical producer is missing that case or could not be inspected"',
         "    'derived-runtime-completion-recovery',\n",
+        'if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e \'"screen-reader-transition-two-editors"\' "$SOURCE_SHA" -- "$probe_source_path"; then',
+        'fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires screen-reader-transition-two-editors evidence; the historical producer is missing that case or could not be inspected"',
+        "    'screen-reader-transition-two-editors',\n",
         '[[ "${PROBE_MARKER_VALIDATOR_SHA256:?}" =~ ^[0-9a-f]{64}$ ]] || fail',
         '[[ -f "${PROBE_MARKER_VALIDATOR:?}" && ! -L "$PROBE_MARKER_VALIDATOR" ]] || fail',
         '[[ "$(sha256sum "$PROBE_MARKER_VALIDATOR" | cut -d \' \' -f1)" = "$PROBE_MARKER_VALIDATOR_SHA256" ]] || fail',
@@ -527,7 +530,43 @@ def validate_derived_completion_evidence():
     return common
 
 
-def validate_marker_report_cli(table, literal, common):
+def validate_screen_reader_evidence():
+    common = (
+        'twoOwnedEditors=true', 'sameDocument=true', 'ordinaryHeadingFoldControl=true',
+        'idleOnFallback=true', 'idleOffRich=true', 'idleSourceStampCaretStable=true',
+        'keyboardSelectionEditUndo=true', 'screenReaderStateRestored=true', 'ownersReleased=true',
+    )
+    jcef = ('pendingOnFallback=true', 'noLateRich=true', 'pendingOffRich=true', 'freshRequests=true')
+    absent = ('pendingNotApplicableNoJcef=true',)
+
+    def accepts(tokens, mode):
+        try:
+            validate_marker_case('screen-reader-transition-two-editors', ' '.join(tokens), mode)
+            return True
+        except ValueError:
+            return False
+
+    rejected = 0
+    for mode, required_mode, wrong_mode in ((True, jcef, absent), (False, absent, jcef)):
+        markers = common + required_mode
+        require(accepts(markers, mode), 'complete screen reader transition rejected')
+        for i, marker in enumerate(markers):
+            for bad in (None, 'prefix' + marker, marker + 'suffix', marker.replace('=true', '=false')):
+                tokens = list(markers)
+                if bad is None:
+                    tokens.pop(i)
+                else:
+                    tokens[i] = bad
+                require(not accepts(tokens, mode), f'corrupt screen reader marker accepted: {marker}: {bad}')
+                rejected += 1
+        require(not accepts(common + wrong_mode, mode), 'wrong screen reader mode accepted')
+        require(not accepts(markers + wrong_mode, mode), 'contradictory screen reader mode accepted')
+        rejected += 2
+    print(f'Owned screen reader evidence: both modes PASS plus {rejected} rejecting controls PASS')
+    return common, jcef, absent
+
+
+def validate_marker_report_cli(table, literal, common, screen_reader):
     # The actual pinned runtime entry point must consume a complete report and
     # fail closed as a process. Fixtures use data only, never executable text.
     validator = Path(__file__).resolve().with_name('owned_native_evidence_markers.py')
@@ -566,6 +605,8 @@ def validate_marker_report_cli(table, literal, common):
             report = {'expectJcef': expect_jcef, 'cases': [
                 {'id': 'empty-ragged-table-editor-lifecycle', 'outcome': 'PASS', 'detail': ' '.join(table)},
                 {'id': 'literal-code-editor-lifecycle', 'outcome': 'PASS', 'detail': ' '.join(literal)},
+                {'id': 'screen-reader-transition-two-editors', 'outcome': 'PASS',
+                 'detail': ' '.join(screen_reader[0] + (screen_reader[1] if expect_jcef else screen_reader[2]))},
                 {'id': 'derived-runtime-completion-recovery', 'outcome': 'PASS', 'detail': ' '.join(common + (marker,))},
             ]}
             validate_report(report, expect_jcef)
@@ -617,7 +658,8 @@ def main():
     table = validate_table_evidence()
     literal = validate_literal_code_evidence()
     common = validate_derived_completion_evidence()
-    validate_marker_report_cli(table, literal, common)
+    screen_reader = validate_screen_reader_evidence()
+    validate_marker_report_cli(table, literal, common, screen_reader)
 
     mutations = [
         (workflow.replace("  NATIVE_FLOOR_PLATFORM: '2026.3'", "  NATIVE_FLOOR_PLATFORM: '2026.2.3'", 1), helper),
@@ -639,6 +681,8 @@ def main():
         (workflow, helper.replace("    'literal-code-editor-lifecycle',\n", '', 1)),
         (workflow, helper.replace('grep -Fq -e \'"derived-runtime-completion-recovery"\'', 'grep -Fq -e \'"other-case"\'', 1)),
         (workflow, helper.replace("    'derived-runtime-completion-recovery',\n", '', 1)),
+        (workflow, helper.replace('grep -Fq -e \'"screen-reader-transition-two-editors"\'', 'grep -Fq -e \'"other-case"\'', 1)),
+        (workflow, helper.replace("    'screen-reader-transition-two-editors',\n", '', 1)),
         (workflow, helper.replace('python3 -I "$PROBE_MARKER_VALIDATOR" "$evidence" "$expect_jcef"', 'true', 1)),
         (workflow, helper.replace('\nset -Eeuo pipefail\n', '\nset -Euo pipefail\n', 1)),
         (workflow, helper.replace('[[ "$(sha256sum "$PROBE_MARKER_VALIDATOR" | cut -d \' \' -f1)" = "$PROBE_MARKER_VALIDATOR_SHA256" ]] || fail', 'true #', 1)),

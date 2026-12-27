@@ -135,6 +135,7 @@ internal class NativeRawHtmlPresentationController(
         val expected = pending.remove(requestId) ?: return
         if (disposed || editor.isDisposed) return
         if (
+            !runCatching(richPresentationEnabled).getOrDefault(false) ||
             expected.generation != generation ||
             currentIdentity != expected.identity ||
             !matchesDocument(expected.identity)
@@ -177,7 +178,9 @@ internal class NativeRawHtmlPresentationController(
         projection: NativeRawHtmlProjection,
         image: BufferedImage,
     ) {
-        if (!isCurrent(identity) || isActive(projection)) return
+        if (!runCatching(richPresentationEnabled).getOrDefault(false) ||
+            !isCurrent(identity) || isActive(projection)
+        ) return
         val key = ProjectionKey.of(projection)
         if (owned[key]?.let { it.fold.isValid && it.inlay.isValid } == true) return
         removeOwned(key)

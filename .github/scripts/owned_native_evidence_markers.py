@@ -8,6 +8,7 @@ from pathlib import Path
 TABLE = 'empty-ragged-table-editor-lifecycle'
 LITERAL = 'literal-code-editor-lifecycle'
 COMPLETION = 'derived-runtime-completion-recovery'
+SCREEN_READER = 'screen-reader-transition-two-editors'
 
 MARKERS = {
     TABLE: (
@@ -28,6 +29,11 @@ MARKERS = {
         'undoGenerationComplete=true', 'derivedAutomaticRefresh=true', 'derivedSourceRestored=true',
         'derivedOwnerDisposed=true',
     ),
+    SCREEN_READER: (
+        'twoOwnedEditors=true', 'sameDocument=true', 'ordinaryHeadingFoldControl=true',
+        'idleOnFallback=true', 'idleOffRich=true', 'idleSourceStampCaretStable=true',
+        'keyboardSelectionEditUndo=true', 'screenReaderStateRestored=true', 'ownersReleased=true',
+    ),
 }
 
 
@@ -43,6 +49,12 @@ def validate_marker_case(case_id: str, detail: str, expect_jcef: bool) -> None:
         unexpected_mode = 'noJcefSourceFallback=true' if expect_jcef else 'jcefArtifacts=2'
         if expected_mode not in tokens or unexpected_mode in tokens:
             raise ValueError(f'owned FileEditor mixed renderer completion mode mismatch: {case_id}')
+    if case_id == SCREEN_READER:
+        jcef = {'pendingOnFallback=true', 'noLateRich=true', 'pendingOffRich=true', 'freshRequests=true'}
+        absent = {'pendingNotApplicableNoJcef=true'}
+        expected, unexpected = (jcef, absent) if expect_jcef else (absent, jcef)
+        if not expected <= tokens or unexpected & tokens:
+            raise ValueError(f'owned FileEditor screen reader pending observation mode mismatch: {case_id}')
 
 
 def validate_report(report: dict, expect_jcef: bool) -> None:
@@ -95,7 +107,7 @@ def main() -> None:
         validate_report(report, expect_jcef)
     except (OSError, ValueError) as error:
         raise SystemExit(str(error)) from None
-    print('Owned FileEditor exact table, literal and mixed renderer markers PASS')
+    print('Owned FileEditor exact table, literal, mixed renderer and screen reader markers PASS')
 
 
 if __name__ == '__main__':
