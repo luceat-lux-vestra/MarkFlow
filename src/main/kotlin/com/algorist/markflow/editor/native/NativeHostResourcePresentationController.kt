@@ -311,17 +311,20 @@ internal class NativeHostResourcePresentationController(
     }
 
     private fun clearOwnedImages() {
-        ownedImages.keys.toList().forEach(::removeOwnedImage)
+        completeNativePresentationCleanup(ownedImages.keys.toList(), ::removeOwnedImage)
     }
 
-    private fun removeOwnedImage(key: ResourceKey) {
-        val presentation = ownedImages.remove(key) ?: return
-        if (presentation.inlay.isValid) presentation.inlay.dispose()
-        if (presentation.fold.isValid && !editor.isDisposed) {
-            editor.foldingModel.runBatchFoldingOperationDoNotCollapseCaret {
-                if (presentation.fold.isValid) editor.foldingModel.removeFoldRegion(presentation.fold)
-            }
-        }
+    private fun removeOwnedImage(key: ResourceKey) = ownedImages.retireNativeOwnedEntry(key) { presentation ->
+        completeNativePresentationDisposal(
+            { if (presentation.inlay.isValid) presentation.inlay.dispose() },
+            {
+                if (presentation.fold.isValid && !editor.isDisposed) {
+                    editor.foldingModel.runBatchFoldingOperationDoNotCollapseCaret {
+                        if (presentation.fold.isValid) editor.foldingModel.removeFoldRegion(presentation.fold)
+                    }
+                }
+            },
+        )
     }
 
     private fun requireAlive() {
@@ -336,14 +339,16 @@ internal class NativeHostResourcePresentationController(
             application.invokeAndWait { dispose() }
             return
         }
+        disposed = true
         requestGeneration += 1
         pendingImageLoads = 0
-        editor.removeEditorMouseListener(mouseListener)
-        clearOwnedImages()
         decodedImages.clear()
         currentResources = emptyList()
         currentPlanIdentity = null
-        disposed = true
+        completeNativePresentationDisposal(
+            { editor.removeEditorMouseListener(mouseListener) },
+            { clearOwnedImages() },
+        )
     }
 
     private data class ResourceKey(

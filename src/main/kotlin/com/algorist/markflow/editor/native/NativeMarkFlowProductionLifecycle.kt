@@ -10,7 +10,6 @@ import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.progress.ProcessCanceledException
-import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.util.Key
 import com.intellij.util.ui.accessibility.ScreenReader
 import java.util.IdentityHashMap
@@ -52,6 +51,7 @@ internal object NativeMarkFlowProductionLifecycle {
         var derivedPresentation: NativeDerivedPresentationController? = null
         var rawHtmlPresentation: NativeRawHtmlPresentationController? = null
         val foldingLease = OwnedScreenReaderFoldingLease.forOwnedEditor(editor)
+        val constructionCleanup = NativePresentationConstructionCleanupState()
         return try {
             val richEnabled = { !ScreenReader.isActive() && foldingLease?.sourceVisibilityRequired != true }
             hostResources = NativeHostResourcePresentationController(editor, richPresentationEnabled = richEnabled)
@@ -74,6 +74,7 @@ internal object NativeMarkFlowProductionLifecycle {
                 screenReaderFoldingLease = foldingLease,
                 planner = planner,
                 recoverOwnedSiblingsAfterFailure = ::recoverOwnedSiblingsAfterFailure,
+                constructionCleanupState = constructionCleanup,
             )
             editor.putUserData(controllerKey, controller)
             true
@@ -81,10 +82,12 @@ internal object NativeMarkFlowProductionLifecycle {
             val cleanup = runCatching { cleanupPartial(rawHtmlPresentation, derivedPresentation, hostResources) }.exceptionOrNull()
             val failure = if (cleanup == null) initialFailure else combineNativePresentationFailures(initialFailure, cleanup)
             if (failure is Error || failure.isNativePresentationControlFlow()) throw failure
-            // A constructor that could not retire its source lease must not leave
-            // a live ownerless editor disabled. The owning FileEditor constructor
-            // releases its editor on this terminal attachment failure.
-            if (foldingLease?.sourceVisibilityRequired == true) throw failure
+            // A failed terminal cleanup may leave an exact old fold or source
+            // lease even for an initially OFF editor. Do not claim a safe
+            // ownerless fallback; the FileEditor constructor releases this editor.
+            if (constructionCleanup.failed || cleanup != null || foldingLease?.sourceVisibilityRequired == true) {
+                throw failure
+            }
             LOG.warn(
                 "MarkFlow native production presentation could not attach; exact source editor remains available",
                 failure,
@@ -141,7 +144,7 @@ internal object NativeMarkFlowProductionLifecycle {
         // Ownership has committed to terminal detachment; cancellation/fatal
         // cleanup cannot strand a disposed controller in the registry.
         try {
-            Disposer.dispose(owned)
+            owned.disposeAndRetireTree()
         } catch (failure: Exception) {
             if (failure.isNativePresentationControlFlow()) throw failure
             LOG.warn("MarkFlow native production presentation dispose failed", failure)
@@ -208,9 +211,9 @@ internal object NativeMarkFlowProductionLifecycle {
         hostResources: NativeHostResourcePresentationController?,
     ) {
         completeNativePresentationDisposal(
-            { rawHtmlPresentation?.let(Disposer::dispose) },
-            { derivedPresentation?.let(Disposer::dispose) },
-            { hostResources?.let(Disposer::dispose) },
+            { rawHtmlPresentation?.let(::retireNativePresentationTree) },
+            { derivedPresentation?.let(::retireNativePresentationTree) },
+            { hostResources?.let(::retireNativePresentationTree) },
         )
     }
 

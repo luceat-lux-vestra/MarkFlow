@@ -862,19 +862,22 @@ internal class NativeDerivedPresentationController(
     }
 
     private fun clearOwnedPresentation() {
-        ownedInlays.values.forEach { inlay ->
-            if (inlay.isValid) inlay.dispose()
-        }
-        ownedInlays.clear()
-
-        if (reservedFolds.isNotEmpty() && !editor.isDisposed) {
-            editor.foldingModel.runBatchFoldingOperationDoNotCollapseCaret {
-                reservedFolds.values.forEach { fold ->
-                    if (fold.isValid) editor.foldingModel.removeFoldRegion(fold)
+        completeNativePresentationDisposal(
+            { completeNativePresentationCleanup(ownedInlays.keys.toList(), ::removeOwnedInlay) },
+            {
+                if (editor.isDisposed) {
+                    reservedFolds.clear()
+                } else if (reservedFolds.isNotEmpty()) {
+                    editor.foldingModel.runBatchFoldingOperationDoNotCollapseCaret {
+                        completeNativePresentationCleanup(reservedFolds.keys.toList()) { key ->
+                            reservedFolds.retireNativeOwnedEntry(key) { fold ->
+                                if (fold.isValid) editor.foldingModel.removeFoldRegion(fold)
+                            }
+                        }
+                    }
                 }
-            }
-        }
-        reservedFolds.clear()
+            },
+        )
     }
 
     private fun revealOwned(key: ProjectionKey) {
@@ -886,27 +889,28 @@ internal class NativeDerivedPresentationController(
         }
     }
 
-    private fun releaseOwned(key: ProjectionKey) {
-        removeOwnedInlay(key)
-        val fold = reservedFolds.remove(key) ?: return
-        if (fold.isValid && !editor.isDisposed) {
-            editor.foldingModel.runBatchFoldingOperationDoNotCollapseCaret {
-                if (fold.isValid) editor.foldingModel.removeFoldRegion(fold)
+    private fun releaseOwned(key: ProjectionKey) = completeNativePresentationDisposal(
+        { removeOwnedInlay(key) },
+        {
+            reservedFolds.retireNativeOwnedEntry(key) { fold ->
+                if (fold.isValid && !editor.isDisposed) {
+                    editor.foldingModel.runBatchFoldingOperationDoNotCollapseCaret {
+                        if (fold.isValid) editor.foldingModel.removeFoldRegion(fold)
+                    }
+                }
             }
-        }
-    }
+        },
+    )
 
-    private fun removeOwnedInlay(key: ProjectionKey) {
-        val inlay = ownedInlays.remove(key) ?: return
+    private fun removeOwnedInlay(key: ProjectionKey) = ownedInlays.retireNativeOwnedEntry(key) { inlay ->
         if (inlay.isValid) inlay.dispose()
     }
 
     private fun clearErrorPresentation() {
-        errorInlays.keys.toList().forEach(::removeErrorInlay)
+        completeNativePresentationCleanup(errorInlays.keys.toList(), ::removeErrorInlay)
     }
 
-    private fun removeErrorInlay(key: ProjectionKey) {
-        val inlay = errorInlays.remove(key) ?: return
+    private fun removeErrorInlay(key: ProjectionKey) = errorInlays.retireNativeOwnedEntry(key) { inlay ->
         if (inlay.isValid) inlay.dispose()
     }
 

@@ -298,17 +298,20 @@ internal class NativeRawHtmlPresentationController(
         ProjectionSnapshot.capture(editor.document, identity.configGeneration).identity == identity
 
     private fun clearOwnedPresentation() {
-        owned.keys.toList().forEach(::removeOwned)
+        completeNativePresentationCleanup(owned.keys.toList(), ::removeOwned)
     }
 
-    private fun removeOwned(key: ProjectionKey) {
-        val presentation = owned.remove(key) ?: return
-        if (presentation.inlay.isValid) presentation.inlay.dispose()
-        if (presentation.fold.isValid && !editor.isDisposed) {
-            editor.foldingModel.runBatchFoldingOperationDoNotCollapseCaret {
-                if (presentation.fold.isValid) editor.foldingModel.removeFoldRegion(presentation.fold)
-            }
-        }
+    private fun removeOwned(key: ProjectionKey) = owned.retireNativeOwnedEntry(key) { presentation ->
+        completeNativePresentationDisposal(
+            { if (presentation.inlay.isValid) presentation.inlay.dispose() },
+            {
+                if (presentation.fold.isValid && !editor.isDisposed) {
+                    editor.foldingModel.runBatchFoldingOperationDoNotCollapseCaret {
+                        if (presentation.fold.isValid) editor.foldingModel.removeFoldRegion(presentation.fold)
+                    }
+                }
+            },
+        )
     }
 
     private fun requireAlive() {
@@ -323,12 +326,12 @@ internal class NativeRawHtmlPresentationController(
             application.invokeAndWait { dispose() }
             return
         }
+        disposed = true
         invalidatePendingGeneration(countAsStale = false)
-        clearOwnedPresentation()
         artifacts.clear()
         currentProjections = emptyList()
         currentIdentity = null
-        disposed = true
+        clearOwnedPresentation()
     }
 
     private fun onEdt(action: () -> Unit) {

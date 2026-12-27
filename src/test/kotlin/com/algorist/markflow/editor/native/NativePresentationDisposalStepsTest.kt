@@ -229,4 +229,52 @@ class NativePresentationDisposalStepsTest {
         assertEquals(0, repeated.suppressed.size)
         assertEquals(true, reached)
     }
+
+    @Test
+    fun ownedCleanupRetainsOnlyFailedExactEntriesAndContinuesIndependentOwners() {
+        val first = Any()
+        val second = Any()
+        val third = Any()
+        val owned = linkedMapOf("first" to first, "second" to second, "third" to third)
+        val ordinary = IllegalStateException("interrupted owned cleanup")
+        val cancellation = ProcessCanceledException()
+        val attempts = mutableListOf<Any>()
+        val thrown = runCatching {
+            completeNativePresentationCleanup(owned.keys.toList()) { key ->
+                owned.retireNativeOwnedEntry(key) { entry ->
+                    attempts += entry
+                    when (key) {
+                        "first" -> throw ordinary
+                        "third" -> throw cancellation
+                        else -> Unit
+                    }
+                }
+            }
+        }.exceptionOrNull()
+        assertSame(cancellation, thrown)
+        assertArrayEquals(arrayOf(ordinary), cancellation.suppressed)
+        assertEquals(listOf(first, second, third), attempts)
+        assertSame(first, owned["first"])
+        assertSame(third, owned["third"])
+        assertFalse(owned.containsKey("second"))
+
+        attempts.clear()
+        completeNativePresentationCleanup(owned.keys.toList()) { key ->
+            owned.retireNativeOwnedEntry(key) { attempts += it }
+        }
+        assertEquals(listOf(first, third), attempts)
+        assertTrue(owned.isEmpty())
+    }
+
+    @Test
+    fun successfulExactCleanupCannotDropAReplacementOwnerInstalledByCallback() {
+        val former = Any()
+        val replacement = Any()
+        val owned = linkedMapOf("same" to former)
+        owned.retireNativeOwnedEntry("same") {
+            assertSame(former, it)
+            owned["same"] = replacement
+        }
+        assertSame(replacement, owned["same"])
+    }
 }

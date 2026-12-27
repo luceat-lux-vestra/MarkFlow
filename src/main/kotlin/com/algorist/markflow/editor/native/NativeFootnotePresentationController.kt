@@ -441,16 +441,19 @@ internal class NativeFootnotePresentationController(
         }
 
     private fun clearOwned() {
-        owned.keys.toList().forEach(::removeOwned)
+        completeNativePresentationCleanup(owned.keys.toList(), ::removeOwned)
     }
 
-    private fun removeOwned(key: FootnoteKey) {
-        val presentation = owned.remove(key) ?: return
-        if (presentation.inlay.isValid) presentation.inlay.dispose()
-        presentation.highlighter?.let { highlighter ->
-            if (highlighter.isValid && !editor.isDisposed) editor.markupModel.removeHighlighter(highlighter)
-        }
-        removeFold(presentation.fold)
+    private fun removeOwned(key: FootnoteKey) = owned.retireNativeOwnedEntry(key) { presentation ->
+        completeNativePresentationDisposal(
+            { if (presentation.inlay.isValid) presentation.inlay.dispose() },
+            {
+                presentation.highlighter?.let { highlighter ->
+                    if (highlighter.isValid && !editor.isDisposed) editor.markupModel.removeHighlighter(highlighter)
+                }
+            },
+            { removeFold(presentation.fold) },
+        )
     }
 
     private fun removeFold(fold: FoldRegion) {

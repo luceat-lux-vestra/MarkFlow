@@ -78,6 +78,12 @@ internal data class NativePresentationEvidence(
     val sourceFallbacks: Long,
 )
 
+/** EDT-only receipt for a failed construction whose terminal owner cleanup was not successful. */
+internal class NativePresentationConstructionCleanupState {
+    var failed = false
+        internal set
+}
+
 /**
  * One disposable, source-neutral presentation owner for one native IntelliJ [Editor].
  *
@@ -102,6 +108,7 @@ internal class NativePresentationController(
         Disposer.newDisposable("MarkFlow native screen reader listener"),
     private val screenReaderFoldingLease: OwnedScreenReaderFoldingLease? = null,
     private val recoverOwnedSiblingsAfterFailure: ((NativePresentationController) -> Unit)? = null,
+    constructionCleanupState: NativePresentationConstructionCleanupState? = null,
 ) : Disposable {
     private val ordinaryPresentation = NativeOrdinaryPresentationController(
         editor = editor,
@@ -116,6 +123,7 @@ internal class NativePresentationController(
     private var screenReaderNotificationInProgress = false
     private var sourceOnlyTransitionInProgress = false
     private var sourceRefreshDeferred = false
+    private var sourceCleanupPending = false
     private var deferredSourceModeGeneration = 0L
     private var refreshRequestGeneration = 0L
     private var activityRefreshRequestGeneration = 0L
@@ -167,9 +175,10 @@ internal class NativePresentationController(
             refreshNow()
         } catch (failure: Throwable) {
             // Constructor failure must not strand registered editor listeners or child owners.
-            // Disposer calls this owner's dispose(), which explicitly retires the dedicated
-            // process-global listener lifetime before disposing the presentation owners.
-            val cleanup = runCatching { Disposer.dispose(this) }.exceptionOrNull()
+            // Capture owner cleanup failures before the platform Disposer logs or
+            // wraps a control-flow exception; retire its listener tree regardless.
+            val cleanup = runCatching { disposeAndRetireTree() }.exceptionOrNull()
+            if (cleanup != null) constructionCleanupState?.failed = true
             throw if (cleanup == null) failure else combineNativePresentationFailures(failure, cleanup)
         }
     }
@@ -188,7 +197,7 @@ internal class NativePresentationController(
             deferNestedSourceMode()
             return ProjectionApplyResult.DEGRADED_TO_SOURCE
         }
-        if (ScreenReader.isActive() &&
+        if ((ScreenReader.isActive() || sourceCleanupPending) &&
             !revokeAfterScreenReaderLeaseReconciliation(reportRecoverableLayout)
         ) return ProjectionApplyResult.DEGRADED_TO_SOURCE
         val modeBeforePlan = ScreenReader.isActive()
@@ -233,6 +242,16 @@ internal class NativePresentationController(
             return ProjectionApplyResult.STALE_REJECTED
         }
 
+        // A previously interrupted source cleanup retains its precise ownership.
+        // Never restore enabled folding or install a replacement plan until it succeeds.
+        if (sourceCleanupPending ||
+            (ScreenReader.isActive() && screenReaderFoldingLease?.sourceVisibilityRequired == false)
+        ) {
+            if (!revokeAfterScreenReaderLeaseReconciliation(reportRecoverableLayout)) {
+                return ProjectionApplyResult.DEGRADED_TO_SOURCE
+            }
+            if (!matchesCurrentIdentity(plan.identity)) return ProjectionApplyResult.STALE_REJECTED
+        }
         val document = editor.document
         val sourceBefore = document.immutableCharSequence.toString()
         val stampBefore = document.modificationStamp
@@ -415,9 +434,11 @@ internal class NativePresentationController(
         sourceRefreshDeferred = true
         deferredSourceModeGeneration += 1
         if (screenReaderFoldingLease?.reconciliationInProgress == true) {
-            // The outer lease drain owns model mutation; it accepts the newest
-            // request without nesting geometry operations.
-            screenReaderFoldingLease.reconcile(ScreenReader.isActive())
+            // The outer lease drain owns model mutation. ON may always retain
+            // raw mode, but nested OFF must wait until exact owner cleanup
+            // succeeds; otherwise it can re-enable a still-collapsed old fold.
+            val active = ScreenReader.isActive()
+            if (active || !sourceCleanupPending) screenReaderFoldingLease.reconcile(active)
         }
     }
 
@@ -444,18 +465,26 @@ internal class NativePresentationController(
         }
         sourceOnlyTransitionInProgress = true
         try {
+            // If an ON cleanup failed while the model was source-safe, an OFF
+            // transition must not re-enable an old still-collapsed owned fold.
+            val retryBeforeRestore = !ScreenReader.isActive() && sourceCleanupPending
+            if (retryBeforeRestore) revokeForSource()
             val startingMode = ScreenReader.isActive()
+            val startingGeneration = deferredSourceModeGeneration
+            // Mark cleanup owed *before* geometry can notify the controller.
+            // A nested OFF is now deferred even inside the ON acquisition.
+            if (!retryBeforeRestore) sourceCleanupPending = true
             if (!reconcileNativeAccessibilityLease(
                     reconcile = { screenReaderFoldingLease?.reconcile(startingMode) },
                     revokeSource = { revokeForSource() },
-                    revokeAfterSuccess = true,
+                    revokeAfterSuccess = !retryBeforeRestore,
                     reportRecoverableLayout = reportRecoverableLayout,
                 )
             ) return false
-            if (ScreenReader.isActive() != startingMode) {
-                // A mode notification during the source-clear phase was deferred.
-                // Reconcile the latest mode once; the lease owns bounded reentry.
-                // For an ordinary transition propagate exact prior behavior.
+            if (sourceModeChangedSince(startingMode, startingGeneration)) {
+                // Reconcile the latest mode once after cleanup, including a
+                // net-unchanged mode reached through multiple nested requests.
+                // The lease now owns bounded reentry without old owned folds.
                 if (reportRecoverableLayout == null) {
                     screenReaderFoldingLease?.reconcile(ScreenReader.isActive())
                 } else if (!reconcileNativeAccessibilityLease(
@@ -476,6 +505,7 @@ internal class NativePresentationController(
         // Drop the authoritative plan and all asynchronous generations without
         // invoking the parser, configuration provider or replacement planners.
         sourceRefreshDeferred = true
+        sourceCleanupPending = true
         currentPlan = null
         activityRefreshRequestGeneration += 1
         completeNativePresentationDisposal(
@@ -486,6 +516,7 @@ internal class NativePresentationController(
             { derivedPresentation?.revokeForSource() },
             { rawHtmlPresentation?.revokeForSource() },
         )
+        sourceCleanupPending = false
     }
 
     private fun scheduleRefresh() {
@@ -564,8 +595,19 @@ internal class NativePresentationController(
         check(!editor.isDisposed) { "native editor is disposed" }
     }
 
-    internal fun prepareLiveRelease(): Boolean =
-        screenReaderFoldingLease?.prepareLiveRelease() != false
+    internal fun prepareLiveRelease(): Boolean {
+        ApplicationManager.getApplication().assertIsDispatchThread()
+        if (sourceOnlyTransitionInProgress || screenReaderFoldingLease?.reconciliationInProgress == true) return false
+        sourceOnlyTransitionInProgress = true
+        try {
+            // Do not detach the registry or restore a still-live editor until
+            // its own folds and other visual ownership have been retired.
+            revokeForSource()
+            return screenReaderFoldingLease?.prepareLiveRelease() != false
+        } finally {
+            sourceOnlyTransitionInProgress = false
+        }
+    }
 
     internal fun restorationDeferredForDiagnostics(): Boolean =
         screenReaderFoldingLease?.restorationDeferred == true
@@ -591,12 +633,14 @@ internal class NativePresentationController(
             { tablePresentation.dispose() },
             { hostResources?.dispose() },
             { derivedPresentation?.dispose() },
-            { rawHtmlPresentation?.let(Disposer::dispose) },
+            { rawHtmlPresentation?.let(::retireNativePresentationTree) },
             // Restore ordinary safe policy even if an earlier child fails. Only
             // final owned editor destruction permits skipping an unsafe reenable.
             { screenReaderFoldingLease?.close(ownedEditorBeingReleased) },
         )
     }
+
+    internal fun disposeAndRetireTree() = retireNativePresentationTree(this)
 
     companion object {
         private val LOG = Logger.getInstance(NativePresentationController::class.java)
@@ -664,14 +708,34 @@ internal fun combineNativePresentationFailures(first: Throwable, next: Throwable
 }
 
 /** Attempt each independent cleanup once; preserve actionable failure and cancellation semantics. */
-internal fun completeNativePresentationDisposal(vararg operations: () -> Unit) {
+internal fun completeNativePresentationDisposal(vararg operations: () -> Unit) =
+    completeNativePresentationCleanup(operations.asList()) { it() }
+
+/** Owner-local independent cleanup, including each exact entry in a snapshot. */
+internal fun <T> completeNativePresentationCleanup(items: Iterable<T>, cleanup: (T) -> Unit) {
     var failure: Throwable? = null
-    for (operation in operations) {
+    for (item in items) {
         try {
-            operation()
+            cleanup(item)
         } catch (next: Throwable) {
             failure = failure?.let { combineNativePresentationFailures(it, next) } ?: next
         }
     }
     failure?.let { throw it }
 }
+
+
+/** Keep an exact owned reference until its cleanup returns successfully. */
+internal fun <K, V : Any> MutableMap<K, V>.retireNativeOwnedEntry(key: K, cleanup: (V) -> Unit) {
+    val entry = this[key] ?: return
+    cleanup(entry)
+    if (this[key] === entry) remove(key)
+}
+
+/**
+ * These MarkFlow owners enter terminal state before cleanup. Capture their
+ * original failure directly, then retire registered platform listener children;
+ * the second dispose() invocation is inert rather than re-running cleanup.
+ */
+internal fun retireNativePresentationTree(owner: Disposable) =
+    completeNativePresentationDisposal({ owner.dispose() }, { Disposer.dispose(owner) })
