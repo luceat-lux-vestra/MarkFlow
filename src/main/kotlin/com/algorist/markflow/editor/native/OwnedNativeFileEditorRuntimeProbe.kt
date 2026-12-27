@@ -2,6 +2,7 @@ package com.algorist.markflow.editor.native
 
 import com.algorist.markflow.renderer.DerivedRendererRuntimeFactory
 import com.google.gson.GsonBuilder
+import com.intellij.ide.IdeBundle
 import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.actionSystem.DataContext
 import com.intellij.openapi.application.ApplicationInfo
@@ -14,6 +15,7 @@ import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.command.undo.UndoManager
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.FoldRegion
+import com.intellij.openapi.editor.ScrollType
 import com.intellij.openapi.editor.actionSystem.EditorActionManager
 import com.intellij.openapi.editor.EditorFactory
 import com.intellij.openapi.editor.VisualPosition
@@ -35,6 +37,8 @@ import com.intellij.openapi.fileEditor.impl.EditorHistoryManager
 import com.intellij.openapi.keymap.KeymapManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.startup.ProjectActivity
+import com.intellij.openapi.ui.DialogWrapper
+import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.util.JDOMUtil
 import com.intellij.openapi.actionSystem.IdeActions
@@ -47,6 +51,9 @@ import com.intellij.util.ui.update.Activatable
 import com.intellij.util.ui.update.UiNotifyConnector
 import org.jdom.Element
 import java.awt.BorderLayout
+import java.awt.Component
+import java.awt.Container
+import java.awt.Window
 import java.awt.Dimension
 import java.awt.event.KeyEvent
 import java.awt.Rectangle
@@ -64,7 +71,12 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.accessibility.AccessibleContext
 import javax.accessibility.AccessibleText
+import javax.swing.JButton
 import javax.swing.JComponent
+import javax.swing.JDialog
+import javax.swing.JEditorPane
+import javax.swing.SwingUtilities
+import javax.swing.Timer
 import javax.swing.JFrame
 import javax.swing.JPanel
 
@@ -789,10 +801,15 @@ internal object OwnedNativeFileEditorRuntimeProbe {
             val initiallyActive = onEdt { ScreenReader.isActive() }
             check(!initiallyActive) { "isolated screen reader proof must start inactive" }
             return try {
-                // Research gate: first qualify source safety and ownership with plain
-                // source controls; only then exercise the unchanged strict derived case.
                 val leaseSafety = screenReaderFoldingLeaseSafetyEvidence()
-                observeScreenReaderTransitions(initiallyActive) + " $leaseSafety"
+                val initiallyWrapped = screenReaderSoftWrapGeometryDiagnostic()
+                screenReaderFormerFoldSourceUsabilityDiagnostic()
+                // The initial soft-wrap observation is deliberately separate from
+                // successful actual source/caret/navigation/edit/Undo and reflow.
+                // No claim is made that previously hidden long lines wrap immediately.
+                val scopedGeometry = "foldingLeaseCaretGeometry=true foldingLeaseFormerFoldKeyboardEditUndo=true formerFoldNavigationReflow=true"
+                observeScreenReaderTransitions(initiallyActive) + " $leaseSafety $scopedGeometry " +
+                    "initialFormerFoldSoftWrapComplete=$initiallyWrapped"
             } finally {
                 // Also restore if owner construction or the pre-toggle discriminator fails.
                 onEdt { ScreenReader.setActive(initiallyActive) }
@@ -917,6 +934,19 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                     val stampBefore = doc.modificationStamp
                     foreignExact(0)
 
+                    fun visualPair(editor: Editor): Pair<Int, Int> =
+                        editor.caretModel.primaryCaret.visualPosition.let { it.line to it.column }
+                    fun mappedPair(editor: Editor): Pair<Int, Int> =
+                        editor.offsetToVisualPosition(editor.caretModel.primaryCaret.offset).let { it.line to it.column }
+                    val cachedFolded = visualPair(first)
+                    val foldedMapping = mappedPair(first)
+                    val cachedBaselineExact = cachedFolded == foldedMapping && firstModel.isOffsetCollapsed(firstStart + 2)
+                    screenReaderCheckpoints += ScreenReaderCheckpoint(
+                        "lease cached caret geometry preflight", cachedBaselineExact, emptyList(),
+                        "before=$cachedFolded foldedMapping=$foldedMapping",
+                    )
+                    check(cachedBaselineExact) { "plain source cached folded caret baseline mismatch" }
+
                     // Existing accessible contexts observe the platform's synchronous
                     // text-change notification, separately from source readback. No
                     // notification is forged; actual assistive tech is not attached.
@@ -939,6 +969,16 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                     }
                     checkpoint("lease ON synchronous accessible notification observation",
                         "primary=${textEvents[0]} secondary=${textEvents[1]} bundled=${textEvents[2]}")
+                    // Read the cached caret BEFORE other accessible/offset readbacks can
+                    // provoke a layout refresh. Never move it to make the oracle pass.
+                    val cachedOn = visualPair(first)
+                    val mappedOn = mappedPair(first)
+                    val geometryExact = cachedBaselineExact && cachedOn == mappedOn && mappedOn.first > foldedMapping.first
+                    screenReaderCheckpoints += ScreenReaderCheckpoint(
+                        "lease cached caret visual geometry", geometryExact, emptyList(),
+                        "before=$cachedFolded foldedMapping=$foldedMapping actualON=$cachedOn expectedON=$mappedOn",
+                    )
+                    check(geometryExact) { "screen reader cached caret geometry did not match actual source mapping" }
                     check(!firstModel.isFoldingEnabled && !secondModel.isFoldingEnabled && otherModel.isFoldingEnabled) {
                         "lease must affect only the two owned views"
                     }
@@ -1038,6 +1078,458 @@ internal object OwnedNativeFileEditorRuntimeProbe {
             }
             return "foldingLeaseSourceSafety=true foldingLeaseBundledControl=true foldingLeasePriorStateRestored=true"
         }
+
+        /**
+         * Actual cached caret/source/multicaret geometry is required. Keep the separate
+         * strict immediate formerly-hidden line wrap observation, including a false result.
+         * No workaround mutates inherited preferences or foreign fold state.
+         */
+        private fun screenReaderSoftWrapGeometryDiagnostic(): Boolean {
+            check(!onEdt { ScreenReader.isActive() })
+            val longLine = "visible word ".repeat(110).trimEnd()
+            val source = listOf("plain top", "fold start", longLine, "fold end", longLine, "tail caret here")
+                .joinToString("\n", postfix = "\n")
+            val fixture = createFixture("screen-reader-soft-wrap-geometry.md", source)
+            var priorEditor: EditorEx? = null
+            var priorSoftWrap: Boolean? = null
+            var priorLineNumbers: Boolean? = null
+            val doc = fixture.document
+            var initialWrapComplete: Boolean? = null
+            try {
+                val owned = openFile(fixture.file).filterIsInstance<MarkFlowOwnedNativeFileEditor>().single()
+                val editor = owned.editor as EditorEx
+                priorEditor = editor
+                priorSoftWrap = onEdt { editor.settings.isUseSoftWraps }
+                priorLineNumbers = onEdt { editor.settings.isLineNumbersShown }
+                fun pair(position: VisualPosition): Pair<Int, Int> = position.line to position.column
+                fun wraps(line: Int): Int =
+                    editor.offsetToVisualPosition(doc.getLineEndOffset(line) - 2).line -
+                        editor.offsetToVisualPosition(doc.getLineStartOffset(line)).line
+                onEdt {
+                    val manager = project.getService(FileEditorManager::class.java)
+                    manager.setSelectedEditor(fixture.file, MarkFlowOwnedNativeFileEditorProvider.EDITOR_TYPE_ID)
+                    check(manager.getSelectedEditor(fixture.file) === owned)
+                    editor.settings.isUseSoftWraps = true
+                    // A local nondefault setting is a positive preservation control.
+                    editor.settings.isLineNumbersShown = !checkNotNull(priorLineNumbers)
+                    editor.reinitSettings()
+                    editor.contentComponent.requestFocusInWindow()
+                }
+                val limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+                var wrapControl = onEdt { wraps(4) }
+                while (wrapControl <= 0 && System.nanoTime() < limit) {
+                    Thread.sleep(100)
+                    wrapControl = onEdt { wraps(4) }
+                }
+                screenReaderCheckpoints += ScreenReaderCheckpoint(
+                    "lease soft wrap preflight", wrapControl > 0, emptyList(),
+                    "visibleControlWrapLines=$wrapControl",
+                )
+                check(wrapControl > 0) { "soft wrap control line did not reflow" }
+                // A focus request is asynchronous; distinguish real focused-editor
+                // preservation from observing an initially unfocused test editor.
+                val focusDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                var actualFocus = onEdt { editor.contentComponent.isFocusOwner }
+                while (!actualFocus && System.nanoTime() < focusDeadline) {
+                    Thread.sleep(75)
+                    actualFocus = onEdt { editor.contentComponent.isFocusOwner }
+                }
+                screenReaderCheckpoints += ScreenReaderCheckpoint(
+                    "lease actual editor focus preflight", actualFocus, emptyList(),
+                    "editorFocused=$actualFocus",
+                )
+                check(actualFocus) { "soft wrap geometry editor did not receive focus" }
+                onEdt {
+                    val model = editor.foldingModel as FoldingModelEx
+                    val foldStart = doc.getLineStartOffset(1)
+                    val foldEnd = doc.getLineEndOffset(3)
+                    val offset = doc.getLineStartOffset(5) + 3
+                    editor.caretModel.moveToOffset(offset)
+                    editor.selectionModel.setSelection(offset, offset + 2)
+                    var witness: FoldRegion? = null
+                    model.runBatchFoldingOperationDoNotCollapseCaret {
+                        witness = model.addFoldRegion(foldStart, foldEnd, "foreign soft-wrap fold")
+                        witness?.isExpanded = false
+                    }
+                    val foreign = requireNotNull(witness)
+                    check(!foreign.isExpanded && model.isOffsetCollapsed(foldStart + 2))
+                    val before = pair(editor.caretModel.primaryCaret.visualPosition)
+                    val beforeMapped = pair(editor.offsetToVisualPosition(offset))
+                    val stamp = doc.modificationStamp
+                    val selection = editor.selectionModel.selectionStart to editor.selectionModel.selectionEnd
+                    val initialFocus = java.awt.KeyboardFocusManager.getCurrentKeyboardFocusManager().focusOwner
+                    val initialFocused = editor.contentComponent.isFocusOwner
+                    check(before == beforeMapped) { "soft-wrap baseline cached caret mismatch before mode toggle" }
+
+                    ScreenReader.setActive(true)
+                    val cachedOn = pair(editor.caretModel.primaryCaret.visualPosition)
+                    val mappedOn = pair(editor.offsetToVisualPosition(offset))
+                    val hiddenWraps = wraps(2)
+                    val visibleWraps = wraps(4)
+                    val roundTripOffset = doc.getLineEndOffset(2) - 3
+                    val roundTrip = editor.visualPositionToOffset(editor.offsetToVisualPosition(roundTripOffset))
+                    val sourceStatus = accessibleSourceStatus(editor, source)
+                    val focusOn = java.awt.KeyboardFocusManager.getCurrentKeyboardFocusManager().focusOwner === initialFocus &&
+                        editor.contentComponent.isFocusOwner == initialFocused
+                    val scopedOnSafe = cachedOn == mappedOn && mappedOn.first > beforeMapped.first &&
+                        visibleWraps > 0 && roundTrip == roundTripOffset &&
+                        sourceStatus.safe && !model.isFoldingEnabled && editor.caretModel.offset == offset &&
+                        (editor.selectionModel.selectionStart to editor.selectionModel.selectionEnd) == selection &&
+                        doc.text == source && doc.modificationStamp == stamp &&
+                        model.getFoldRegion(foldStart, foldEnd) === foreign && !foreign.isExpanded &&
+                        focusOn && initialFocused
+                    val onSafe = scopedOnSafe && hiddenWraps > 0
+                    initialWrapComplete = hiddenWraps > 0
+                    screenReaderCheckpoints += ScreenReaderCheckpoint(
+                        "lease soft wrap ON actual geometry", onSafe, emptyList(),
+                        "before=$before cachedON=$cachedOn mappedON=$mappedOn hiddenWrapLines=$hiddenWraps " +
+                            "visibleWrapLines=$visibleWraps roundTrip=$roundTrip/$roundTripOffset source=$sourceStatus " +
+                            "focusPreserved=$focusOn editorFocusedBefore=$initialFocused",
+                    )
+                    screenReaderCheckpoints += ScreenReaderCheckpoint(
+                        "lease soft wrap ON scoped caret and source geometry", scopedOnSafe, emptyList(),
+                        "initialFormerFoldSoftWrapComplete=${initialWrapComplete} hiddenWrapLines=$hiddenWraps",
+                    )
+                    check(scopedOnSafe) { "screen reader caret, source, focus or visible control geometry failed" }
+
+                    ScreenReader.setActive(false)
+                    val cachedOff = pair(editor.caretModel.primaryCaret.visualPosition)
+                    val mappedOff = pair(editor.offsetToVisualPosition(offset))
+                    val focusOff = java.awt.KeyboardFocusManager.getCurrentKeyboardFocusManager().focusOwner === initialFocus &&
+                        editor.contentComponent.isFocusOwner == initialFocused
+                    val offSafe = cachedOff == mappedOff && mappedOff == beforeMapped &&
+                        model.isFoldingEnabled && model.getFoldRegion(foldStart, foldEnd) === foreign &&
+                        !foreign.isExpanded && model.isOffsetCollapsed(foldStart + 2) &&
+                        editor.caretModel.offset == offset &&
+                        (editor.selectionModel.selectionStart to editor.selectionModel.selectionEnd) == selection &&
+                        doc.text == source && doc.modificationStamp == stamp && focusOff && initialFocused
+                    screenReaderCheckpoints += ScreenReaderCheckpoint(
+                        "lease soft wrap OFF actual geometry", offSafe, emptyList(),
+                        "before=$before cachedOFF=$cachedOff mappedOFF=$mappedOff foreignRestored=${!foreign.isExpanded} " +
+                            "focusPreserved=$focusOff editorFocusedBefore=$initialFocused",
+                    )
+                    check(offSafe) { "screen reader OFF actual geometry or focus did not restore" }
+
+                    // A second distinct actual caret below the folded area, with an
+                    // independent selection, must remain the same object and lead
+                    // offset when the supported editor layout reinitialization runs.
+                    val primaryCaret = editor.caretModel.primaryCaret
+                    val secondOffset = doc.getLineStartOffset(4) + 11
+                    val extraCaret = requireNotNull(editor.caretModel.addCaret(
+                        editor.offsetToLogicalPosition(secondOffset), false,
+                    )) { "multicaret geometry control could not add a distinct caret" }
+                    extraCaret.setSelection(secondOffset, secondOffset + 4)
+                    fun caretState(caret: com.intellij.openapi.editor.Caret): List<Int> =
+                        listOf(caret.offset, caret.selectionStart, caret.selectionEnd, caret.leadSelectionOffset)
+                    fun editorSettings(): List<Boolean> = listOf(
+                        editor.settings.isUseSoftWraps, editor.settings.isLineNumbersShown,
+                        editor.settings.isCaretRowShown, editor.settings.isVirtualSpace,
+                    )
+                    val beforeCarets = editor.caretModel.allCarets.toList()
+                    val beforeStates = beforeCarets.map(::caretState)
+                    val beforeSettings = editorSettings()
+                    val beforeFont = editor.colorsScheme.editorFontSize
+                    val focusBefore = java.awt.KeyboardFocusManager.getCurrentKeyboardFocusManager().focusOwner
+                    val wasEditorFocused = editor.contentComponent.isFocusOwner
+                    check(beforeCarets.size == 2 && beforeCarets.all { it.hasSelection() } &&
+                        editor.caretModel.primaryCaret === primaryCaret && beforeCarets.all { it.isValid })
+                    check(beforeSettings[0] && beforeSettings[1] == !checkNotNull(priorLineNumbers))
+                    fun verifyMulti(stage: String, active: Boolean) {
+                        // Read direct cached positions before offset mapping can refresh
+                        // a view. Compare identities and selection direction, not just counts.
+                        val actualCarets = editor.caretModel.allCarets
+                        val cached = actualCarets.map { pair(it.visualPosition) }
+                        val mapped = actualCarets.map { pair(editor.offsetToVisualPosition(it.offset)) }
+                        val sameCarets = actualCarets.size == beforeCarets.size &&
+                            beforeCarets.all { old -> actualCarets.any { it === old } && old.isValid }
+                        val exactSelections = beforeCarets.map(::caretState) == beforeStates
+                        val sameFocus = java.awt.KeyboardFocusManager.getCurrentKeyboardFocusManager().focusOwner === focusBefore &&
+                            editor.contentComponent.isFocusOwner == wasEditorFocused
+                        val sameSettings = editorSettings() == beforeSettings &&
+                            editor.colorsScheme.editorFontSize == beforeFont
+                        val foreignExact = model.getFoldRegion(foldStart, foldEnd) === foreign && !foreign.isExpanded
+                        val sourceExact = doc.text == source && doc.modificationStamp == stamp
+                        val policyExact = model.isFoldingEnabled == !active
+                        val selected = project.getService(FileEditorManager::class.java).getSelectedEditor(fixture.file) === owned
+                        val raw = if (active) accessibleSourceStatus(editor, source) else null
+                        val rawExact = raw == null || raw.textExact && raw.noCollapsedOffsets &&
+                            raw.visualLineMapping && raw.characterBoundsVisible
+                        val safe = sameCarets && exactSelections && cached == mapped &&
+                            sameFocus && wasEditorFocused && sameSettings && foreignExact && sourceExact && policyExact &&
+                            selected && rawExact && editor.caretModel.primaryCaret === primaryCaret
+                        screenReaderCheckpoints += ScreenReaderCheckpoint(
+                            stage, safe, emptyList(),
+                            "carets=${actualCarets.size} identity=$sameCarets selections=$exactSelections " +
+                                "cached=$cached mapped=$mapped focusPreserved=$sameFocus editorFocusedBefore=$wasEditorFocused " +
+                                "settingsPreserved=$sameSettings selected=$selected foreign=$foreignExact source=$sourceExact " +
+                                "primarySame=${editor.caretModel.primaryCaret === primaryCaret} rawExact=$rawExact " +
+                                "policyCorrect=$policyExact",
+                        )
+                        check(safe) { "$stage failed actual multicaret/source/focus/settings preservation" }
+                    }
+                    ScreenReader.setActive(true)
+                    verifyMulti("lease soft wrap multicaret ON", true)
+                    ScreenReader.setActive(false)
+                    verifyMulti("lease soft wrap multicaret OFF", false)
+                }
+            } finally {
+                try {
+                    onEdt {
+                        ScreenReader.setActive(false)
+                        val editor = priorEditor
+                        val prior = priorSoftWrap
+                        val lineNumbers = priorLineNumbers
+                        if (editor != null && !editor.isDisposed && prior != null) {
+                            editor.settings.isUseSoftWraps = prior
+                            if (lineNumbers != null) editor.settings.isLineNumbersShown = lineNumbers
+                            editor.reinitSettings()
+                        }
+                    }
+                } finally {
+                    closeFile(fixture.file)
+                }
+            }
+            return checkNotNull(initialWrapComplete) { "missing immediate former-fold wrap observation" }
+        }
+
+        /**
+         * Read/edit/Undo via actual keyboard and horizontal visibility of a previously
+         * folded long line. This is a separate source usability requirement; it does not
+         * overwrite or reinterpret the earlier initial soft-wrap observation.
+         */
+        private fun screenReaderFormerFoldSourceUsabilityDiagnostic() {
+            check(!onEdt { ScreenReader.isActive() })
+            val longLine = "ordinary words ".repeat(110).trimEnd()
+            val source = listOf("plain top", "fold start", longLine, "fold end", longLine, "tail here")
+                .joinToString("\n", postfix = "\n")
+            val fixture = createFixture("screen-reader-former-fold-usability.md", source)
+            val doc = fixture.document
+            var cleanupEditor: EditorEx? = null
+            var previousWrap: Boolean? = null
+            fun checkpoint(stage: String, reached: Boolean, detail: String) {
+                screenReaderCheckpoints += ScreenReaderCheckpoint(stage, reached, emptyList(), detail)
+            }
+            try {
+                val owned = openFile(fixture.file).filterIsInstance<MarkFlowOwnedNativeFileEditor>().single()
+                val editor = owned.editor as EditorEx
+                cleanupEditor = editor
+                previousWrap = onEdt { editor.settings.isUseSoftWraps }
+                fun wraps(line: Int): Int =
+                    editor.offsetToVisualPosition(doc.getLineEndOffset(line) - 2).line -
+                        editor.offsetToVisualPosition(doc.getLineStartOffset(line)).line
+                onEdt {
+                    val manager = project.getService(FileEditorManager::class.java)
+                    manager.setSelectedEditor(fixture.file, MarkFlowOwnedNativeFileEditorProvider.EDITOR_TYPE_ID)
+                    check(manager.getSelectedEditor(fixture.file) === owned)
+                    editor.settings.isUseSoftWraps = true
+                    editor.reinitSettings()
+                    editor.contentComponent.requestFocusInWindow()
+                }
+                val limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+                var ready = onEdt { editor.contentComponent.isFocusOwner && wraps(4) > 0 }
+                while (!ready && System.nanoTime() < limit) {
+                    Thread.sleep(75)
+                    ready = onEdt { editor.contentComponent.isFocusOwner && wraps(4) > 0 }
+                }
+                checkpoint("former fold usability preflight", ready, onEdt {
+                    "focused=${editor.contentComponent.isFocusOwner} visibleControlWraps=${wraps(4)}"
+                })
+                check(ready) { "formerly folded source usability preflight did not focus/wrap" }
+
+                val rangeStart = doc.getLineStartOffset(1)
+                val rangeEnd = doc.getLineEndOffset(3)
+                // The character is well beyond a normal viewport width if unwrapped.
+                val offset = doc.getLineEndOffset(2) - 8
+                val (model, foreign) = onEdt {
+                    val folds = editor.foldingModel
+                    editor.caretModel.moveToOffset(doc.getLineStartOffset(5) + 2)
+                    var region: FoldRegion? = null
+                    folds.runBatchFoldingOperationDoNotCollapseCaret {
+                        region = folds.addFoldRegion(rangeStart, rangeEnd, "foreign usability fold")
+                        region?.isExpanded = false
+                    }
+                    val existing = requireNotNull(region)
+                    check(!existing.isExpanded && folds.isOffsetCollapsed(rangeStart + 1))
+                    ScreenReader.setActive(true)
+                    check(!folds.isFoldingEnabled && doc.text == source && !existing.isExpanded &&
+                        folds.getFoldRegion(rangeStart, rangeEnd) === existing)
+                    editor.caretModel.moveToOffset(offset)
+                    editor.selectionModel.removeSelection()
+                    val context = editor.dataContext
+                    check(CommonDataKeys.PROJECT.getData(context) === project)
+                    EditorActionManager.getInstance().getActionHandler(IdeActions.ACTION_EDITOR_MOVE_CARET_RIGHT)
+                        .execute(editor, null, context)
+                    folds to existing
+                }
+                val target = offset + 1
+                // Exercise the normal scrolling API, with animation disabled only in
+                // this disposable fixture. A failed visibility observation is evidence,
+                // not repaired by changing wrap settings or resizing the editor.
+                onEdt {
+                    editor.scrollingModel.disableAnimation()
+                    try {
+                        editor.scrollingModel.scrollToCaret(ScrollType.MAKE_VISIBLE)
+                    } finally {
+                        editor.scrollingModel.enableAnimation()
+                    }
+                }
+                val afterNavigation = onEdt {
+                    val caret = editor.caretModel.primaryCaret
+                    val actual = caret.visualPosition
+                    val mapped = editor.offsetToVisualPosition(target)
+                    val point = editor.visualPositionToXY(actual)
+                    val viewport = editor.scrollingModel.visibleArea
+                    val accessible = requireNotNull(editor.contentComponent.accessibleContext.accessibleText)
+                    val bounds = accessible.getCharacterBounds(target)
+                    val navigated = caret.offset == target && actual.line == mapped.line && actual.column == mapped.column &&
+                        editor.visualPositionToOffset(mapped) == target && accessible.caretPosition == target &&
+                        accessible.getAtIndex(AccessibleText.CHARACTER, target) == source.substring(target, target + 1) &&
+                        bounds != null && bounds.height > 0
+                    val viewportVisible = viewport.width > 0 && viewport.height > 0 && viewport.contains(point)
+                    val foldExact = model.getFoldRegion(rangeStart, rangeEnd) === foreign && !foreign.isExpanded
+                    val wrapsAfterNavigation = wraps(2)
+                    val navigationSafe = navigated && viewportVisible && foldExact && wrapsAfterNavigation > 0 &&
+                        doc.text == source && !model.isFoldingEnabled && ScreenReader.isActive()
+                    checkpoint("former fold horizontal caret navigation", navigationSafe,
+                        "navigated=$navigated viewportVisible=$viewportVisible foreign=$foldExact " +
+                            "hiddenWrapLines=$wrapsAfterNavigation point=$point viewport=$viewport " +
+                            "horizontalOffset=${editor.scrollingModel.horizontalScrollOffset} characterBounds=$bounds")
+                    navigationSafe
+                }
+                check(afterNavigation) { "former-fold real navigation/viewport/source and reflow failed" }
+                onEdt {
+                    val context = editor.dataContext
+                    check(CommonDataKeys.PROJECT.getData(context) === project)
+                    val caret = editor.caretModel.primaryCaret
+                    EditorActionManager.getInstance().getActionHandler(IdeActions.ACTION_EDITOR_MOVE_CARET_RIGHT_WITH_SELECTION)
+                        .execute(editor, null, context)
+                    val selected = caret.selectionStart == target && caret.selectionEnd == target + 1 &&
+                        caret.selectedText == source.substring(target, target + 1)
+                    checkpoint("former fold keyboard selection", selected,
+                        "selected=$selected start=${caret.selectionStart} end=${caret.selectionEnd}")
+                    check(selected) { "former-fold keyboard selection failed" }
+                    val typed = editor.processKeyTyped(
+                        KeyEvent(editor.contentComponent, KeyEvent.KEY_TYPED, System.currentTimeMillis(),
+                            0, KeyEvent.VK_UNDEFINED, 'Z'),
+                    )
+                    val edited = source.replaceRange(target, target + 1, "Z")
+                    val editedExact = typed && doc.text == edited && editor.caretModel.offset == target + 1 &&
+                        model.getFoldRegion(rangeStart, rangeEnd) === foreign && !foreign.isExpanded &&
+                        !model.isOffsetCollapsed(target)
+                    val raw = accessibleSourceStatus(editor, edited)
+                    val editSafe = editedExact && raw.textExact && raw.noCollapsedOffsets
+                    checkpoint("former fold keyboard edit", editSafe,
+                        "typed=$typed editedExact=$editedExact raw=${raw.textExact} hiddenWrapLines=${wraps(2)}")
+                    check(editSafe) { "former-fold keyboard edit did not preserve accessible source and foreign identity" }
+                    val undo = UndoManager.getInstance(project)
+                    val available = undo.isUndoAvailable(owned)
+                    check(available) { "formerly folded keyboard edit has no project Undo" }
+                    val confirmationHandled = performFixtureUndoWithExactDialog(undo, owned, editor) {
+                        ScreenReader.isActive() && doc.text == edited &&
+                            model.getFoldRegion(rangeStart, rangeEnd) === foreign && !foreign.isExpanded &&
+                            !model.isFoldingEnabled
+                    }
+                    val restored = available && doc.text == source && model.getFoldRegion(rangeStart, rangeEnd) === foreign &&
+                        !foreign.isExpanded && !model.isOffsetCollapsed(target)
+                    val restoredRaw = accessibleSourceStatus(editor, source)
+                    val undoSafe = restored && restoredRaw.textExact && restoredRaw.noCollapsedOffsets &&
+                        !model.isFoldingEnabled && ScreenReader.isActive()
+                    checkpoint("former fold project undo", undoSafe,
+                        "undoAvailable=$available restored=$restored raw=${restoredRaw.textExact} " +
+                            "hiddenWrapLines=${wraps(2)} exactDialogResponded=$confirmationHandled")
+                    check(undoSafe) { "former-fold actual project Undo did not restore exact accessible source and foreign identity" }
+                }
+            } finally {
+                try {
+                    onEdt {
+                        ScreenReader.setActive(false)
+                        val editor = cleanupEditor
+                        val prior = previousWrap
+                        if (editor != null && !editor.isDisposed && prior != null) {
+                            editor.settings.isUseSoftWraps = prior
+                            editor.reinitSettings()
+                        }
+                    }
+                } finally {
+                    closeFile(fixture.file)
+                }
+            }
+        }
+
+        /**
+         * This actual synthetic keyboard edit may produce the IDE's normal Undo
+         * confirmation. Respond only to that newly shown fixture-owned modal and
+         * exact expected Undo description; never change product confirmation policy,
+         * wrap the typed operation in an artificial command, or accept another modal.
+         */
+        private fun performFixtureUndoWithExactDialog(
+            undo: UndoManager,
+            owned: MarkFlowOwnedNativeFileEditor,
+            editor: EditorEx,
+            editedFixtureUnchanged: () -> Boolean,
+        ): Boolean {
+            ApplicationManager.getApplication().assertIsDispatchThread()
+            check(editedFixtureUnchanged())
+            val owner = checkNotNull(SwingUtilities.getWindowAncestor(editor.contentComponent))
+            val originalWindows = Window.getWindows().toSet()
+            val title = IdeBundle.message("undo.dialog.title")
+            // Pinned platform UndoRedo.askUser uses IdeBundle "undo.command"
+            // with the full command name plus '?'; the public description is
+            // ActionsBundle "action.undo.description" with that same name.
+            val description = undo.getUndoActionNameAndDescription(owned).second + "?"
+            val ok = Messages.getOkButton()
+            val cancel = Messages.getCancelButton()
+            var handled = false
+            var lastDiagnostic = "no new single modal"
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            val timer = Timer(40, null)
+            timer.addActionListener {
+                if (System.nanoTime() >= deadline || handled) {
+                    if (!handled) System.err.println("Former-fold fixture Undo confirmation not accepted: $lastDiagnostic")
+                    timer.stop()
+                } else {
+                    val newModalWindows = Window.getWindows().filterIsInstance<JDialog>()
+                        .filter { it.isShowing && it.isModal && it !in originalWindows }
+                    val dialog = newModalWindows.singleOrNull()
+                    if (dialog != null && editedFixtureUnchanged()) {
+                        val wrapper = DialogWrapper.findInstance(dialog)
+                        val belongsToFixture = generateSequence(dialog.owner) { it.owner }.any { it === owner }
+                        val components = fixtureDialogComponents(dialog.contentPane)
+                        val messages = components.filterIsInstance<JEditorPane>()
+                            .filter { it.isShowing && !it.isEditable }
+                            .map { it.document.getText(0, it.document.length).trim() }
+                        val buttons = components.filterIsInstance<JButton>().filter { it.isShowing && it.isEnabled }
+                        val match = nativeFixtureUndoConfirmationMatches(
+                            belongsToFixture && wrapper?.window === dialog,
+                            wrapper?.title ?: dialog.title, title, messages, description,
+                            buttons.map { it.text }, ok, cancel,
+                        )
+                        // Bounded diagnostic only: never include window text or source.
+                        lastDiagnostic = "owner=$belongsToFixture wrapper=${wrapper?.window === dialog} " +
+                            "title=${(wrapper?.title ?: dialog.title) == title} " +
+                            "message=${messages.count { it == description }} buttons=${buttons.size} " +
+                            "ok=${buttons.count { it.text == ok }} cancel=${buttons.count { it.text == cancel }}"
+                        if (match) {
+                            val button = buttons.single { it.text == ok }
+                            handled = true
+                            timer.stop()
+                            System.err.println("Former-fold fixture Undo exact confirmation accepted")
+                            button.doClick(0)
+                        }
+                    }
+                }
+            }
+            try {
+                timer.start()
+                undo.undo(owned)
+            } finally {
+                timer.stop()
+            }
+            return handled
+        }
+
+        private fun fixtureDialogComponents(root: Component): List<Component> =
+            listOf(root) + if (root is Container) root.components.flatMap(::fixtureDialogComponents) else emptyList()
 
         private fun observeScreenReaderTransitions(initiallyActive: Boolean): String {
             val baselineOwners = onEdt {
@@ -1340,7 +1832,82 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                     closeOwners(fixture, pair)
                     onEdt { ScreenReader.setActive(initiallyActive) }
                 }
-                "pendingOnFallback=true noLateRich=true pendingOffRich=true freshRequests=true"
+                val lateFixture = createFixture("screen-reader-late-decode.md", source)
+                val (latePair, lateStamp, holds) = onEdt {
+                    val pair = openOwners(lateFixture)
+                    val stamp = lateFixture.document.modificationStamp
+                    val gates = listOf(pair.first, pair.second).map { owned ->
+                        requireNotNull(NativeMarkFlowProductionLifecycle.ownedController(owned.editor))
+                            .armArtifactDecodeHoldForDiagnostics()
+                    }
+                    Triple(pair, stamp, gates)
+                }
+                try {
+                    val stage = "dispatched actual backend artifact held"
+                    val preOn = awaitObservation(stage, 180, {
+                        onEdt { sample(lateFixture, latePair, lateStamp, false, stage) }
+                    }) { observations ->
+                        onEdt { holds.all { it.witness != null } } &&
+                            observations.all { it.requests >= 2 && it.rendererFailures == 0L }
+                    }
+                    val carets = preOn.map { it.caret }
+                    val baseline = onEdt {
+                        val witnesses = holds.map { requireNotNull(it.witness) }
+                        check(witnesses.all { it.width > 0 && it.height > 0 })
+                        val exactBefore = sample(lateFixture, latePair, lateStamp, false, "actual renderer artifacts captured")
+                        check(exactBefore.map { it.caret } == carets && exactBefore.all { it.rendererFailures == 0L })
+                        screenReaderCheckpoints += ScreenReaderCheckpoint(
+                            "actual renderer artifacts captured", true, exactBefore, witnesses.toString(),
+                        )
+                        ScreenReader.setActive(true)
+                        val beforeRelease = sample(lateFixture, latePair, lateStamp, true, "late decode ON before release")
+                        val safe = fallback(beforeRelease) && beforeRelease.map { it.caret } == carets
+                        screenReaderCheckpoints += ScreenReaderCheckpoint("late decode ON before release", safe, beforeRelease)
+                        check(safe) { "source not revealed before actual held decode release: $beforeRelease" }
+                        // These are the two actual backend artifacts, submitted to the ordinary
+                        // production decode executor only after ON revoked their generations.
+                        holds.forEach(NativeArtifactDecodeHold::release)
+                        beforeRelease
+                    }
+                    val completed = awaitObservation(
+                        "actual late decode rejected while ON", 30,
+                        {
+                            sample(lateFixture, latePair, lateStamp, true, "actual late decode rejected while ON").also {
+                                if (!fallback(it) || it.map { observed -> observed.caret } != carets) {
+                                    screenReaderCheckpoints += ScreenReaderCheckpoint("late decode source violation", false, it)
+                                }
+                                check(fallback(it) && it.map { observed -> observed.caret } == carets) {
+                                    "actual late decode interrupted source fallback: $it"
+                                }
+                            }
+                        },
+                    ) { observations ->
+                        fallback(observations) && observations.map { it.caret } == carets &&
+                            observations.zip(baseline).all { (after, before) -> after.staleRejected > before.staleRejected } &&
+                            onEdt { holds.all { it.released && it.staleRejected } }
+                    }
+                    onEdt {
+                        val acknowledged = holds.all { it.released && it.staleRejected }
+                        screenReaderCheckpoints += ScreenReaderCheckpoint(
+                            "actual held decode exact rejection acknowledgments", acknowledged, completed,
+                            holds.joinToString { "released=${it.released} staleRejected=${it.staleRejected}" },
+                        )
+                        check(acknowledged)
+                    }
+                    check(completed.zip(baseline).all { (after, before) -> after.staleRejected > before.staleRejected })
+                    onEdt { ScreenReader.setActive(false) }
+                    val restored = awaitObservation(
+                        "late decode OFF rich", 120,
+                        { sample(lateFixture, latePair, lateStamp, false, "late decode OFF rich") }, ::rich,
+                    )
+                    check(restored.map { it.caret } == carets &&
+                        restored.zip(preOn).all { (after, old) -> after.requests > old.requests })
+                } finally {
+                    closeOwners(lateFixture, latePair)
+                    onEdt { ScreenReader.setActive(initiallyActive) }
+                }
+                "pendingOnFallback=true noLateRich=true pendingOffRich=true freshRequests=true " +
+                    "realBackendDecodeHeldBoth=true lateDecodedBothRejected=true lateDecodeOffRich=true"
             } else {
                 "pendingNotApplicableNoJcef=true"
             }
@@ -2742,3 +3309,21 @@ class OwnedNativeFileEditorRuntimeProbeProjectActivity : ProjectActivity {
         OwnedNativeFileEditorRuntimeProbe.startIfRequested(project)
     }
 }
+
+
+/** Pure predicate used only by the isolated synthetic keyboard Undo diagnostic. */
+internal fun nativeFixtureUndoConfirmationMatches(
+    exactOwner: Boolean,
+    title: String?,
+    expectedTitle: String,
+    messageTexts: List<String>,
+    expectedDescription: String,
+    enabledButtonTexts: List<String?>,
+    ok: String,
+    cancel: String,
+): Boolean =
+    exactOwner && title == expectedTitle && expectedDescription.isNotBlank() &&
+        messageTexts.count { it == expectedDescription } == 1 &&
+        messageTexts.all { it == expectedDescription || it == expectedTitle } &&
+        enabledButtonTexts.size == 2 && enabledButtonTexts.count { it == ok } == 1 &&
+        enabledButtonTexts.count { it == cancel } == 1 && ok != cancel

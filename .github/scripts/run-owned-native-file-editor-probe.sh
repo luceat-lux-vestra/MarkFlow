@@ -61,6 +61,12 @@ if [[ "$GITHUB_EVENT_NAME" = workflow_dispatch ]]; then
   if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e 'foldingLeaseSourceSafety=true foldingLeaseBundledControl=true foldingLeasePriorStateRestored=true' "$SOURCE_SHA" -- "$probe_source_path"; then
     fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires owned folding lease source safety evidence; the historical producer is missing that evidence or could not be inspected"
   fi
+  if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e 'foldingLeaseCaretGeometry=true foldingLeaseFormerFoldKeyboardEditUndo=true formerFoldNavigationReflow=true' "$SOURCE_SHA" -- "$probe_source_path"; then
+    fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires scoped former-fold navigation, edit and Undo evidence"
+  fi
+  if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e 'realBackendDecodeHeldBoth=true lateDecodedBothRejected=true lateDecodeOffRich=true' "$SOURCE_SHA" -- "$probe_source_path"; then
+    fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires actual held backend artifact evidence"
+  fi
 fi
 
 root="$RUNNER_TEMP/markflow-owned-native"

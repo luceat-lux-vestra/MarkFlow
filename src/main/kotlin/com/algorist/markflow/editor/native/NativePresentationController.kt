@@ -298,6 +298,9 @@ internal class NativePresentationController(
     fun derivedEvidenceSnapshot(): NativeDerivedPresentationEvidence? =
         derivedPresentation?.evidenceSnapshot()
 
+    internal fun armArtifactDecodeHoldForDiagnostics(): NativeArtifactDecodeHold =
+        requireNotNull(derivedPresentation).armArtifactDecodeHoldForDiagnostics()
+
     fun rawHtmlEvidenceSnapshot(): NativeRawHtmlPresentationEvidence? =
         rawHtmlPresentation?.evidenceSnapshot()
 
