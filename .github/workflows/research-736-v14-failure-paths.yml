@@ -1,0 +1,91 @@
+# Research-only observations; never merge to main or product PR.
+name: Research 736 V14 failure paths
+on:
+  push:
+    branches: [research/736-v14-failure-paths]
+permissions:
+  contents: read
+jobs:
+  java-lts:
+    uses: $/.github/workflows/java-lts.yml
+    permissions: {}
+  observe:
+    needs: java-lts
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        with:
+          distribution: zulu
+          java-version: ${{ needs.java-lts.outputs.major }}
+          check-latest: true
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb
+        with:
+          cache-read-only: true
+      - name: Verify exact unmodified V14 product and isolated test scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          parent=eff89ddef676f32b5d2912ff46635f66b0be342a
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          [[ "$(git show -s --format=%P HEAD)" == "$parent" ]]
+          [[ "$(git show -s --format=%T "$parent")" == 3b6a8d6191e720ee0e97acd4d7b7853dcd5f8333 ]]
+          expected=$'.github/workflows/research-736-v14-failure-paths.yml\nsrc/test/kotlin/com/algorist/markflow/editor/native/NativePresentationFailurePathResearchTest.kt'
+          [[ "$(git diff --name-only "$parent" HEAD)" == "$expected" ]]
+          [[ "$(python3 .github/scripts/runtime-package.py platform)" == 2026.3 ]]
+          printf 'RESEARCH_PARENT_SOURCE=%s\nRESEARCH_PARENT_TREE=%s\nRESEARCH_HEAD=%s\n' "$parent" "$(git show -s --format=%T "$parent")" "$GITHUB_SHA"
+      - name: Observe existing failures in pinned BasePlatformTestCase (not product qualification)
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v Xvfb
+          Xvfb :99 -screen 0 1920x1080x24 >"$RUNNER_TEMP/research-736-v14-xvfb.log" 2>&1 &
+          xvfb_pid=$!
+          trap 'kill "$xvfb_pid" 2>/dev/null || true' EXIT
+          export DISPLAY=:99
+          for attempt in {1..30}; do
+            test -S /tmp/.X11-unix/X99 && break
+            sleep 0.2
+          done
+          test -S /tmp/.X11-unix/X99
+          ./gradlew -I .github/scripts/test-progress.init.gradle test --tests 'com.algorist.markflow.editor.native.NativePresentationFailurePathResearchTest' | tee "$RUNNER_TEMP/research-736-v14-test.log"
+      - name: Classify exact observed old behavior
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, xml.etree.ElementTree as ET
+          path = pathlib.Path("build/test-results/test/TEST-com.algorist.markflow.editor.native.NativePresentationFailurePathResearchTest.xml")
+          root = ET.parse(path).getroot()
+          cases = {case.attrib["name"]: case for case in root.findall("testcase")}
+          expected = {
+              "testObserveConstructorCleanupCancellationIdentityLoss",
+              "testObserveInterruptedOwnedFoldRemovalOrphansExactRegion",
+          }
+          assert set(cases) == expected, f"incomplete research fixture: {set(cases)}"
+          output = "\n".join(e.text or "" for e in root.findall("system-out"))
+          print(output)
+          expected_markers = (
+              "RESEARCH_736_DISPOSER_RED=true plannerIdentity=true cleanupCancellationLoggedExact=true lifetimeRetired=true sourceExact=true",
+              "RESEARCH_736_FOLD_ORPHAN_RED=true removalCallbackExact=true retryOwnershipCount=0 originalOrphanValidCollapsed=true offConcealed=true foreignIdentity=true sourceExact=true",
+          )
+          for marker in expected_markers:
+              assert output.count(marker) == 1, f"unproven research marker: {marker}"
+          assert all(not any(case.find(tag) is not None for tag in ("failure", "error", "skipped")) for case in cases.values())
+          print("RESEARCH_ONLY_TWO_V14_DEFECTS_OBSERVED_NOT_PRODUCT_PASS")
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: research-736-v14-failure-paths
+          path: |
+            build/test-results/test/TEST-com.algorist.markflow.editor.native.NativePresentationFailurePathResearchTest.xml
+            ${{ runner.temp }}/research-736-v14-test.log
+            ${{ runner.temp }}/research-736-v14-xvfb.log
+          if-no-files-found: warn
+          retention-days: 7
