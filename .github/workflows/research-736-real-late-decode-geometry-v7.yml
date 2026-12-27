@@ -1,5 +1,5 @@
 # Actual late decode and cached-caret/soft-wrap research only. Never merge this workflow or candidate to product without approval.
-name: Research 736 supported owned layout refresh
+name: Research 736 former fold keyboard and horizontal access
 on:
   push:
     branches: [research/736-real-late-decode-geometry-v7]
@@ -31,19 +31,19 @@ jobs:
       - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb
         with:
           cache-read-only: true
-      - name: Verify exact research V1 parent and build research candidate
+      - name: Verify exact research V2 parent and build research candidate
         shell: bash
         run: |
           set -euo pipefail
           fail() { printf '::error::Research 736 folding lease preflight: %s\n' "$1" >&2; exit 1; }
-          parent=a00276951360b2114263958b5a4c4d2bba2ef4b9
+          parent=518c2252ad8c19c194e1526e35c561865590fea6
           [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]] || fail 'source SHA mismatch'
-          [[ "$(git show -s --format=%P HEAD)" == "$parent" ]] || fail 'exact research V1 parent mismatch'
-          [[ "$(git show -s --format=%T "$parent")" == 582c4664ab7afc7cdb088aae7aab96df7c936e7c ]] || fail 'research V1 tree mismatch'
-          expected=$'.github/workflows/research-736-real-late-decode-geometry-v7.yml\nsrc/main/kotlin/com/algorist/markflow/editor/native/OwnedNativeFileEditorRuntimeProbe.kt\nsrc/main/kotlin/com/algorist/markflow/editor/native/OwnedScreenReaderFoldingLease.kt'
+          [[ "$(git show -s --format=%P HEAD)" == "$parent" ]] || fail 'exact research V2 parent mismatch'
+          [[ "$(git show -s --format=%T "$parent")" == 645436edd74cdc1995b9e5f89d06ca0bd7030e8d ]] || fail 'research V2 tree mismatch'
+          expected=$'.github/workflows/research-736-real-late-decode-geometry-v7.yml\nsrc/main/kotlin/com/algorist/markflow/editor/native/OwnedNativeFileEditorRuntimeProbe.kt'
           [[ "$(git diff --name-only "$parent" HEAD)" == "$expected" ]] || fail 'research scope mismatch'
           [[ "$(python3 .github/scripts/runtime-package.py platform)" == 2026.3 ]] || fail 'platform mismatch'
-          printf 'Research #736 exact research V1-parent candidate scope: PASS\n'
+          printf 'Research #736 exact research V2-parent candidate scope: PASS\n'
           ./gradlew test --tests com.algorist.markflow.editor.native.NativeArtifactDecodeHoldTest buildPlugin
           python3 .github/scripts/runtime-package.py produce --source "$GITHUB_SHA" --platform 2026.3
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -180,6 +180,12 @@ jobs:
               assert not any(c['stage'] in ('dispatched actual backend artifact held', 'actual renderer artifacts captured',
                                             'actual late decode rejected while ON') for c in checkpoints)
               print('No-JCEF mode: late backend proof not applicable')
+          usability = ['former fold usability preflight', 'former fold horizontal caret navigation',
+                       'former fold keyboard selection', 'former fold keyboard edit', 'former fold project undo']
+          usability_rows = {name: [c for c in checkpoints if c['stage'] == name] for name in usability}
+          print('Research independent former-fold access:', json.dumps(usability_rows))
+          assert not any(c['stage'] == 'former fold source usability setup failed' for c in checkpoints)
+          assert all(len(items) == 1 and items[0]['reached'] is True for items in usability_rows.values()), usability_rows
           assert not any(c['stage'] == 'lease soft wrap diagnostic setup failed' for c in checkpoints)
           assert all(len(items) == 1 and items[0]['reached'] is True for items in geo.values()), geo
           for name in ('lease soft wrap ON actual geometry', 'lease soft wrap OFF actual geometry'):
