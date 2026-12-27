@@ -2,6 +2,7 @@ package com.algorist.markflow.editor.native
 
 import com.algorist.markflow.renderer.DerivedRendererRuntimeFactory
 import com.google.gson.GsonBuilder
+import com.intellij.codeInsight.folding.CodeFoldingManager
 import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.actionSystem.DataContext
 import com.intellij.openapi.application.ApplicationInfo
@@ -13,6 +14,7 @@ import com.intellij.openapi.command.CommandProcessor
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.command.undo.UndoManager
 import com.intellij.openapi.editor.Editor
+import com.intellij.openapi.editor.FoldRegion
 import com.intellij.openapi.editor.actionSystem.EditorActionManager
 import com.intellij.openapi.editor.EditorFactory
 import com.intellij.openapi.editor.VisualPosition
@@ -20,6 +22,7 @@ import com.intellij.openapi.editor.colors.EditorColorsManager
 import com.intellij.openapi.editor.markup.HighlighterLayer
 import com.intellij.openapi.editor.markup.TextAttributes
 import com.intellij.openapi.editor.ex.EditorEx
+import com.intellij.openapi.editor.ex.FoldingModelEx
 import com.intellij.openapi.editor.actionSystem.TypedAction
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.fileEditor.FileEditor
@@ -57,6 +60,7 @@ import java.nio.file.Path
 import java.nio.file.Paths
 import java.nio.file.StandardOpenOption
 import java.text.AttributedString
+import java.util.IdentityHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -107,6 +111,10 @@ internal object OwnedNativeFileEditorRuntimeProbe {
         // Bounded diagnostic ledger (one checkpoint per observed transition, not per poll).
         // Keep partial evidence even if the strict new screen-reader case fails.
         private val screenReaderCheckpoints = mutableListOf<ScreenReaderCheckpoint>()
+        // Research-only bounded fold inventory. Recording object identity is passive:
+        // no fold/repaint/update APIs are invoked by the diagnostic.
+        private val pendingFoldCheckpoints = mutableListOf<PendingFoldCheckpoint>()
+        private val diagnosticFoldIds = IdentityHashMap<FoldRegion, Int>()
         private val openedFiles = mutableListOf<VirtualFile>()
         private val directEditors = mutableListOf<Pair<FileEditorProvider, TextEditor>>()
         private var tempRoot: Path? = null
@@ -1040,6 +1048,78 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                 onEdt { ScreenReader.setActive(initiallyActive) }
             }
 
+            fun recordPendingFolds(
+                stage: String,
+                pair: Pair<MarkFlowOwnedNativeFileEditor, MarkFlowOwnedNativeFileEditor>,
+            ) = onEdt {
+                val row = try {
+                    val owners = listOf(pair.first, pair.second).mapIndexed { index, owned ->
+                        val editor = owned.editor
+                        val controller = requireNotNull(NativeMarkFlowProductionLifecycle.ownedController(editor))
+                        val plan = requireNotNull(controller.currentPlan)
+                        val derived = requireNotNull(controller.derivedEvidenceSnapshot())
+                        val folding = editor.foldingModel
+                        val platformFolding = CodeFoldingManager.getInstance(project)
+                        val carets = editor.caretModel.allCarets.map {
+                            DiagnosticCaret(it.offset, it.hasSelection(), it.selectionStart, it.selectionEnd)
+                        }
+                        val planRanges = NativeDerivedProjectionPlanner.plan(plan).map { projection ->
+                            val range = projection.sourceRange
+                            // Exact-range matches first, then containing/crossing/inside
+                            // candidates. This reads valid regions only; no ownership is
+                            // changed and no automatic folding pass is requested.
+                            val relevant = folding.allFoldRegions.filter {
+                                it.isValid && it.startOffset < range.endOffset && range.startOffset < it.endOffset
+                            }.sortedWith(
+                                compareByDescending<FoldRegion> {
+                                    it.startOffset == range.startOffset && it.endOffset == range.endOffset
+                                }.thenBy { it.startOffset }.thenBy { it.endOffset },
+                            )
+                            val exact = folding.getFoldRegion(range.startOffset, range.endOffset)
+                            DiagnosticProjectionFolds(
+                                projection.kind.name,
+                                range.startOffset,
+                                range.endOffset,
+                                carets.any {
+                                    (it.offset >= range.startOffset && it.offset < range.endOffset) ||
+                                        (it.selected && range.intersects(it.selectionStart, it.selectionEnd))
+                                },
+                                exact?.let { diagnosticFoldIds.getOrPut(it) { diagnosticFoldIds.size + 1 } },
+                                relevant.size,
+                                relevant.take(16).map { fold ->
+                                    DiagnosticFold(
+                                        diagnosticFoldIds.getOrPut(fold) { diagnosticFoldIds.size + 1 },
+                                        fold.startOffset,
+                                        fold.endOffset,
+                                        fold.isExpanded,
+                                        fold.placeholderText == "\u200B",
+                                        platformFolding.isCollapsedByDefault(fold),
+                                        fold.javaClass.simpleName,
+                                    )
+                                },
+                            )
+                        }
+                        DiagnosticFoldOwner(
+                            index,
+                            (folding as? FoldingModelEx)?.isFoldingEnabled,
+                            carets,
+                            derived.pendingRequests,
+                            derived.decodedArtifacts,
+                            derived.ownedFolds,
+                            derived.ownedInlays,
+                            planRanges,
+                        )
+                    }
+                    PendingFoldCheckpoint(stage, ScreenReader.isActive(), owners)
+                } catch (failure: Exception) {
+                    // Preserve the original strict case and record a diagnostic failure
+                    // separately; a missing inventory is never evidence of no conflict.
+                    if (failure is com.intellij.openapi.progress.ProcessCanceledException) throw failure
+                    PendingFoldCheckpoint(stage, ScreenReader.isActive(), emptyList(), failureDetail(failure, true))
+                }
+                pendingFoldCheckpoints += row
+            }
+
             val pendingMode = if (expectJcef) {
                 val fixture = createFixture("screen-reader-pending.md", source)
                 val (pair, stamp, before) = onEdt {
@@ -1053,7 +1133,9 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                         "pending renderer discriminator not reached in both owners: $initial"
                     }
                     // The property transition occurs in this same EDT turn, before delivery.
+                    recordPendingFolds("pending initial", editors)
                     ScreenReader.setActive(true)
+                    recordPendingFolds("pending ON immediate", editors)
                     Triple(editors, sourceStamp, initial)
                 }
                 try {
@@ -1064,6 +1146,7 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                     check(on.map { it.caret } == carets) {
                         "pending ON source: carets expected=$carets actual=${on.map { it.caret }}"
                     }
+                    recordPendingFolds("pending ON settled", pair)
                     val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
                     while (System.nanoTime() < deadline) {
                         Thread.sleep(100)
@@ -1076,10 +1159,18 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                         }
                     }
                     screenReaderCheckpoints += ScreenReaderCheckpoint("pending late observation", true, emptyList())
-                    onEdt { ScreenReader.setActive(false) }
-                    val restored = awaitObservation(
-                        "pending OFF rich", 120, { sample(fixture, pair, stamp, false, "pending OFF rich") }, ::rich,
-                    )
+                    onEdt {
+                        recordPendingFolds("pending ON late", pair)
+                        ScreenReader.setActive(false)
+                        recordPendingFolds("pending OFF immediate", pair)
+                    }
+                    val restored = try {
+                        awaitObservation(
+                            "pending OFF rich", 120, { sample(fixture, pair, stamp, false, "pending OFF rich") }, ::rich,
+                        )
+                    } finally {
+                        recordPendingFolds("pending OFF final", pair)
+                    }
                     check(restored.map { it.caret } == carets &&
                         restored.zip(before).all { (after, old) -> after.requests > old.requests }) {
                         "pending OFF rich: carets expected=$carets actual=${restored.map { it.caret }} " +
@@ -2368,6 +2459,7 @@ A *rich* paragraph.
                             cases = cases,
                             resourceSnapshots = resourceSnapshots,
                             screenReaderCheckpoints = screenReaderCheckpoints,
+                            pendingFoldCheckpoints = pendingFoldCheckpoints,
                         )
                     ),
                     StandardCharsets.UTF_8,
@@ -2390,6 +2482,53 @@ A *rich* paragraph.
                 "${failure.javaClass.name}$location: $message"
         }
     }
+
+    private data class PendingFoldCheckpoint(
+        val stage: String,
+        val screenReaderActive: Boolean,
+        val owners: List<DiagnosticFoldOwner>,
+        val error: String? = null,
+    )
+
+    private data class DiagnosticFoldOwner(
+        val index: Int,
+        val foldingEnabled: Boolean?,
+        val carets: List<DiagnosticCaret>,
+        val pending: Int,
+        val decoded: Int,
+        val ownedFolds: Int,
+        val ownedInlays: Int,
+        val projections: List<DiagnosticProjectionFolds>,
+    )
+
+    private data class DiagnosticCaret(
+        val offset: Int,
+        val selected: Boolean,
+        val selectionStart: Int,
+        val selectionEnd: Int,
+    )
+
+    private data class DiagnosticProjectionFolds(
+        val kind: String,
+        val start: Int,
+        val end: Int,
+        val active: Boolean,
+        val exactFoldId: Int?,
+        val overlapCount: Int,
+        val overlaps: List<DiagnosticFold>,
+    )
+
+    private data class DiagnosticFold(
+        val id: Int,
+        val start: Int,
+        val end: Int,
+        val expanded: Boolean,
+        val zeroWidthPlaceholder: Boolean,
+        // Public API returns null for non-auto-generated regions. A non-null value
+        // identifies a platform auto-generated folding-builder region.
+        val platformDefaultCollapsed: Boolean?,
+        val regionClass: String,
+    )
 
     private data class ScreenReaderCheckpoint(
         val stage: String,
@@ -2464,6 +2603,7 @@ A *rich* paragraph.
         val cases: List<CaseResult>,
         val resourceSnapshots: List<ResourceSnapshot>,
         val screenReaderCheckpoints: List<ScreenReaderCheckpoint>,
+        val pendingFoldCheckpoints: List<PendingFoldCheckpoint>,
     )
 
     private class ProbeCaseFailure(id: String, detail: String) : RuntimeException("$id: $detail")
