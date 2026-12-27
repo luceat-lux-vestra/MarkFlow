@@ -104,6 +104,10 @@ internal class OwnedScreenReaderFoldingLease(
                 writeEnabled = model::setFoldingEnabled,
                 refreshGeometry = {
                     model.rebuild()
+                    // A folding flag/rebuild alone does not refresh the editor's cached
+                    // caret positions or soft-wrap layout. Reinitialize this owned editor
+                    // using its maintained platform API; never move carets or edit folds here.
+                    nativeEditor.reinitSettings()
                     nativeEditor.repaint(0, nativeEditor.document.textLength)
                     nativeEditor.contentComponent.revalidate()
                     nativeEditor.component.revalidate()

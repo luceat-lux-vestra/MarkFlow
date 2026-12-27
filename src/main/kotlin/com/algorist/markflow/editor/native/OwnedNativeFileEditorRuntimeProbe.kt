@@ -1095,12 +1095,14 @@ internal object OwnedNativeFileEditorRuntimeProbe {
             val fixture = createFixture("screen-reader-soft-wrap-geometry.md", source)
             var priorEditor: EditorEx? = null
             var priorSoftWrap: Boolean? = null
+            var priorLineNumbers: Boolean? = null
             val doc = fixture.document
             try {
                 val owned = openFile(fixture.file).filterIsInstance<MarkFlowOwnedNativeFileEditor>().single()
                 val editor = owned.editor as EditorEx
                 priorEditor = editor
                 priorSoftWrap = onEdt { editor.settings.isUseSoftWraps }
+                priorLineNumbers = onEdt { editor.settings.isLineNumbersShown }
                 fun pair(position: VisualPosition): Pair<Int, Int> = position.line to position.column
                 fun wraps(line: Int): Int =
                     editor.offsetToVisualPosition(doc.getLineEndOffset(line) - 2).line -
@@ -1110,7 +1112,10 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                     manager.setSelectedEditor(fixture.file, MarkFlowOwnedNativeFileEditorProvider.EDITOR_TYPE_ID)
                     check(manager.getSelectedEditor(fixture.file) === owned)
                     editor.settings.isUseSoftWraps = true
+                    // A local nondefault setting is a positive preservation control.
+                    editor.settings.isLineNumbersShown = !checkNotNull(priorLineNumbers)
                     editor.reinitSettings()
+                    editor.contentComponent.requestFocusInWindow()
                 }
                 val limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
                 var wrapControl = onEdt { wraps(4) }
@@ -1123,6 +1128,18 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                     "visibleControlWrapLines=$wrapControl",
                 )
                 if (wrapControl <= 0) return
+                // A focus request is asynchronous; distinguish real focused-editor
+                // preservation from observing an initially unfocused test editor.
+                val focusDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                var actualFocus = onEdt { editor.contentComponent.isFocusOwner }
+                while (!actualFocus && System.nanoTime() < focusDeadline) {
+                    Thread.sleep(75)
+                    actualFocus = onEdt { editor.contentComponent.isFocusOwner }
+                }
+                screenReaderCheckpoints += ScreenReaderCheckpoint(
+                    "lease actual editor focus preflight", actualFocus, emptyList(),
+                    "editorFocused=$actualFocus",
+                )
                 onEdt {
                     val model = editor.foldingModel as FoldingModelEx
                     val foldStart = doc.getLineStartOffset(1)
@@ -1141,6 +1158,8 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                     val beforeMapped = pair(editor.offsetToVisualPosition(offset))
                     val stamp = doc.modificationStamp
                     val selection = editor.selectionModel.selectionStart to editor.selectionModel.selectionEnd
+                    val initialFocus = java.awt.KeyboardFocusManager.getCurrentKeyboardFocusManager().focusOwner
+                    val initialFocused = editor.contentComponent.isFocusOwner
                     check(before == beforeMapped) { "soft-wrap baseline cached caret mismatch before mode toggle" }
 
                     ScreenReader.setActive(true)
@@ -1151,6 +1170,8 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                     val roundTripOffset = doc.getLineEndOffset(2) - 3
                     val roundTrip = editor.visualPositionToOffset(editor.offsetToVisualPosition(roundTripOffset))
                     val sourceStatus = accessibleSourceStatus(editor, source)
+                    val focusOn = java.awt.KeyboardFocusManager.getCurrentKeyboardFocusManager().focusOwner === initialFocus &&
+                        editor.contentComponent.isFocusOwner == initialFocused
                     val onSafe = cachedOn == mappedOn && mappedOn.first > beforeMapped.first &&
                         hiddenWraps > 0 && visibleWraps > 0 && roundTrip == roundTripOffset &&
                         sourceStatus.safe && !model.isFoldingEnabled && editor.caretModel.offset == offset &&
@@ -1160,12 +1181,15 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                     screenReaderCheckpoints += ScreenReaderCheckpoint(
                         "lease soft wrap ON actual geometry", onSafe, emptyList(),
                         "before=$before cachedON=$cachedOn mappedON=$mappedOn hiddenWrapLines=$hiddenWraps " +
-                            "visibleWrapLines=$visibleWraps roundTrip=$roundTrip/$roundTripOffset source=$sourceStatus",
+                            "visibleWrapLines=$visibleWraps roundTrip=$roundTrip/$roundTripOffset source=$sourceStatus " +
+                            "focusPreserved=$focusOn editorFocusedBefore=$initialFocused",
                     )
 
                     ScreenReader.setActive(false)
                     val cachedOff = pair(editor.caretModel.primaryCaret.visualPosition)
                     val mappedOff = pair(editor.offsetToVisualPosition(offset))
+                    val focusOff = java.awt.KeyboardFocusManager.getCurrentKeyboardFocusManager().focusOwner === initialFocus &&
+                        editor.contentComponent.isFocusOwner == initialFocused
                     val offSafe = cachedOff == mappedOff && mappedOff == beforeMapped &&
                         model.isFoldingEnabled && model.getFoldRegion(foldStart, foldEnd) === foreign &&
                         !foreign.isExpanded && model.isOffsetCollapsed(foldStart + 2) &&
@@ -1174,8 +1198,70 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                         doc.text == source && doc.modificationStamp == stamp
                     screenReaderCheckpoints += ScreenReaderCheckpoint(
                         "lease soft wrap OFF actual geometry", offSafe, emptyList(),
-                        "before=$before cachedOFF=$cachedOff mappedOFF=$mappedOff foreignRestored=${!foreign.isExpanded}",
+                        "before=$before cachedOFF=$cachedOff mappedOFF=$mappedOff foreignRestored=${!foreign.isExpanded} " +
+                            "focusPreserved=$focusOff editorFocusedBefore=$initialFocused",
                     )
+
+                    // A second distinct actual caret below the folded area, with an
+                    // independent selection, must remain the same object and lead
+                    // offset when the supported editor layout reinitialization runs.
+                    val primaryCaret = editor.caretModel.primaryCaret
+                    val secondOffset = doc.getLineStartOffset(4) + 11
+                    val extraCaret = requireNotNull(editor.caretModel.addCaret(
+                        editor.offsetToLogicalPosition(secondOffset), false,
+                    )) { "multicaret geometry control could not add a distinct caret" }
+                    extraCaret.setSelection(secondOffset, secondOffset + 4)
+                    fun caretState(caret: com.intellij.openapi.editor.Caret): List<Int> =
+                        listOf(caret.offset, caret.selectionStart, caret.selectionEnd, caret.leadSelectionOffset)
+                    fun editorSettings(): List<Boolean> = listOf(
+                        editor.settings.isUseSoftWraps, editor.settings.isLineNumbersShown,
+                        editor.settings.isCaretRowShown, editor.settings.isVirtualSpace,
+                    )
+                    val beforeCarets = editor.caretModel.allCarets.toList()
+                    val beforeStates = beforeCarets.map(::caretState)
+                    val beforeSettings = editorSettings()
+                    val beforeFont = editor.colorsScheme.editorFontSize
+                    val focusBefore = java.awt.KeyboardFocusManager.getCurrentKeyboardFocusManager().focusOwner
+                    val wasEditorFocused = editor.contentComponent.isFocusOwner
+                    check(beforeCarets.size == 2 && beforeCarets.all { it.hasSelection() } &&
+                        editor.caretModel.primaryCaret === primaryCaret && beforeCarets.all { it.isValid })
+                    check(beforeSettings[0] && beforeSettings[1] == !checkNotNull(priorLineNumbers))
+                    fun verifyMulti(stage: String, active: Boolean) {
+                        // Read direct cached positions before offset mapping can refresh
+                        // a view. Compare identities and selection direction, not just counts.
+                        val actualCarets = editor.caretModel.allCarets
+                        val cached = actualCarets.map { pair(it.visualPosition) }
+                        val mapped = actualCarets.map { pair(editor.offsetToVisualPosition(it.offset)) }
+                        val sameCarets = actualCarets.size == beforeCarets.size &&
+                            beforeCarets.all { old -> actualCarets.any { it === old } && old.isValid }
+                        val exactSelections = beforeCarets.map(::caretState) == beforeStates
+                        val sameFocus = java.awt.KeyboardFocusManager.getCurrentKeyboardFocusManager().focusOwner === focusBefore &&
+                            editor.contentComponent.isFocusOwner == wasEditorFocused
+                        val sameSettings = editorSettings() == beforeSettings &&
+                            editor.colorsScheme.editorFontSize == beforeFont
+                        val foreignExact = model.getFoldRegion(foldStart, foldEnd) === foreign && !foreign.isExpanded
+                        val sourceExact = doc.text == source && doc.modificationStamp == stamp
+                        val policyExact = model.isFoldingEnabled == !active
+                        val selected = project.getService(FileEditorManager::class.java).getSelectedEditor(fixture.file) === owned
+                        val raw = if (active) accessibleSourceStatus(editor, source) else null
+                        val rawExact = raw == null || raw.textExact && raw.noCollapsedOffsets &&
+                            raw.visualLineMapping && raw.characterBoundsVisible
+                        val safe = sameCarets && exactSelections && cached == mapped &&
+                            sameFocus && wasEditorFocused && sameSettings && foreignExact && sourceExact && policyExact &&
+                            selected && rawExact && editor.caretModel.primaryCaret === primaryCaret
+                        screenReaderCheckpoints += ScreenReaderCheckpoint(
+                            stage, safe, emptyList(),
+                            "carets=${actualCarets.size} identity=$sameCarets selections=$exactSelections " +
+                                "cached=$cached mapped=$mapped focusPreserved=$sameFocus editorFocusedBefore=$wasEditorFocused " +
+                                "settingsPreserved=$sameSettings selected=$selected foreign=$foreignExact source=$sourceExact " +
+                                "primarySame=${editor.caretModel.primaryCaret === primaryCaret} rawExact=$rawExact " +
+                                "policyCorrect=$policyExact",
+                        )
+                    }
+                    ScreenReader.setActive(true)
+                    verifyMulti("lease soft wrap multicaret ON", true)
+                    ScreenReader.setActive(false)
+                    verifyMulti("lease soft wrap multicaret OFF", false)
                 }
             } finally {
                 try {
@@ -1183,8 +1269,10 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                         ScreenReader.setActive(false)
                         val editor = priorEditor
                         val prior = priorSoftWrap
+                        val lineNumbers = priorLineNumbers
                         if (editor != null && !editor.isDisposed && prior != null) {
                             editor.settings.isUseSoftWraps = prior
+                            if (lineNumbers != null) editor.settings.isLineNumbersShown = lineNumbers
                             editor.reinitSettings()
                         }
                     }
