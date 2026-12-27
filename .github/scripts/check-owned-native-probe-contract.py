@@ -268,6 +268,8 @@ def validate(workflow, helper):
         'if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e \'"screen-reader-transition-two-editors"\' "$SOURCE_SHA" -- "$probe_source_path"; then',
         'fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires screen-reader-transition-two-editors evidence; the historical producer is missing that case or could not be inspected"',
         "    'screen-reader-transition-two-editors',\n",
+        'if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e \'foldingLeaseSourceSafety=true foldingLeaseBundledControl=true foldingLeasePriorStateRestored=true\' "$SOURCE_SHA" -- "$probe_source_path"; then',
+        'fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires owned folding lease source safety evidence; the historical producer is missing that evidence or could not be inspected"',
         '[[ "${PROBE_MARKER_VALIDATOR_SHA256:?}" =~ ^[0-9a-f]{64}$ ]] || fail',
         '[[ -f "${PROBE_MARKER_VALIDATOR:?}" && ! -L "$PROBE_MARKER_VALIDATOR" ]] || fail',
         '[[ "$(sha256sum "$PROBE_MARKER_VALIDATOR" | cut -d \' \' -f1)" = "$PROBE_MARKER_VALIDATOR_SHA256" ]] || fail',
@@ -535,6 +537,7 @@ def validate_screen_reader_evidence():
         'twoOwnedEditors=true', 'sameDocument=true', 'ordinaryHeadingFoldControl=true',
         'idleOnFallback=true', 'idleOffRich=true', 'idleSourceStampCaretStable=true',
         'keyboardSelectionEditUndo=true', 'screenReaderStateRestored=true', 'ownersReleased=true',
+        'foldingLeaseSourceSafety=true', 'foldingLeaseBundledControl=true', 'foldingLeasePriorStateRestored=true',
     )
     jcef = ('pendingOnFallback=true', 'noLateRich=true', 'pendingOffRich=true', 'freshRequests=true')
     absent = ('pendingNotApplicableNoJcef=true',)
@@ -683,6 +686,7 @@ def main():
         (workflow, helper.replace("    'derived-runtime-completion-recovery',\n", '', 1)),
         (workflow, helper.replace('grep -Fq -e \'"screen-reader-transition-two-editors"\'', 'grep -Fq -e \'"other-case"\'', 1)),
         (workflow, helper.replace("    'screen-reader-transition-two-editors',\n", '', 1)),
+        (workflow, helper.replace("foldingLeaseSourceSafety=true foldingLeaseBundledControl=true foldingLeasePriorStateRestored=true", "other-marker=true", 1)),
         (workflow, helper.replace('python3 -I "$PROBE_MARKER_VALIDATOR" "$evidence" "$expect_jcef"', 'true', 1)),
         (workflow, helper.replace('\nset -Eeuo pipefail\n', '\nset -Euo pipefail\n', 1)),
         (workflow, helper.replace('[[ "$(sha256sum "$PROBE_MARKER_VALIDATOR" | cut -d \' \' -f1)" = "$PROBE_MARKER_VALIDATOR_SHA256" ]] || fail', 'true #', 1)),

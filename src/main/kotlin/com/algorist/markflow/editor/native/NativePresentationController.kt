@@ -99,6 +99,7 @@ internal class NativePresentationController(
     // listener removal on this same lifetime without relying on the disposed-editor guard.
     private val screenReaderListenerLifetime: Disposable =
         Disposer.newDisposable("MarkFlow native screen reader listener"),
+    private val screenReaderFoldingLease: OwnedScreenReaderFoldingLease? = null,
 ) : Disposable {
     private val ordinaryPresentation = NativeOrdinaryPresentationController(
         editor = editor,
@@ -188,6 +189,9 @@ internal class NativePresentationController(
         val sourceBefore = document.immutableCharSequence.toString()
         val stampBefore = document.modificationStamp
 
+        // Restore prior folding policy before OFF reapplication, or suspend folding
+        // before clearing own presentation on ON. This lease never acts on regions.
+        screenReaderFoldingLease?.reconcile(ScreenReader.isActive())
         ordinaryPresentation.clearPresentation()
         currentPlan = plan
         val richEnabled = isRichPresentationEnabled()
@@ -305,6 +309,8 @@ internal class NativePresentationController(
         val refresh: () -> Unit = {
             if (!disposed && !editor.isDisposed) {
                 try {
+                    // Source visibility is established before attempting the new plan.
+                    screenReaderFoldingLease?.reconcile(ScreenReader.isActive())
                     refreshNow()
                 } catch (cancelled: ProcessCanceledException) {
                     // IntelliJ cancellation is control flow, not a logged refresh failure.
@@ -380,15 +386,21 @@ internal class NativePresentationController(
     override fun dispose() {
         if (disposed) return
         ApplicationManager.getApplication().assertIsDispatchThread()
-        Disposer.dispose(screenReaderListenerLifetime)
-        refreshRequestGeneration += 1
-        activityRefreshRequestGeneration += 1
-        ordinaryPresentation.dispose()
-        footnotePresentation.dispose()
-        tablePresentation.dispose()
-        hostResources?.dispose()
-        derivedPresentation?.dispose()
-        rawHtmlPresentation?.let(Disposer::dispose)
+        try {
+            Disposer.dispose(screenReaderListenerLifetime)
+            refreshRequestGeneration += 1
+            activityRefreshRequestGeneration += 1
+            ordinaryPresentation.dispose()
+            footnotePresentation.dispose()
+            tablePresentation.dispose()
+            hostResources?.dispose()
+            derivedPresentation?.dispose()
+            rawHtmlPresentation?.let(Disposer::dispose)
+        } finally {
+            // Restore the exact prior mode while the owned editor is still live,
+            // including failed construction and direct disposal paths.
+            screenReaderFoldingLease?.close()
+        }
         currentPlan = null
         disposed = true
     }

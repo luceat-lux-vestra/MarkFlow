@@ -13,6 +13,7 @@ import com.intellij.openapi.command.CommandProcessor
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.command.undo.UndoManager
 import com.intellij.openapi.editor.Editor
+import com.intellij.openapi.editor.FoldRegion
 import com.intellij.openapi.editor.actionSystem.EditorActionManager
 import com.intellij.openapi.editor.EditorFactory
 import com.intellij.openapi.editor.VisualPosition
@@ -20,6 +21,7 @@ import com.intellij.openapi.editor.colors.EditorColorsManager
 import com.intellij.openapi.editor.markup.HighlighterLayer
 import com.intellij.openapi.editor.markup.TextAttributes
 import com.intellij.openapi.editor.ex.EditorEx
+import com.intellij.openapi.editor.ex.FoldingModelEx
 import com.intellij.openapi.editor.actionSystem.TypedAction
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.fileEditor.FileEditor
@@ -60,6 +62,8 @@ import java.text.AttributedString
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import javax.accessibility.AccessibleContext
+import javax.accessibility.AccessibleText
 import javax.swing.JComponent
 import javax.swing.JFrame
 import javax.swing.JPanel
@@ -785,11 +789,254 @@ internal object OwnedNativeFileEditorRuntimeProbe {
             val initiallyActive = onEdt { ScreenReader.isActive() }
             check(!initiallyActive) { "isolated screen reader proof must start inactive" }
             return try {
-                observeScreenReaderTransitions(initiallyActive)
+                // Research gate: first qualify source safety and ownership with plain
+                // source controls; only then exercise the unchanged strict derived case.
+                val leaseSafety = screenReaderFoldingLeaseSafetyEvidence()
+                observeScreenReaderTransitions(initiallyActive) + " $leaseSafety"
             } finally {
                 // Also restore if owner construction or the pre-toggle discriminator fails.
                 onEdt { ScreenReader.setActive(initiallyActive) }
             }
+        }
+
+        private fun accessibleSourceStatus(editor: Editor, expected: String): AccessibleSourceStatus {
+            ApplicationManager.getApplication().assertIsDispatchThread()
+            val doc = editor.document
+            val text = requireNotNull(editor.contentComponent.accessibleContext.accessibleText) {
+                "native editor accessible text API missing"
+            }
+            val count = text.charCount
+            val textExact = count == expected.length && expected.indices.all { offset ->
+                text.getAtIndex(AccessibleText.CHARACTER, offset) == expected.substring(offset, offset + 1)
+            }
+            val fullOffsetsVisible = expected.indices.none(editor.foldingModel::isOffsetCollapsed)
+            val lineOffsets = (0 until doc.lineCount).map(doc::getLineStartOffset)
+            val visualLines = lineOffsets.map { editor.offsetToVisualPosition(it).line }
+            val lineMappingVisible = visualLines.zipWithNext().all { (before, after) -> after > before }
+            val boundedOffsets = lineOffsets.filter { it < expected.length }
+            val bounds = if (count == expected.length) boundedOffsets.map(text::getCharacterBounds) else emptyList()
+            val characterBoundsVisible = bounds.size == boundedOffsets.size &&
+                bounds.all { it != null && it.height > 0 } &&
+                bounds.zipWithNext().all { (before, after) -> before != null && after != null && after.y > before.y }
+            val caret = editor.caretModel.currentCaret
+            val selection = editor.selectionModel
+            val caretSelectionExact = text.caretPosition == caret.offset &&
+                text.selectionStart == selection.selectionStart && text.selectionEnd == selection.selectionEnd &&
+                text.selectedText == selection.selectedText
+            return AccessibleSourceStatus(
+                count, textExact, fullOffsetsVisible, lineMappingVisible, characterBoundsVisible, caretSelectionExact,
+            )
+        }
+
+        private fun screenReaderFoldingLeaseSafetyEvidence(): String {
+            check(!onEdt { ScreenReader.isActive() })
+            val source = (0 until 12).joinToString("\n", postfix = "\n") { index ->
+                "Plain source line $index with unobscured words."
+            }
+            val fixture = createFixture("screen-reader-lease-safety.md", source)
+            val editors = openFile(fixture.file)
+            val primary = editors.filterIsInstance<MarkFlowOwnedNativeFileEditor>().single()
+            val bundled = editors.filterIsInstance<TextEditor>().first { it !is MarkFlowOwnedNativeFileEditor }
+            val provider = onEdt {
+                val manager = project.getService(FileEditorManager::class.java)
+                manager.setSelectedEditor(fixture.file, MarkFlowOwnedNativeFileEditorProvider.EDITOR_TYPE_ID)
+                check(manager.getSelectedEditor(fixture.file) === primary)
+                FileEditorProviderManager.getInstance().getProviderList(project, fixture.file).single {
+                    it.editorTypeId == MarkFlowOwnedNativeFileEditorProvider.EDITOR_TYPE_ID
+                }
+            }
+            val secondary = onEdt {
+                (provider.createEditor(project, fixture.file) as MarkFlowOwnedNativeFileEditor).also {
+                    directEditors += provider to it
+                }
+            }
+            try {
+                onEdt {
+                    val first = primary.editor as EditorEx
+                    val second = secondary.editor as EditorEx
+                    val other = bundled.editor as EditorEx
+                    val firstModel = first.foldingModel as FoldingModelEx
+                    val secondModel = second.foldingModel as FoldingModelEx
+                    val otherModel = other.foldingModel as FoldingModelEx
+                    check(first.document === fixture.document && second.document === fixture.document &&
+                        other.document === fixture.document) { "lease safety fixture document authority mismatch" }
+                    check(firstModel.isFoldingEnabled && secondModel.isFoldingEnabled && otherModel.isFoldingEnabled) {
+                        "lease safety fixture requires initially enabled independent editors"
+                    }
+
+                    fun checkpoint(stage: String, detail: String) {
+                        screenReaderCheckpoints += ScreenReaderCheckpoint(stage, true, emptyList(), detail)
+                    }
+                    fun assertSource(stage: String, expected: String, vararg owned: Editor) {
+                        val statuses = owned.map { accessibleSourceStatus(it, expected) }
+                        val ok = statuses.all { it.safe }
+                        screenReaderCheckpoints += ScreenReaderCheckpoint(stage, ok, emptyList(), statuses.toString())
+                        check(ok) { "$stage actual accessible/visual source mismatch: $statuses" }
+                    }
+                    fun fold(model: FoldingModelEx, start: Int, end: Int, collapsed: Boolean): FoldRegion {
+                        var witness: FoldRegion? = null
+                        model.runBatchFoldingOperationDoNotCollapseCaret {
+                            witness = model.addFoldRegion(start, end, "foreign source fold")
+                            witness?.isExpanded = !collapsed
+                        }
+                        val region = requireNotNull(witness) { "fixture foreign fold could not be installed" }
+                        check(region.isExpanded == !collapsed) { "fixture foreign fold state mismatch" }
+                        return region
+                    }
+                    val doc = fixture.document
+                    val firstStart = doc.getLineStartOffset(1)
+                    val firstEnd = doc.getLineEndOffset(3)
+                    val secondStart = doc.getLineStartOffset(5)
+                    val secondEnd = doc.getLineEndOffset(7)
+                    val tail = doc.getLineStartOffset(10) + 4
+                    listOf(first, second, other).forEach {
+                        it.caretModel.moveToOffset(tail)
+                        it.selectionModel.setSelection(tail, tail + 3)
+                    }
+                    val collapsedForeign = fold(firstModel, firstStart, firstEnd, collapsed = true)
+                    val expandedForeign = fold(firstModel, secondStart, secondEnd, collapsed = false)
+                    val bundledForeign = fold(otherModel, firstStart, firstEnd, collapsed = true)
+                    // The second independent owner starts this mode with the model already
+                    // disabled by its prior policy, unlike the initially enabled primary.
+                    secondModel.setFoldingEnabled(false)
+                    secondModel.rebuild()
+                    second.repaint(0, doc.textLength)
+
+                    fun foreignExact(shift: Int) {
+                        check(firstModel.getFoldRegion(firstStart + shift, firstEnd + shift) === collapsedForeign &&
+                            firstModel.getFoldRegion(secondStart + shift, secondEnd + shift) === expandedForeign &&
+                            otherModel.getFoldRegion(firstStart + shift, firstEnd + shift) === bundledForeign &&
+                            collapsedForeign.isValid && expandedForeign.isValid && bundledForeign.isValid &&
+                            !collapsedForeign.isExpanded && expandedForeign.isExpanded && !bundledForeign.isExpanded) {
+                            "foreign fold identity/state changed, shift=$shift"
+                        }
+                    }
+                    fun caretSelection(editor: Editor): List<Int> =
+                        listOf(editor.caretModel.offset, editor.selectionModel.selectionStart, editor.selectionModel.selectionEnd)
+                    val caretsBefore = listOf(first, second, other).map(::caretSelection)
+                    val stampBefore = doc.modificationStamp
+                    foreignExact(0)
+
+                    // Existing accessible contexts observe the platform's synchronous
+                    // text-change notification, separately from source readback. No
+                    // notification is forged; actual assistive tech is not attached.
+                    val accessibleContexts = listOf(first, second, other).map { it.contentComponent.accessibleContext }
+                    val textEvents = IntArray(accessibleContexts.size)
+                    val notificationListeners = accessibleContexts.mapIndexed { index, _ ->
+                        java.beans.PropertyChangeListener { event ->
+                            if (event.propertyName == AccessibleContext.ACCESSIBLE_TEXT_PROPERTY) textEvents[index]++
+                        }
+                    }
+                    try {
+                        accessibleContexts.zip(notificationListeners).forEach { (context, listener) ->
+                            context.addPropertyChangeListener(listener)
+                        }
+                        ScreenReader.setActive(true)
+                    } finally {
+                        accessibleContexts.zip(notificationListeners).forEach { (context, listener) ->
+                            context.removePropertyChangeListener(listener)
+                        }
+                    }
+                    checkpoint("lease ON synchronous accessible notification observation",
+                        "primary=${textEvents[0]} secondary=${textEvents[1]} bundled=${textEvents[2]}")
+                    check(!firstModel.isFoldingEnabled && !secondModel.isFoldingEnabled && otherModel.isFoldingEnabled) {
+                        "lease must affect only the two owned views"
+                    }
+                    check(listOf(first, second, other).map(::caretSelection) == caretsBefore &&
+                        doc.text == source && doc.modificationStamp == stampBefore) {
+                        "lease ON changed caret, selection or source"
+                    }
+                    foreignExact(0)
+                    assertSource("lease ON actual accessible and visual source", source, first, second)
+                    val bundledNegative = accessibleSourceStatus(other, source)
+                    check(!bundledNegative.textExact && !bundledNegative.noCollapsedOffsets) {
+                        "bundled collapsed-fold negative control did not conceal source: $bundledNegative"
+                    }
+                    checkpoint("lease bundled negative control", bundledNegative.toString())
+
+                    // Attempt an actual fold addition while the owned folding policy is
+                    // suspended. Existing foreign objects remain in backing storage.
+                    var denied: FoldRegion? = null
+                    firstModel.runBatchFoldingOperationDoNotCollapseCaret {
+                        denied = firstModel.addFoldRegion(doc.getLineStartOffset(8), doc.getLineEndOffset(9), "unexpected")
+                    }
+                    check(denied == null) { "disabled owned model admitted a new fold" }
+                    foreignExact(0)
+                    checkpoint("lease new fold rejected", "disabledAddRejected=true")
+
+                    // A deliberately attempted collapse of a test-owned foreign region
+                    // is a negative control; do not let it hide text or move selection.
+                    firstModel.runBatchFoldingOperationDoNotCollapseCaret { expandedForeign.isExpanded = false }
+                    check(caretSelection(first) == caretsBefore[0]) {
+                        "collapse attempt moved accessible caret or selection"
+                    }
+                    assertSource("lease collapse attempt full source", source, first)
+                    firstModel.runBatchFoldingOperationDoNotCollapseCaret { expandedForeign.isExpanded = true }
+                    foreignExact(0)
+
+                    // Edit before both foreign ranges while folding is disabled. Restoring
+                    // the model must account for the shifted backing region offsets.
+                    first.selectionModel.removeSelection()
+                    first.caretModel.moveToOffset(0)
+                    check(CommonDataKeys.PROJECT.getData(first.dataContext) === project)
+                    check(first.processKeyTyped(
+                        KeyEvent(first.contentComponent, KeyEvent.KEY_TYPED, System.currentTimeMillis(),
+                            0, KeyEvent.VK_UNDEFINED, 'Z'),
+                    )) { "lease keyboard edit was rejected" }
+                    val edited = "Z$source"
+                    check(doc.text == edited && second.document.text == edited && other.document.text == edited)
+                    foreignExact(1)
+                    assertSource("lease edited actual source", edited, first, second)
+
+                    ScreenReader.setActive(false)
+                    check(firstModel.isFoldingEnabled && !secondModel.isFoldingEnabled && otherModel.isFoldingEnabled) {
+                        "lease OFF did not restore each prior folding policy"
+                    }
+                    foreignExact(1)
+                    check(firstModel.isOffsetCollapsed(firstStart + 2)) {
+                        "lease OFF did not restore original foreign collapsed visibility"
+                    }
+                    val undo = UndoManager.getInstance(project)
+                    check(undo.isUndoAvailable(primary)) { "lease edited project command not undoable" }
+                    undo.undo(primary)
+                    check(doc.text == source && second.document.text == source && other.document.text == source)
+                    foreignExact(0)
+                    checkpoint("lease prior policy and edited undo restored", "primary=true secondary=false bundled=true foreignIdentity=true")
+
+                    ScreenReader.setActive(true)
+                    assertSource("lease repeated ON actual source", source, first, second)
+                    // Actual production attachment while screen reader is active; then
+                    // exercise the release path while its native editor is still alive.
+                    val extra = provider.createEditor(project, fixture.file) as MarkFlowOwnedNativeFileEditor
+                    directEditors += provider to extra
+                    val extraModel = extra.editor.foldingModel as FoldingModelEx
+                    check(!extraModel.isFoldingEnabled)
+                    assertSource("lease initial ON actual source", source, extra.editor)
+                    check(NativeMarkFlowProductionLifecycle.releaseOwned(extra.editor))
+                    check(extraModel.isFoldingEnabled) { "initial ON released owner did not restore default prior mode" }
+                    provider.disposeEditor(extra)
+                    directEditors.removeAll { it.second === extra }
+
+                    check(NativeMarkFlowProductionLifecycle.releaseOwned(first))
+                    check(firstModel.isFoldingEnabled && !secondModel.isFoldingEnabled && otherModel.isFoldingEnabled) {
+                        "releasing first ON owner did not restore its prior mode independently"
+                    }
+                    foreignExact(0)
+                    check(NativeMarkFlowProductionLifecycle.releaseOwned(second))
+                    check(!secondModel.isFoldingEnabled && otherModel.isFoldingEnabled) {
+                        "releasing initially disabled ON owner did not preserve prior policy"
+                    }
+                    foreignExact(0)
+                    checkpoint("lease independent ON disposal restored", "primary=true secondary=false bundled=true priorDefault=true")
+                }
+            } finally {
+                onEdt { ScreenReader.setActive(false) }
+                closeFile(fixture.file)
+                val entry = directEditors.single { it.second === secondary }
+                onEdt { entry.first.disposeEditor(secondary) }
+                directEditors.remove(entry)
+            }
+            return "foldingLeaseSourceSafety=true foldingLeaseBundledControl=true foldingLeasePriorStateRestored=true"
         }
 
         private fun observeScreenReaderTransitions(initiallyActive: Boolean): String {
@@ -879,6 +1126,8 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                         "$stage owner=$index: unexpected models heading=${ordinary.headingModels} " +
                             "table=${table.tableModels} derived=${derived.derivedFragments}"
                     }
+                    val foldingEnabled = (owned.editor.foldingModel as FoldingModelEx).isFoldingEnabled
+                    val sourceStatus = if (active) accessibleSourceStatus(owned.editor, source) else null
                     ScreenReaderObservation(
                         owned.editor.caretModel.offset,
                         ordinary.collapsedFolds, ordinary.headingInlays, ordinary.headingFullyConcealed,
@@ -886,12 +1135,13 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                         derived.pendingRequests, derived.decodedArtifacts, derived.ownedInlays,
                         derived.ownedFolds, derived.collapsedFolds, derived.ownedErrorInlays,
                         derived.renderRequests, derived.staleResultsRejected, derived.rendererFailures,
+                        foldingEnabled, sourceStatus,
                     )
                 }
             }
 
             fun rich(values: List<ScreenReaderObservation>) = values.all {
-                it.ordinaryCollapsed > 0 && it.headingConcealed > 0 && it.tableInlays == 1 &&
+                it.foldingEnabled && it.ordinaryCollapsed > 0 && it.headingConcealed > 0 && it.tableInlays == 1 &&
                     it.tableFolds > 0 && it.pending == 0 && if (expectJcef) {
                         it.decoded == 2 && it.derivedInlays == 2 && it.derivedFolds == 2 &&
                             it.derivedCollapsed == 2
@@ -902,7 +1152,8 @@ internal object OwnedNativeFileEditorRuntimeProbe {
             }
 
             fun fallback(values: List<ScreenReaderObservation>) = values.all {
-                it.ordinaryCollapsed == 0 && it.headingInlays == 0 && it.headingConcealed == 0 &&
+                !it.foldingEnabled && it.sourceStatus?.safe == true &&
+                    it.ordinaryCollapsed == 0 && it.headingInlays == 0 && it.headingConcealed == 0 &&
                     it.tableInlays == 0 && it.tableFolds == 0 && it.pending == 0 && it.decoded == 0 &&
                     it.derivedInlays == 0 && it.derivedFolds == 0 && it.derivedCollapsed == 0 && it.errorInlays == 0
             }
@@ -2398,6 +2649,18 @@ A *rich* paragraph.
         val detail: String? = null,
     )
 
+    private data class AccessibleSourceStatus(
+        val accessibleCharCount: Int,
+        val textExact: Boolean,
+        val noCollapsedOffsets: Boolean,
+        val visualLineMapping: Boolean,
+        val characterBoundsVisible: Boolean,
+        val caretSelectionExact: Boolean,
+    ) {
+        val safe: Boolean
+            get() = textExact && noCollapsedOffsets && visualLineMapping && characterBoundsVisible && caretSelectionExact
+    }
+
     private data class ScreenReaderObservation(
         val caret: Int,
         val ordinaryCollapsed: Int,
@@ -2414,6 +2677,8 @@ A *rich* paragraph.
         val requests: Long,
         val staleRejected: Long,
         val rendererFailures: Long,
+        val foldingEnabled: Boolean,
+        val sourceStatus: AccessibleSourceStatus?,
     )
 
     private data class Fixture(

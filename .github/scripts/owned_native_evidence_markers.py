@@ -33,6 +33,7 @@ MARKERS = {
         'twoOwnedEditors=true', 'sameDocument=true', 'ordinaryHeadingFoldControl=true',
         'idleOnFallback=true', 'idleOffRich=true', 'idleSourceStampCaretStable=true',
         'keyboardSelectionEditUndo=true', 'screenReaderStateRestored=true', 'ownersReleased=true',
+        'foldingLeaseSourceSafety=true', 'foldingLeaseBundledControl=true', 'foldingLeasePriorStateRestored=true',
     ),
 }
 
