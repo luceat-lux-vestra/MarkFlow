@@ -21,6 +21,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          fetch-depth: 3
           persist-credentials: false
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
         with:
@@ -34,9 +35,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
-          [[ "$(git show -s --format=%P HEAD)" == 7d62767ebbab04aa9b884881cd3f4779066f6bd7 ]]
-          test "$(python3 .github/scripts/runtime-package.py platform)" = 2026.3
+          fail() { printf '::error::Research 736 ancestry preflight: %s\n' "$1" >&2; exit 1; }
+          base=7d62767ebbab04aa9b884881cd3f4779066f6bd7
+          predecessor=e01a1bdeac2346ae1677e234eeb40cd4149b4f80
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]] || fail 'source SHA mismatch'
+          [[ "$(git show -s --format=%P HEAD)" == "$predecessor" ]] || fail 'research retry parent mismatch'
+          [[ "$(git show -s --format=%P "$predecessor")" == "$base" ]] || fail 'original exact main parent mismatch'
+          [[ "$(git diff --name-only "$predecessor" HEAD)" == .github/workflows/research-736-accessibility-baseline.yml ]] || fail 'retry changed non-workflow bytes'
+          expected=$'.github/workflows/research-736-accessibility-baseline.yml\nsrc/main/kotlin/com/algorist/markflow/editor/native/OwnedNativeFileEditorRuntimeProbe.kt'
+          [[ "$(git diff --name-only "$base" HEAD)" == "$expected" ]] || fail 'research scope mismatch'
+          test "$(python3 .github/scripts/runtime-package.py platform)" = 2026.3 || fail 'platform mismatch'
+          printf 'Research 736 exact source/parent/main/scope: PASS\n'
           ./gradlew buildPlugin
           python3 .github/scripts/runtime-package.py produce --source "$GITHUB_SHA" --platform 2026.3
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
