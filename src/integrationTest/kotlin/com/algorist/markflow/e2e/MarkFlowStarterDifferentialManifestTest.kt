@@ -368,6 +368,60 @@ class MarkFlowStarterDifferentialManifestTest {
 
     @Test
     fun boundedManifestCasesCaptureActualReferenceAndNative() {
+        val requested = System.getProperty("markflow.differential.caseIds")
+        // Isolated evidence branch only. The primary arm runs the unchanged
+        // default manifest selection (13, including the 3 review-only cases).
+        // Each predeclared comparator owns a fresh Starter IDE and project.
+        if (System.getenv("GITHUB_REF_NAME") != "diagnostic/750-starter-reference-ab-v1") {
+            captureManifestCases(requested)
+            return
+        }
+        require(requested == null)
+        require(System.getProperty("markflow.differential.contract") == "capture")
+        require(System.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch")
+        require(System.getProperty("markflow.differential.sourceOwnershipDiagnostic") != "true" &&
+            System.getProperty("markflow.differential.sourceRangeCaptureDiagnostic") != "true")
+        check(reference750ProofNegativeControls()) { "#750 diagnostic oracle negative controls failed" }
+        val output = Path.of("").toAbsolutePath().normalize()
+            .resolve("build/e2e-evidence/derived-content/differential-manifest")
+        Files.createDirectories(output)
+        val ledger = output.resolve("reference-750-outcomes.txt")
+        Files.writeString(ledger,
+            "schema=markflow-reference-750-diagnostic/v1\nmode=EVIDENCE_ONLY_NOT_ACCEPTANCE\n" +
+                "A=normal default 13 native cases then first reference\n" +
+                "B=fresh minimal-only IDE/project (one native case, not zero preconditioning)\n" +
+                "C=fresh class-to-state IDE/project (separate reuse discriminator)\n",
+            StandardCharsets.UTF_8, java.nio.file.StandardOpenOption.CREATE_NEW)
+        val failures = mutableListOf<Throwable>()
+        for ((arm, ids) in listOf(
+            "A-after-native-13" to null,
+            "B-fresh-minimal" to "mermaid-flowchart-minimal",
+            "C-reused-class-state" to "mermaid-class,mermaid-state",
+        )) {
+            Files.writeString(ledger, "arm=$arm stage=STARTED\n", StandardCharsets.UTF_8,
+                java.nio.file.StandardOpenOption.APPEND)
+            val result = runCatching { captureManifestCases(ids, arm) }
+            val cause = result.exceptionOrNull()
+            Files.writeString(ledger,
+                "arm=$arm stage=TERMINAL outcome=" + (if (cause == null) "PASS" else "FAIL") + "\n" +
+                    "arm=$arm failure=" + (cause?.toString() ?: "NONE") + "\n",
+                StandardCharsets.UTF_8, java.nio.file.StandardOpenOption.APPEND)
+            if (cause != null) {
+                failures.add(cause)
+                // Do not start another IDE after an explicit interrupt/cancellation
+                // or fatal JVM failure. Prior durable outcomes remain separate.
+                if (cause is InterruptedException || cause is java.util.concurrent.CancellationException ||
+                    cause is VirtualMachineError || cause is ThreadDeath) throw cause
+            }
+        }
+        // A comparator does not substitute for an unsuccessful primary arm.
+        failures.firstOrNull()?.let { first ->
+            failures.drop(1).filter { it !== first }.forEach(first::addSuppressed)
+            throw first
+        }
+    }
+
+    private fun captureManifestCases(explicitCaseIds: String?, diagnosticArm: String? = null) {
         val root = Path.of("").toAbsolutePath().normalize()
         val manifest = Files.readAllBytes(root.resolve("fixtures/differential-acceptance/corpus.tsv"))
         val inventory = inventory(root, String(manifest, StandardCharsets.UTF_8))
@@ -418,7 +472,6 @@ class MarkFlowStarterDifferentialManifestTest {
             ",md-setext-headings,md-unordered-list,mermaid-sequence" +
             ",mermaid-class,mermaid-state,mermaid-flowchart-large--block-01" +
             ",mermaid-flowchart-large--block-02"
-        val explicitCaseIds = System.getProperty("markflow.differential.caseIds")
         val selectedIds = if (contract == "acceptance" || contract == "controlled-capture") {
             check(explicitCaseIds == null) {
                 "Full #353 acceptance cannot be reduced with differentialCaseIds"
@@ -498,6 +551,13 @@ class MarkFlowStarterDifferentialManifestTest {
             reviewCases.none { it.id in indexed })
         val selected = reviewCases +
             selectedIds.map { requireNotNull(indexed[it]) { "Unknown case: " + it } }
+        if (diagnosticArm == "A-after-native-13") {
+            check(explicitCaseIds == null && reviewCases.size == 3 && selected.size == 13 &&
+                selected.filter { it.comparable }.sortedBy { if (it.id.startsWith("mermaid-")) 0 else 1 }
+                    .first().id == "mermaid-flowchart-minimal") {
+                "#750 primary selection no longer matches the failed default manifest"
+            }
+        }
         // Full WYSIWYG audit preparation: every supported, Preview-comparable
         // Markdown case gets a deterministic display anchor derived from the
         // reviewed markdown-anchors.tsv inventory. A reference definition has
@@ -579,13 +639,23 @@ class MarkFlowStarterDifferentialManifestTest {
         val plugin = Path.of(requireNotNull(System.getProperty("path.to.build.plugin")))
         val version = requireNotNull(System.getProperty("markflow.test.platformVersion"))
         check(version == "2026.3")
-        val output = root.resolve("build/e2e-evidence/derived-content/differential-manifest")
+        val outputRoot = root.resolve("build/e2e-evidence/derived-content/differential-manifest")
+        // Preserve A's normal summary at the root. Independent comparator
+        // artifacts never overwrite A's source, progress or failed captures.
+        val output = if (diagnosticArm != null && diagnosticArm != "A-after-native-13")
+            outputRoot.resolve(diagnosticArm) else outputRoot
+        if (diagnosticArm != null) {
+            check(!Files.exists(output.resolve("summary.json"))) { "Stale diagnostic arm output" }
+        }
         Files.createDirectories(output)
         val progressFile = System.getenv("MARKFLOW_DIFFERENTIAL_PROGRESS_FILE")
             ?.takeIf { it.isNotBlank() }
             ?.let { raw ->
                 val candidate = Path.of(raw)
                 if (candidate.isAbsolute) candidate.normalize() else root.resolve(candidate).normalize()
+            }?.let { original ->
+                if (diagnosticArm != null && diagnosticArm != "A-after-native-13")
+                    output.resolve("manifest-progress.tsv") else original
             }
         // Keep the first three TSV columns stable for the existing watchdog.
         // The fourth is the selected-corpus ordinal, so a live PR log can show
@@ -610,6 +680,7 @@ class MarkFlowStarterDifferentialManifestTest {
         val sandbox = Files.createTempDirectory("markflow-353-manifest-")
         val project = sandbox.resolve("project")
         var failure: Throwable? = null
+        val reference750DiagnosticFailures = mutableListOf<Throwable>()
         // Fatal per-case driver failures are deferred until the IDE has closed cleanly.
         // Throwing them from inside useDriverAndCloseIde makes Starter start expensive
         // failure diagnostics against an already-degraded IDE before evidence is staged.
@@ -655,6 +726,12 @@ class MarkFlowStarterDifferentialManifestTest {
                 Files.deleteIfExists(dest.resolve("reference-first-paint-dom.txt"))
                 Files.deleteIfExists(dest.resolve("reference-first-paint-dom-before-recovery.txt"))
                 Files.write(dest.resolve("source.md"), entry.bytes)
+                if (diagnosticArm != null && entry.id in setOf(
+                        "mermaid-flowchart-minimal", "mermaid-class", "mermaid-state")) {
+                    Files.writeString(dest.resolve("reference-750-original-wait-ledger.txt"),
+                        "arm=$diagnosticArm\ncase_id=${entry.id}\nORIGINAL_WAIT_NOT_REACHED\n",
+                        StandardCharsets.UTF_8, java.nio.file.StandardOpenOption.CREATE_NEW)
+                }
                 Files.writeString(dest.resolve("identity.txt"),
                     "case_id=" + entry.id + "\nmanifest_id=" + entry.parent +
                     "\nclassification=" + entry.classification +
@@ -672,7 +749,8 @@ class MarkFlowStarterDifferentialManifestTest {
             prepareMarkdownFixtureProject(project)
             heartbeat("starter-launch")
             val context = Starter.newContext(
-                testName = when (contract) {
+                testName = if (diagnosticArm != null && diagnosticArm != "A-after-native-13")
+                    "markflow-reference-750-" + diagnosticArm else when (contract) {
                     "acceptance" -> "markflow-353-full-manifest-real-pairs"
                     "controlled-capture" -> "markflow-353-full-controlled-manifest"
                     else -> "markflow-353-bounded-manifest-real-pairs"
@@ -2278,6 +2356,105 @@ class MarkFlowStarterDifferentialManifestTest {
                                 var referencePaintPngNanos = 0L
                                 var referencePaintBlankPngNanos = 0L
                                 var referencePaintPredicateNanos = 0L
+                                val diagnosticCase = diagnosticArm != null && entry.id in setOf(
+                                    "mermaid-flowchart-minimal", "mermaid-class", "mermaid-state")
+                                var originalWaitOutcome = "NOT_REACHED"
+                                var firstOriginalMermaidResult: String? = null
+                                var lastOriginalMermaidResult: String? = null
+                                var originalPollCount = 0
+                                var originalWaitStartedNanos = 0L
+                                var originalWaitTerminalNanos = 0L
+                                fun reference750Diagnostic(phase: String, action: () -> Unit) {
+                                    if (!diagnosticCase) return
+                                    runCatching(action).exceptionOrNull()?.let { diagnosticFailure ->
+                                        if (diagnosticFailure is VirtualMachineError || diagnosticFailure is ThreadDeath ||
+                                            diagnosticFailure is InterruptedException ||
+                                            diagnosticFailure is java.util.concurrent.CancellationException) throw diagnosticFailure
+                                        reference750DiagnosticFailures.add(diagnosticFailure)
+                                        runCatching { Files.writeString(dest.resolve("reference-750-$phase-observation-error.txt"),
+                                            diagnosticFailure.toString() + "\n") }
+                                    }
+                                }
+                                fun persistOriginalWait(outcome: String, cause: Throwable? = null) {
+                                    if (!diagnosticCase) return
+                                    originalWaitOutcome = outcome
+                                    if (outcome != "STARTED") originalWaitTerminalNanos = System.nanoTime()
+                                    reference750Diagnostic("original-wait-$outcome") {
+                                        Files.writeString(dest.resolve("reference-750-original-wait-ledger.txt"),
+                                            "ORIGINAL_WAIT_$outcome\n" +
+                                                "reused=$reusedFromPreviousCase\noriginal_deadline_seconds=25\n" +
+                                                "poll_count=$originalPollCount\n" +
+                                                "wait_elapsed_ns=" + (if (originalWaitTerminalNanos > originalWaitStartedNanos)
+                                                    originalWaitTerminalNanos - originalWaitStartedNanos else 0) + "\n" +
+                                                "exception=" + (cause?.toString() ?: "NONE") + "\n",
+                                            StandardCharsets.UTF_8, java.nio.file.StandardOpenOption.APPEND)
+                                        if (outcome == "STARTED") {
+                                            // Existing authoritative native/document and browser
+                                            // observations only. No extra driver call before or
+                                            // inside the actual 25s Mermaid readiness wait.
+                                            Files.writeString(dest.resolve("reference-750-pre-wait.txt"),
+                                                "expected_stamp=$lastRefStamp\n" +
+                                                    "expected_source_sha256=" + sha(normalizedSource.toByteArray(StandardCharsets.UTF_8)) + "\n" +
+                                                    "panel_identity=$baselinePanelIdentity\ncef_identity=$baselineCefIdentity\n" +
+                                                    "pre_wait_dom=NOT_SAMPLED_TO_AVOID_PERTURBING_ORIGINAL_WAIT\n")
+                                        } else {
+                                            Files.writeString(dest.resolve("reference-750-original-first-result.txt"),
+                                                (firstOriginalMermaidResult ?: "NOT_OBSERVED") + "\n")
+                                            Files.writeString(dest.resolve("reference-750-original-last-result.txt"),
+                                                (lastOriginalMermaidResult ?: "NOT_OBSERVED") + "\n")
+                                        }
+                                    }
+                                }
+                                fun recordReference750(phase: String, original: String?) {
+                                    if (!diagnosticCase) return
+                                    val stem = "reference-750-" + phase
+                                    val started = System.nanoTime()
+                                    // Write the unchanged original oracle result first, before
+                                    // optional driver/DOM data so a lost browser cannot erase it.
+                                    Files.writeString(dest.resolve(stem + "-original.txt"),
+                                        "arm=$diagnosticArm\ncase_id=${entry.id}\nreused=$reusedFromPreviousCase\n" +
+                                            "phase=$phase\noriginal_result=" + (original ?: "NOT_OBSERVED") + "\n")
+                                    val expected = requireNotNull(lastRefStamp)
+                                    val host = driver.withContext(OnDispatcher.EDT) {
+                                        val actual = preview.sourceText(remoteRef)
+                                        val stamp = preview.sourceStamp(remoteRef)
+                                        val unsaved = preview.sourceUnsaved(remoteRef)
+                                        "source_matches=" + (actual == normalizedSource) + "\n" +
+                                            "source_stamp_matches=" + (stamp == expected) + "\n" +
+                                            "source_stamp=$stamp\nexpected_stamp=$expected\nunsaved=$unsaved\n" +
+                                            "expected_panel_identity=$baselinePanelIdentity\nexpected_cef_identity=$baselineCefIdentity\n" +
+                                            "source_sha256=" + sha(actual.toByteArray(StandardCharsets.UTF_8)) + "\n" +
+                                            "expected_source_sha256=" + sha(normalizedSource.toByteArray(StandardCharsets.UTF_8)) + "\n" +
+                                            preview.referenceBrowserIdentity(remoteRef)
+                                    }
+                                    Files.writeString(dest.resolve(stem + "-host.txt"), host)
+                                    val dom = driver.ui.jcef().callJs(reference750DomProbe())
+                                    Files.writeString(dest.resolve(stem + "-dom.txt"), dom + "\n")
+                                    val hostFields = reference750StrictFields(host)
+                                    val domFields = reference750StrictFields(dom)
+                                    val exact = hostFields != null && domFields != null &&
+                                        reference750ProofMatches(entry.id, hostFields, domFields)
+                                    Files.writeString(dest.resolve(stem + "-proof.txt"),
+                                        "source_owned_svg_proven=$exact\n" +
+                                            "diagnostic_elapsed_ns=" + (System.nanoTime() - started) + "\n")
+                                    reference?.let { bounds ->
+                                        check(ImageIO.write(robot.createScreenCapture(bounds), "png",
+                                            dest.resolve(stem + ".png").toFile()))
+                                    }
+                                    Files.writeString(dest.resolve(stem + "-lifecycle.txt"),
+                                        driver.withContext(OnDispatcher.EDT) { preview.previewLifecycleEvidence(remoteRef) })
+                                    if (phase == "after-original-pass") {
+                                        check(exact) { "#750 diagnostic lacks exact source-owned SVG: " + entry.id }
+                                    }
+                                }
+                                fun originalMermaidObservation(result: String): String {
+                                    if (diagnosticCase) {
+                                        if (originalPollCount == 0) firstOriginalMermaidResult = result
+                                        originalPollCount++
+                                        lastOriginalMermaidResult = result
+                                    }
+                                    return result
+                                }
                                 try {
                                     if (refIndex > 0) {
                                         if (!previousBytes.contentEquals(entry.bytes)) {
@@ -2320,6 +2497,10 @@ class MarkFlowStarterDifferentialManifestTest {
                                                 }
                                             )
                                             heartbeat("case-reference-swap-dom-ready", entry.id)
+                                            reference750Diagnostic("swap-fingerprint") {
+                                                Files.writeString(dest.resolve("reference-750-swap-fingerprint.txt"),
+                                                    "previous\n$previousDomFingerprint\nobserved\n$lastStableFingerprint\n")
+                                            }
                                             if (entry.id.startsWith("mermaid-")) {
                                                 val offset = normalizedSource.split('\n').take(entry.line)
                                                     .sumOf { it.length + 1 }
@@ -2355,6 +2536,10 @@ class MarkFlowStarterDifferentialManifestTest {
                                                         }
                                                     },
                                                 )
+                                                reference750Diagnostic("reload-fingerprint") {
+                                                    Files.writeString(dest.resolve("reference-750-reload-fingerprint.txt"),
+                                                        "observed\n$lastReloadFingerprint\n")
+                                                }
                                             }
                                         } else {
                                             val previousScrollY = if (entry.line != previousEntryLine &&
@@ -2484,48 +2669,63 @@ class MarkFlowStarterDifferentialManifestTest {
                                         )
                                     }
                                     if (entry.id.startsWith("mermaid-")) {
-                                        if (entry.id == "mermaid-flowchart-minimal" ||
-                                            entry.id == "mermaid-gantt"
-                                        ) {
-                                            val requiredLabel = if (entry.id == "mermaid-gantt") {
-                                                "MarkFlow Example Schedule"
+                                        persistOriginalWait("STARTED")
+                                        originalWaitStartedNanos = System.nanoTime()
+                                        try {
+                                            if (entry.id == "mermaid-flowchart-minimal" ||
+                                                entry.id == "mermaid-gantt"
+                                            ) {
+                                                val requiredLabel = if (entry.id == "mermaid-gantt") {
+                                                    "MarkFlow Example Schedule"
+                                                } else {
+                                                    "Rendered correctly?"
+                                                }
+                                                waitFor(
+                                                    message = "Bundled Preview Mermaid SVG rendered for: " + entry.id,
+                                                    timeout = 25.seconds,
+                                                    getter = {
+                                                        originalMermaidObservation(driver.ui.jcef().callJs(
+                                                            mermaidReferenceSvgProbe(requiredLabel)
+                                                        ))
+                                                    },
+                                                    checker = {
+                                                        it.startsWith(
+                                                            "schema=markflow-reference-mermaid-svg-dom-geometry/v1\n"
+                                                        )
+                                                    },
+                                                )
                                             } else {
-                                                "Rendered correctly?"
+                                                waitFor(
+                                                    message = "Bundled Preview Mermaid SVG rendered for: " + entry.id,
+                                                    timeout = 25.seconds,
+                                                    getter = {
+                                                        originalMermaidObservation(driver.ui.jcef().callJs(
+                                                            """
+                                                                (() => {
+                                                                  const svgs = Array.from(document.querySelectorAll('svg'));
+                                                                  const sized = svgs.filter(svg => {
+                                                                    const r = svg.getBoundingClientRect();
+                                                                    return r.width > 40 && r.height > 40;
+                                                                  });
+                                                                  return sized.length > 0 ? 'MERMAID_SVG_READY:' + sized.length : 'WAITING:' + svgs.length;
+                                                                })()
+                                                            """.trimIndent()
+                                                        ))
+                                                    },
+                                                    checker = { it.startsWith("MERMAID_SVG_READY:") },
+                                                )
                                             }
-                                            waitFor(
-                                                message = "Bundled Preview Mermaid SVG rendered for: " + entry.id,
-                                                timeout = 25.seconds,
-                                                getter = {
-                                                    driver.ui.jcef().callJs(
-                                                        mermaidReferenceSvgProbe(requiredLabel)
-                                                    )
-                                                },
-                                                checker = {
-                                                    it.startsWith(
-                                                        "schema=markflow-reference-mermaid-svg-dom-geometry/v1\n"
-                                                    )
-                                                },
-                                            )
-                                        } else {
-                                            waitFor(
-                                                message = "Bundled Preview Mermaid SVG rendered for: " + entry.id,
-                                                timeout = 25.seconds,
-                                                getter = {
-                                                    driver.ui.jcef().callJs(
-                                                        """
-                                                            (() => {
-                                                              const svgs = Array.from(document.querySelectorAll('svg'));
-                                                              const sized = svgs.filter(svg => {
-                                                                const r = svg.getBoundingClientRect();
-                                                                return r.width > 40 && r.height > 40;
-                                                              });
-                                                              return sized.length > 0 ? 'MERMAID_SVG_READY:' + sized.length : 'WAITING:' + svgs.length;
-                                                            })()
-                                                        """.trimIndent()
-                                                    )
-                                                },
-                                                checker = { it.startsWith("MERMAID_SVG_READY:") },
-                                            )
+                                        } catch (originalFailure: Throwable) {
+                                            // Record original outcome before any optional diagnostic
+                                            // driver calls, so late success or post-ready proof
+                                            // failure cannot reclassify the original result.
+                                            runCatching { persistOriginalWait("FAIL", originalFailure) }
+                                                .exceptionOrNull()?.let { if (it !== originalFailure) originalFailure.addSuppressed(it) }
+                                            throw originalFailure
+                                        }
+                                        persistOriginalWait("PASS")
+                                        reference750Diagnostic("after-original-pass") {
+                                            recordReference750("after-original-pass", lastOriginalMermaidResult)
                                         }
                                     }
                                     fun captureReferencePaint(): Boolean {
@@ -3161,6 +3361,26 @@ class MarkFlowStarterDifferentialManifestTest {
                                     states[entry.id] = "CAPTURED_UNVERIFIED"
                                     heartbeat("case-complete", entry.id)
                                 } catch (cause: Throwable) {
+                                    if (diagnosticCase) {
+                                        // A later reference-paint or evidence failure after the
+                                        // original wait passed is NOT a Mermaid wait failure.
+                                        // Never overwrite the prior durable original wait outcome.
+                                        runCatching {
+                                            Files.writeString(dest.resolve("reference-750-case-failure.txt"),
+                                                "original_wait_outcome=$originalWaitOutcome\ncase_failure=" +
+                                                    cause.javaClass.name + ": " + cause.message + "\n")
+                                            val phase = if (originalWaitOutcome == "FAIL")
+                                                "after-original-fail" else "after-other-failure"
+                                            recordReference750(phase, lastOriginalMermaidResult)
+                                        }.exceptionOrNull()?.let { observationFailure ->
+                                            if (observationFailure !== cause) {
+                                                reference750DiagnosticFailures.add(observationFailure)
+                                                cause.addSuppressed(observationFailure)
+                                            }
+                                            runCatching { Files.writeString(dest.resolve("reference-750-failure-observation-error.txt"),
+                                                observationFailure.toString() + "\n") }
+                                        }
+                                    }
                                     refFailure = cause
                                     heartbeat("case-failed", entry.id)
                                     Files.writeString(dest.resolve("failure.txt"),
@@ -3404,7 +3624,21 @@ class MarkFlowStarterDifferentialManifestTest {
                     "\"cases\":[\n" + records + "\n]}\n")
             sandbox.toFile().deleteRecursively()
         }
-        if (failure != null) throw failure
+        if (diagnosticArm != null) {
+            val incompleteCount = selected.count { states[it.id] != "CAPTURED_UNVERIFIED" }
+            val originalCapturePass = failure == null && incompleteCount == 0 && structuralFailures.isEmpty()
+            runCatching { Files.writeString(output.resolve("reference-750-arm-qualification.txt"),
+                "original_capture=" + (if (originalCapturePass) "PASS" else "FAIL") + "\n" +
+                    "incomplete_selected_cases=$incompleteCount\n" +
+                    "structural_capture_failures=" + structuralFailures.size + "\n" +
+                    "diagnostic_observation_errors=" + reference750DiagnosticFailures.size + "\n")
+            }.exceptionOrNull()?.let(reference750DiagnosticFailures::add)
+        }
+        failure?.let { originalFailure ->
+            reference750DiagnosticFailures.filter { it !== originalFailure && it !in originalFailure.suppressed }
+                .forEach(originalFailure::addSuppressed)
+            throw originalFailure
+        }
         val incomplete = selected.filter { states[it.id] != "CAPTURED_UNVERIFIED" }
         check(incomplete.isEmpty()) {
             "Stage E9 selected-case capture remains FAIL: " +
@@ -3418,6 +3652,11 @@ class MarkFlowStarterDifferentialManifestTest {
         check(captureFailures.isEmpty()) {
             "Stage D actual structural capture failures: " +
                 captureFailures.joinToString("; ")
+        }
+        // Additional proof can fail closed only after the ordinary capture
+        // gates; its error cannot replace an actual structural/capture failure.
+        reference750DiagnosticFailures.firstOrNull()?.let { diagnosticFailure ->
+            throw IllegalStateException("#750 read-only diagnostic evidence incomplete", diagnosticFailure)
         }
         if (contract == "acceptance") {
             check(structuralFailures.isEmpty() &&
@@ -4682,6 +4921,142 @@ class MarkFlowStarterDifferentialManifestTest {
         """.trimIndent()
     }
 
+
+    /** Research-only read-only DOM observation; no click, scroll, reload or JS mutation. */
+    private fun reference750DomProbe(): String = """
+        (() => {
+          const excluded = 'style,script,defs,metadata,title,desc,symbol,clipPath,mask,pattern,marker';
+          function rendered(element) {
+            if (!element || !element.isConnected || element.closest(excluded)) return false;
+            for (let current = element; current; current = current.parentElement) {
+              const css = getComputedStyle(current);
+              if (css.display === 'none' || css.visibility === 'hidden' ||
+                  css.visibility === 'collapse' || Number(css.opacity) === 0) return false;
+            }
+            const r = element.getBoundingClientRect();
+            return Number.isFinite(r.width) && Number.isFinite(r.height) && r.width > 0 && r.height > 0;
+          }
+          function visibleLabels(element) {
+            const labels = new Set();
+            if (!rendered(element)) return [];
+            const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+            for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+              if (!rendered(node.parentElement)) continue;
+              const value = (node.nodeValue || '').trim().replace(/\s+/g, ' ');
+              if (value && value.length <= 256) labels.add(value);
+            }
+            return Array.from(labels);
+          }
+          const svgs = Array.from(document.querySelectorAll('svg'));
+          const sized = svgs.filter(svg => {
+            const r = svg.getBoundingClientRect();
+            return rendered(svg) && r.width > 40 && r.height > 40;
+          });
+          const labels = sized.map(svg => Array.from(new Set(
+            Array.from(svg.querySelectorAll('text,foreignObject,foreignobject')).flatMap(visibleLabels))));
+          const hasLabels = required => labels.some(values => required.every(value => values.includes(value)));
+          const headings = Array.from(document.querySelectorAll('h1')).filter(rendered);
+          // These are observations only, not a claim of extension readiness.
+          // Mermaid may replace a source container with SVG; report what exists.
+          const sourceHosts = Array.from(document.querySelectorAll('[md-src-pos]')).slice(0, 50);
+          const diagramHosts = Array.from(document.querySelectorAll(
+            'pre,code,[class*=mermaid],[id*=mermaid],[data-mermaid],[data-diagram]')).slice(0, 30);
+          const describe = element => ({tag: element.tagName, source:element.getAttribute('md-src-pos'),
+            class:String(element.getAttribute('class')||'').slice(0,120), visible:rendered(element),
+            text:visibleLabels(element).slice(0,25)});
+          return [
+            'schema=markflow-reference-750-dom/v1',
+            'document_ready_state=' + document.readyState,
+            'heading_count=' + headings.length,
+            'heading=' + (headings.length === 1 ? visibleLabels(headings[0]).join(' ') : 'NOT_UNIQUE'),
+            'heading_source_pos=' + (headings.length === 1 ? headings[0].getAttribute('md-src-pos') : 'NONE'),
+            'svg_count=' + svgs.length,
+            'sized_svg_count=' + sized.length,
+            'svg_labels=' + JSON.stringify(labels),
+            'minimal_labels_exact=' + hasLabels(['Rendered correctly?','Mermaid is working']),
+            'class_labels_exact=' + hasLabels(['MarkFlowEditor','WebviewBridge','MarkdownParser']),
+            'state_labels_exact=' + hasLabels(['Booting','Ready','Editing','Syncing','Disposed']),
+            'svg_bounds=' + JSON.stringify(sized.map(svg => {
+              const r = svg.getBoundingClientRect(); return [r.width,r.height];
+            })),
+            'source_hosts=' + JSON.stringify(sourceHosts.map(describe)),
+            'diagram_hosts=' + JSON.stringify(diagramHosts.map(describe)),
+            'mermaid_global_type=' + typeof window.mermaid,
+            'script_src_count=' + document.querySelectorAll('script[src]').length
+          ].join('\n');
+        })()
+    """.trimIndent()
+
+    private fun reference750StrictFields(raw: String): Map<String, String>? {
+        val fields = mutableMapOf<String, String>()
+        for (line in raw.lineSequence().filter { it.isNotEmpty() }) {
+            val split = line.indexOf('=')
+            if (split <= 0 || fields.put(line.substring(0, split), line.substring(split + 1)) != null) return null
+        }
+        return fields
+    }
+
+    private fun reference750ProofMatches(
+        id: String, host: Map<String, String>, dom: Map<String, String>,
+    ): Boolean {
+        val (heading, proof) = when (id) {
+            "mermaid-flowchart-minimal" -> "Mermaid Minimal Example" to "minimal_labels_exact"
+            "mermaid-class" -> "Mermaid Class Diagram Example" to "class_labels_exact"
+            "mermaid-state" -> "Mermaid State Diagram Example" to "state_labels_exact"
+            else -> return false
+        }
+        val digest = host["source_sha256"] ?: return false
+        return host["source_matches"] == "true" && host["source_stamp_matches"] == "true" &&
+            host["unsaved"] == "false" && digest.matches(Regex("[0-9a-f]{64}")) &&
+            digest == host["expected_source_sha256"] &&
+            host["source_stamp"] != null && host["source_stamp"] == host["expected_stamp"] &&
+            host["schema"] == "markflow-bundled-preview-active-browser/v1" &&
+            host["native_browser_created"] == "true" && host["panel_showing"] == "true" &&
+            host["cef_browser_closing"] == "false" && host["cef_browser_closed"] == "false" &&
+            host["jbcef_disposed"] == "false" &&
+            host["panel_identity"]?.toIntOrNull() != null && host["cef_identity"]?.toIntOrNull() != null &&
+            host["panel_identity"] == host["expected_panel_identity"] &&
+            host["cef_identity"] == host["expected_cef_identity"] &&
+            dom["schema"] == "markflow-reference-750-dom/v1" && dom["document_ready_state"] == "complete" &&
+            dom["heading_count"] == "1" && dom["heading"] == heading && dom["sized_svg_count"] == "1" &&
+            dom[proof] == "true"
+    }
+
+    private fun reference750ProofNegativeControls(): Boolean {
+        val digest = "a".repeat(64)
+        val goodHost = mapOf("source_matches" to "true", "source_stamp_matches" to "true",
+            "unsaved" to "false", "source_sha256" to digest, "expected_source_sha256" to digest,
+            "source_stamp" to "10", "expected_stamp" to "10", "cef_browser_closed" to "false",
+            "schema" to "markflow-bundled-preview-active-browser/v1", "native_browser_created" to "true",
+            "panel_showing" to "true", "cef_browser_closing" to "false", "jbcef_disposed" to "false",
+            "panel_identity" to "123", "cef_identity" to "456", "expected_panel_identity" to "123",
+            "expected_cef_identity" to "456")
+        val goodDom = mapOf("schema" to "markflow-reference-750-dom/v1", "document_ready_state" to "complete",
+            "heading_count" to "1", "heading" to "Mermaid Minimal Example", "sized_svg_count" to "1",
+            "minimal_labels_exact" to "true")
+        return reference750StrictFields("one=1\ntwo=2\n") == mapOf("one" to "1", "two" to "2") &&
+            reference750StrictFields("one=1\none=2\n") == null &&
+            reference750StrictFields("not_a_field") == null &&
+            reference750ProofMatches("mermaid-flowchart-minimal", goodHost, goodDom) &&
+            !reference750ProofMatches("mermaid-flowchart-minimal", goodHost + ("source_matches" to "false"), goodDom) &&
+            !reference750ProofMatches("mermaid-flowchart-minimal", goodHost + ("source_sha256" to "b".repeat(64)), goodDom) &&
+            !reference750ProofMatches("mermaid-flowchart-minimal", goodHost + ("source_stamp" to "11"), goodDom) &&
+            !reference750ProofMatches("mermaid-flowchart-minimal", goodHost + ("unsaved" to "true"), goodDom) &&
+            !reference750ProofMatches("mermaid-flowchart-minimal", goodHost + ("cef_browser_closed" to "true"), goodDom) &&
+            !reference750ProofMatches("mermaid-flowchart-minimal", goodHost + ("cef_identity" to "789"), goodDom) &&
+            !reference750ProofMatches("mermaid-flowchart-minimal", goodHost + ("native_browser_created" to "false"), goodDom) &&
+            !reference750ProofMatches("mermaid-flowchart-minimal", goodHost, goodDom + ("heading" to "Mermaid State Diagram Example")) &&
+            !reference750ProofMatches("mermaid-flowchart-minimal", goodHost, goodDom + ("heading_count" to "0")) &&
+            !reference750ProofMatches("mermaid-flowchart-minimal", goodHost, goodDom + ("sized_svg_count" to "0")) &&
+            !reference750ProofMatches("mermaid-flowchart-minimal", goodHost, goodDom + ("minimal_labels_exact" to "false")) &&
+            !reference750ProofMatches("mermaid-flowchart-minimal", goodHost, goodDom - "schema") &&
+            !reference750ProofMatches("mermaid-flowchart-minimal", goodHost, goodDom + ("document_ready_state" to "loading")) &&
+            reference750ProofMatches("mermaid-class", goodHost, goodDom + mapOf(
+                "heading" to "Mermaid Class Diagram Example", "class_labels_exact" to "true")) &&
+            reference750ProofMatches("mermaid-state", goodHost, goodDom + mapOf(
+                "heading" to "Mermaid State Diagram Example", "state_labels_exact" to "true")) &&
+            !reference750ProofMatches("mermaid-state", goodHost, goodDom)
+    }
 
     /**
      * Stage E16: actual screenshot-ink left edge for each source-identified
