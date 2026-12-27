@@ -365,16 +365,18 @@ class NativeDerivedPresentationControllerTest : BasePlatformTestCase() {
 
             if (!failPlanning) {
                 // Keep the injected layout failure persistent across two separate
-                // ordinary caret activities. Each bounded queued retry must stay
-                // source-only, roll back safely and leave future retry eligible.
-                assertEquals(1, layoutFailures)
+                // ordinary caret activities. Each settled activity allows one
+                // bounded geometry repair within its attempted ON acquisition,
+                // not another planner, renderer request or self-scheduled loop.
+                assertEquals(2, layoutFailures)
                 repeat(2) {
-                    val expectedFailures = layoutFailures + 1
+                    val expectedFailures = layoutFailures + 2
                     val offset = editor.caretModel.offset + 1
                     editor.caretModel.moveToOffset(offset)
                     awaitCleanupFixtureCondition { layoutFailures >= expectedFailures }
                     UIUtil.dispatchAllInvocationEvents()
-                    assertEquals("one retry per settled activity, not a self-scheduled loop", expectedFailures, layoutFailures)
+                    assertEquals("one bounded geometry repair per settled activity, not a self-scheduled loop",
+                        expectedFailures, layoutFailures)
                     assertTrue(ScreenReader.isActive())
                     assertTrue(enabled)
                     assertTrue(lease.restorationDeferred)

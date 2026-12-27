@@ -584,7 +584,9 @@ def validate_screen_reader_evidence():
                 rejected += 1
         require(not accepts(common + wrong_mode + initial, mode), 'wrong screen reader mode accepted')
         require(not accepts(markers + wrong_mode + initial, mode), 'contradictory screen reader mode accepted')
-        rejected += 2
+        require(not accepts(markers + initial + ('pendingNotApplicableNoJcef=false',), mode),
+                'false no-JCEF mode marker accepted alongside otherwise-complete evidence')
+        rejected += 3
     print(f'Owned screen reader evidence: both modes PASS plus {rejected} rejecting controls PASS')
     return common + initial, jcef, absent
 
@@ -654,6 +656,11 @@ def validate_marker_report_cli(table, literal, common, screen_reader):
             report['screenReaderCheckpoints'] = rows
             validate_report(report, expect_jcef)
             run(report, mode, should_pass=True)
+            broken = copy.deepcopy(report)
+            screen_case = next(row for row in broken['cases'] if row['id'] == 'screen-reader-transition-two-editors')
+            screen_case['detail'] += ' pendingNotApplicableNoJcef=false'
+            run(broken, mode, should_pass=False)
+            rejected += 1
             # Test actual checkpoint gate rather than only optimistic summary tokens.
             for name in SCOPED_SCREEN_READER_STAGES + (JCEF_LATE_STAGES if expect_jcef else ()):
                 for mutation in ('missing', 'duplicate', 'false'):

@@ -82,10 +82,10 @@ def validate_marker_case(case_id: str, detail: str, expect_jcef: bool) -> None:
         if len(initial) != 1 or any(token.startswith('initialFormerFoldSoftWrapComplete=') and
                                     token not in INITIAL_WRAP_MARKERS for token in tokens):
             raise ValueError('owned FileEditor immediate soft-wrap observation is missing/contradictory')
-        if any(token.replace('=true', '=false') in tokens for token in required | jcef
+        absent = {'pendingNotApplicableNoJcef=true'}
+        if any(token.replace('=true', '=false') in tokens for token in required | jcef | absent
                if token.endswith('=true')):
             raise ValueError('owned FileEditor contradictory screen reader marker')
-        absent = {'pendingNotApplicableNoJcef=true'}
         expected, unexpected = (jcef, absent) if expect_jcef else (absent, jcef)
         if not expected <= tokens or unexpected & tokens:
             raise ValueError(f'owned FileEditor screen reader pending observation mode mismatch: {case_id}')

@@ -1,6 +1,7 @@
 package com.algorist.markflow.editor.native
 
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.ex.EditorEx
 import com.intellij.openapi.editor.ex.FoldingModelEx
@@ -34,6 +35,10 @@ internal class OwnedScreenReaderFoldingLease(
 
     val reconciliationInProgress: Boolean
         get() = draining
+
+    /** A failed geometry invalidation remains owed until a maintained refresh succeeds. */
+    val geometryVerified: Boolean
+        get() = !geometryDirty
 
     fun reconcile(screenReaderActive: Boolean) {
         assertOwnerThread()
@@ -112,7 +117,7 @@ internal class OwnedScreenReaderFoldingLease(
         // disabled, and live region references track later offsets/state/invalidation.
         try {
             if (readEnabled()) restoreConflict = captureRestoreConflict()
-            applyEnabled(false)
+            applyEnabled(false, recoverDisabledRefresh = true)
         } catch (failure: Throwable) {
             val restoration = runCatching { restore() }.exceptionOrNull()
             // A successful rollback restores the prior flag, but does not satisfy
@@ -168,19 +173,38 @@ internal class OwnedScreenReaderFoldingLease(
         sourceVisibilityRequired = false
     }
 
-    private fun applyEnabled(enabled: Boolean) {
+    private fun applyEnabled(enabled: Boolean, recoverDisabledRefresh: Boolean = false) {
         if (readEnabled() != enabled) {
             geometryDirty = true
             writeEnabled(enabled)
         }
         // A failed invalidate remains owed even if the flag was already written.
         if (geometryDirty) {
-            refreshGeometry()
+            try {
+                refreshGeometry()
+            } catch (failure: Throwable) {
+                // Only a recoverable failure in actual disabled ON geometry may
+                // receive one repair attempt. Never retry mode writes, foreign
+                // capture, restoration, terminal close or critical flow.
+                if (!recoverDisabledRefresh || enabled || closing || requestedMode == false ||
+                    !failure.isRecoverableNativeAccessibilityLayoutFailure()
+                ) throw failure
+                val retry = runCatching {
+                    if (readEnabled()) throw failure
+                    refreshGeometry()
+                    if (readEnabled()) throw failure
+                }.exceptionOrNull()
+                if (retry != null) throw combineNativePresentationFailures(failure, retry)
+                // The maintained operation completed in the actual raw mode.
+                LOG.warn("MarkFlow accessibility ON geometry recovered with one bounded refresh", failure)
+            }
             geometryDirty = false
         }
     }
 
     companion object {
+        private val LOG = Logger.getInstance(OwnedScreenReaderFoldingLease::class.java)
+
         /** Only the production owned-editor attachment calls this adapter. */
         fun forOwnedEditor(editor: Editor): OwnedScreenReaderFoldingLease? {
             val nativeEditor = editor as? EditorEx ?: return null

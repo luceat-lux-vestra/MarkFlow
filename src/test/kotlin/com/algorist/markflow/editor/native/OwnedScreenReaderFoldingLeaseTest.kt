@@ -120,7 +120,8 @@ class OwnedScreenReaderFoldingLeaseTest {
         assertTrue(m.enabled)
         assertFalse(m.lease.sourceVisibilityRequired)
         assertTrue("failed ON acquisition must remain eligible for settled activity retry", m.lease.restorationDeferred)
-        assertEquals(listOf("write:false", "refresh:false", "write:true", "refresh:true"), m.effects)
+        assertTrue(m.lease.geometryVerified)
+        assertEquals(listOf("write:false", "refresh:false", "refresh:false", "write:true", "refresh:true"), m.effects)
         m.onRefresh = {}
         m.lease.reconcile(true)
         assertFalse(m.enabled)
@@ -128,6 +129,52 @@ class OwnedScreenReaderFoldingLeaseTest {
         assertFalse(m.lease.restorationDeferred)
         m.lease.close()
         assertTrue(m.enabled)
+    }
+
+    @Test
+    fun transientDisabledGeometryFailureRepairsOnceWithoutRestoringPriorMode() {
+        val m = Model(true)
+        val first = IllegalStateException("one raw geometry failure")
+        var rawAttempts = 0
+        m.onRefresh = {
+            if (!m.enabled && ++rawAttempts == 1) throw first
+        }
+        m.lease.reconcile(true)
+        assertEquals(2, rawAttempts)
+        assertFalse(m.enabled)
+        assertTrue(m.lease.sourceVisibilityRequired)
+        assertTrue(m.lease.geometryVerified)
+        assertFalse(m.lease.restorationDeferred)
+        assertEquals(listOf("write:false", "refresh:false", "refresh:false"), m.effects)
+        m.lease.reconcile(false)
+        assertTrue(m.enabled)
+        assertFalse(m.lease.sourceVisibilityRequired)
+        assertEquals(listOf("write:false", "refresh:false", "refresh:false", "write:true", "refresh:true"), m.effects)
+    }
+
+    @Test
+    fun ordinaryModeWriteFailureDoesNotRetryDisabledGeometry() {
+        var enabled = true
+        val failure = IllegalStateException("mode write failed before mutation")
+        val effects = mutableListOf<String>()
+        val lease = OwnedScreenReaderFoldingLease(
+            readEnabled = { enabled },
+            writeEnabled = { value ->
+                effects += "write:$value"
+                if (!value) throw failure
+                enabled = value
+            },
+            refreshGeometry = { effects += "refresh:$enabled" },
+        )
+        val actual = runCatching { lease.reconcile(true) }.exceptionOrNull()
+        org.junit.Assert.assertSame(failure, actual)
+        assertTrue(enabled)
+        assertTrue(lease.geometryVerified)
+        assertFalse(lease.sourceVisibilityRequired)
+        assertTrue(lease.restorationDeferred)
+        // Only the verified prior geometry is refreshed: no second mode write
+        // and no raw geometry attempt after the ordinary mode-write failure.
+        assertEquals(listOf("write:false", "refresh:true"), effects)
     }
 
     @Test

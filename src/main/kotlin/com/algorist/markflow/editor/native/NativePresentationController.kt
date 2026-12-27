@@ -198,8 +198,12 @@ internal class NativePresentationController(
             return ProjectionApplyResult.DEGRADED_TO_SOURCE
         }
         if ((ScreenReader.isActive() || sourceCleanupPending) &&
-            !revokeAfterScreenReaderLeaseReconciliation(reportRecoverableLayout)
+            !revokeAfterScreenReaderLeaseReconciliation(reportRecoverableLayout, retainNavigationOnLeaseFailure = true)
         ) return ProjectionApplyResult.DEGRADED_TO_SOURCE
+        // Geometry-only failure before any replacement may retain exact link
+        // intent. From here, a new configuration/parser result is authoritative;
+        // invalidate even if capture/planning fails for the unchanged source.
+        hostResources?.invalidateNavigation()
         val modeBeforePlan = ScreenReader.isActive()
         val modeGenerationBeforePlan = deferredSourceModeGeneration
         val snapshot = ProjectionSnapshot.capture(editor.document, configGeneration())
@@ -222,6 +226,7 @@ internal class NativePresentationController(
             revokeAfterScreenReaderLeaseReconciliation(reportRecoverableLayout)
             return ProjectionApplyResult.DEGRADED_TO_SOURCE
         }
+        if (result == ProjectionApplyResult.APPLIED) hostResources?.publishAppliedNavigation(plan)
         if (result != ProjectionApplyResult.STALE_REJECTED && currentPlan != null) sourceRefreshDeferred = false
         return result
     }
@@ -230,7 +235,15 @@ internal class NativePresentationController(
      * Apply only if [plan] still belongs to the exact current source/config generation.
      * A stale result returns before touching any owned presentation.
      */
-    fun tryApply(plan: NativeProjectionPlan): ProjectionApplyResult = tryApply(plan, reportRecoverableLayout = null)
+    fun tryApply(plan: NativeProjectionPlan): ProjectionApplyResult {
+        val modeBeforeApply = ScreenReader.isActive()
+        val modeGenerationBeforeApply = deferredSourceModeGeneration
+        val result = tryApply(plan, reportRecoverableLayout = null)
+        if (result == ProjectionApplyResult.APPLIED &&
+            !sourceModeChangedSince(modeBeforeApply, modeGenerationBeforeApply)
+        ) hostResources?.publishAppliedNavigation(plan)
+        return result
+    }
 
     private fun tryApply(
         plan: NativeProjectionPlan,
@@ -238,9 +251,16 @@ internal class NativePresentationController(
     ): ProjectionApplyResult {
         requireAlive()
         ApplicationManager.getApplication().assertIsDispatchThread()
-        if (!matchesCurrentIdentity(plan.identity)) {
-            return ProjectionApplyResult.STALE_REJECTED
+        val current = try {
+            matchesCurrentIdentity(plan.identity)
+        } catch (failure: Throwable) {
+            hostResources?.invalidateNavigation()
+            throw failure
         }
+        if (!current) return ProjectionApplyResult.STALE_REJECTED
+        // Do not publish even a valid parser result until every owner succeeds
+        // and no newer source-mode generation has discarded it.
+        hostResources?.invalidateNavigation()
 
         // A previously interrupted source cleanup retains its precise ownership.
         // Never restore enabled folding or install a replacement plan until it succeeds.
@@ -267,7 +287,7 @@ internal class NativePresentationController(
                         reconcile = { screenReaderFoldingLease?.reconcile(ScreenReader.isActive()) },
                         revokeSource = { revokeForSource() },
                         revokeAfterSuccess = false,
-                        reportRecoverableLayout = reportRecoverableLayout,
+                        reportRecoverableLayout = sourceSafeLayoutReporter(reportRecoverableLayout),
                     )
                 ) return ProjectionApplyResult.DEGRADED_TO_SOURCE
             } finally {
@@ -283,7 +303,7 @@ internal class NativePresentationController(
             sourceFallbacks += 1
         }
         tablePresentation.applyPlan(plan)
-        hostResources?.applyPlan(plan)
+        hostResources?.applyPlan(plan, publishNavigation = false)
         derivedPresentation?.applyPlan(plan)
         rawHtmlPresentation?.applyPlan(plan)
         refreshesApplied += 1
@@ -408,7 +428,10 @@ internal class NativePresentationController(
                         val reportLayout: (IllegalStateException) -> Unit = {
                             LOG.warn("MarkFlow native accessibility layout refresh failed", it)
                         }
-                        if (ScreenReader.isActive() || revokeAfterScreenReaderLeaseReconciliation(reportLayout)) {
+                        if (ScreenReader.isActive() || revokeAfterScreenReaderLeaseReconciliation(
+                                reportLayout, retainNavigationOnLeaseFailure = true,
+                            )
+                        ) {
                             refreshNow(reportLayout)
                         }
                     } catch (failure: Throwable) {
@@ -429,6 +452,32 @@ internal class NativePresentationController(
 
     private fun sourceModeChangedSince(active: Boolean, generation: Long): Boolean =
         ScreenReader.isActive() != active || deferredSourceModeGeneration != generation
+
+    private fun sourceSafeLayoutReporter(
+        report: ((IllegalStateException) -> Unit)?,
+    ): ((IllegalStateException) -> Unit)? = report?.let { onRecovery ->
+        { failure ->
+            if (ScreenReader.isActive()) {
+                // The lease already attempted its verified prior-mode rollback,
+                // and the phase-specific helper has completed owner cleanup.
+                // A collapsed foreign region or unfinished geometry means actual
+                // raw source is not safely exposed; do not report it as fallback.
+                val visibility = runCatching {
+                    screenReaderFoldingLease?.geometryVerified != false &&
+                        editor.foldingModel.allFoldRegions.none {
+                            it.isValid && !it.isExpanded && it.startOffset < it.endOffset
+                        }
+                }
+                val visibilityFailure = visibility.exceptionOrNull()
+                if (visibilityFailure != null) throw combineNativePresentationFailures(failure, visibilityFailure)
+                if (visibility.getOrThrow() != true) {
+                    LOG.warn("MarkFlow accessibility ON is incomplete; safe source visibility could not be verified", failure)
+                    throw failure
+                }
+            }
+            onRecovery(failure)
+        }
+    }
 
     private fun deferNestedSourceMode() {
         sourceRefreshDeferred = true
@@ -457,6 +506,7 @@ internal class NativePresentationController(
 
     private fun revokeAfterScreenReaderLeaseReconciliation(
         reportRecoverableLayout: ((IllegalStateException) -> Unit)? = null,
+        retainNavigationOnLeaseFailure: Boolean = false,
     ): Boolean {
         sourceRefreshDeferred = true
         if (sourceOnlyTransitionInProgress) {
@@ -476,9 +526,9 @@ internal class NativePresentationController(
             if (!retryBeforeRestore) sourceCleanupPending = true
             if (!reconcileNativeAccessibilityLease(
                     reconcile = { screenReaderFoldingLease?.reconcile(startingMode) },
-                    revokeSource = { revokeForSource() },
+                    revokeSource = { revokeForSource(retainNavigationOnLeaseFailure) },
                     revokeAfterSuccess = !retryBeforeRestore,
-                    reportRecoverableLayout = reportRecoverableLayout,
+                    reportRecoverableLayout = sourceSafeLayoutReporter(reportRecoverableLayout),
                 )
             ) return false
             if (sourceModeChangedSince(startingMode, startingGeneration)) {
@@ -489,33 +539,41 @@ internal class NativePresentationController(
                     screenReaderFoldingLease?.reconcile(ScreenReader.isActive())
                 } else if (!reconcileNativeAccessibilityLease(
                         reconcile = { screenReaderFoldingLease?.reconcile(ScreenReader.isActive()) },
-                        revokeSource = { revokeForSource() },
+                        revokeSource = { revokeForSource(retainNavigationOnLeaseFailure) },
                         revokeAfterSuccess = false,
-                        reportRecoverableLayout = reportRecoverableLayout,
+                        reportRecoverableLayout = sourceSafeLayoutReporter(reportRecoverableLayout),
                     )
                 ) return false
             }
+            hostResources?.invalidateNavigation()
             return true
         } finally {
             sourceOnlyTransitionInProgress = false
         }
     }
 
-    private fun revokeForSource() {
+    private fun revokeForSource(retainValidatedNavigation: Boolean = false) {
         // Drop the authoritative plan and all asynchronous generations without
         // invoking the parser, configuration provider or replacement planners.
         sourceRefreshDeferred = true
         sourceCleanupPending = true
         currentPlan = null
         activityRefreshRequestGeneration += 1
-        completeNativePresentationDisposal(
-            { ordinaryPresentation.clearPresentation() },
-            { footnotePresentation.revokeForSource() },
-            { tablePresentation.revokeForSource() },
-            { hostResources?.revokeForSource() },
-            { derivedPresentation?.revokeForSource() },
-            { rawHtmlPresentation?.revokeForSource() },
-        )
+        if (!retainValidatedNavigation) hostResources?.invalidateNavigation()
+        try {
+            completeNativePresentationDisposal(
+                { ordinaryPresentation.clearPresentation() },
+                { footnotePresentation.revokeForSource() },
+                { tablePresentation.revokeForSource() },
+                { hostResources?.revokeForSource(retainValidatedNavigation) },
+                { derivedPresentation?.revokeForSource() },
+                { rawHtmlPresentation?.revokeForSource() },
+            )
+        } catch (failure: Throwable) {
+            // An owner cleanup failure is not a geometry-only recovery.
+            hostResources?.invalidateNavigation()
+            throw failure
+        }
         sourceCleanupPending = false
     }
 

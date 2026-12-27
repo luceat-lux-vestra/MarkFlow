@@ -31,6 +31,7 @@ import kotlin.math.roundToInt
 
 internal data class NativeHostResourcePresentationEvidence(
     val planIdentity: ProjectionSourceIdentity?,
+    val navigationIdentity: ProjectionSourceIdentity?,
     val localImages: Int,
     val externalLinks: Int,
     val pendingImageLoads: Int,
@@ -65,6 +66,7 @@ internal class NativeHostResourcePresentationController(
 ) : Disposable {
     private var currentPlanIdentity: ProjectionSourceIdentity? = null
     private var currentResources = emptyList<NativeHostResourceProjection>()
+    private var navigationSnapshot: NavigationSnapshot? = null
     private val decodedImages = LinkedHashMap<ResourceKey, NativeLocalImageArtifact>()
     private val ownedImages = LinkedHashMap<ResourceKey, OwnedImagePresentation>()
     private var disposed = false
@@ -87,7 +89,11 @@ internal class NativeHostResourcePresentationController(
         editor.addEditorMouseListener(mouseListener)
     }
 
-    fun revokeForSource() {
+    internal fun invalidateNavigation() {
+        navigationSnapshot = null
+    }
+
+    fun revokeForSource(retainValidatedNavigation: Boolean = false) {
         requireAlive()
         ApplicationManager.getApplication().assertIsDispatchThread()
         requestGeneration += 1
@@ -95,20 +101,47 @@ internal class NativeHostResourcePresentationController(
         currentPlanIdentity = null
         currentResources = emptyList()
         decodedImages.clear()
-        clearOwnedImages()
+        // Only a pre-planning lease failure may retain the previously validated
+        // link intent. It is independent of retired visual/image generations.
+        if (!retainValidatedNavigation) invalidateNavigation()
+        try {
+            clearOwnedImages()
+        } catch (failure: Throwable) {
+            invalidateNavigation()
+            throw failure
+        }
     }
 
-    fun applyPlan(plan: NativeProjectionPlan) {
+    fun applyPlan(plan: NativeProjectionPlan, publishNavigation: Boolean = true) {
         requireAlive()
         ApplicationManager.getApplication().assertIsDispatchThread()
         requestGeneration += 1
         pendingImageLoads = 0
+        // Replacement, including degraded or failed planning, invalidates old
+        // navigation authority; only successful parser-derived intents replace it.
+        navigationSnapshot = null
         clearOwnedImages()
         decodedImages.clear()
         currentPlanIdentity = plan.identity
         currentResources = NativeHostResourceProjectionPlanner.plan(plan)
         if (plan.status != ProjectionPlanStatus.READY || currentResources.isEmpty()) return
+        applyImages(plan)
+        if (publishNavigation) publishAppliedNavigation(plan)
+    }
 
+    /** Parent publication happens only after the complete, still-current plan succeeds. */
+    internal fun publishAppliedNavigation(plan: NativeProjectionPlan) {
+        requireAlive()
+        ApplicationManager.getApplication().assertIsDispatchThread()
+        invalidateNavigation()
+        if (plan.status != ProjectionPlanStatus.READY || currentPlanIdentity != plan.identity ||
+            !matchesCurrentIdentity(plan.identity)
+        ) return
+        val externalLinks = currentResources.filter { it.kind == NativeHostResourceKind.EXTERNAL_LINK }
+        if (externalLinks.isNotEmpty()) navigationSnapshot = NavigationSnapshot(plan.identity, externalLinks)
+    }
+
+    private fun applyImages(plan: NativeProjectionPlan) {
         val imageProjections = currentResources.filter { it.kind == NativeHostResourceKind.LOCAL_IMAGE }
         if (imageProjections.isEmpty()) return
         if (!runCatching(richPresentationEnabled).getOrDefault(false)) {
@@ -154,8 +187,9 @@ internal class NativeHostResourcePresentationController(
 
     fun evidenceSnapshot(): NativeHostResourcePresentationEvidence = NativeHostResourcePresentationEvidence(
         planIdentity = currentPlanIdentity,
+        navigationIdentity = navigationSnapshot?.identity,
         localImages = currentResources.count { it.kind == NativeHostResourceKind.LOCAL_IMAGE },
-        externalLinks = currentResources.count { it.kind == NativeHostResourceKind.EXTERNAL_LINK },
+        externalLinks = navigationSnapshot?.links?.size ?: 0,
         pendingImageLoads = pendingImageLoads,
         decodedImages = decodedImages.size,
         ownedImageInlays = ownedImages.values.count { it.inlay.isValid },
@@ -172,14 +206,14 @@ internal class NativeHostResourcePresentationController(
             navigationRejected += 1
             return false
         }
-        val identity = currentPlanIdentity
-        if (identity == null || !matchesCurrentIdentity(identity)) {
+        val navigation = navigationSnapshot
+        if (navigation == null || !matchesCurrentIdentity(navigation.identity)) {
+            navigationSnapshot = null
             navigationRejected += 1
             return false
         }
-        val projection = currentResources.firstOrNull { candidate ->
-            candidate.kind == NativeHostResourceKind.EXTERNAL_LINK &&
-                candidate.activationRange?.containsStrict(offset) == true
+        val projection = navigation.links.firstOrNull { candidate ->
+            candidate.activationRange?.containsStrict(offset) == true
         }
         if (projection == null) {
             navigationRejected += 1
@@ -299,6 +333,9 @@ internal class NativeHostResourcePresentationController(
         runCatching(richPresentationEnabled).getOrDefault(false) &&
             currentPlanIdentity == identity && matchesCurrentIdentity(identity)
 
+    // Host link/resource intents depend on parser-authoritative source, not
+    // rendering configuration. Compare the current source and stamp to the
+    // already validated plan; the parent checks current configuration on replacement.
     private fun matchesCurrentIdentity(identity: ProjectionSourceIdentity): Boolean =
         ProjectionSnapshot.capture(editor.document, identity.configGeneration).identity == identity
 
@@ -345,11 +382,17 @@ internal class NativeHostResourcePresentationController(
         decodedImages.clear()
         currentResources = emptyList()
         currentPlanIdentity = null
+        navigationSnapshot = null
         completeNativePresentationDisposal(
             { editor.removeEditorMouseListener(mouseListener) },
             { clearOwnedImages() },
         )
     }
+
+    private data class NavigationSnapshot(
+        val identity: ProjectionSourceIdentity,
+        val links: List<NativeHostResourceProjection>,
+    )
 
     private data class ResourceKey(
         val startOffset: Int,
