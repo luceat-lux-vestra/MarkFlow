@@ -792,6 +792,28 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                 // Research gate: first qualify source safety and ownership with plain
                 // source controls; only then exercise the unchanged strict derived case.
                 val leaseSafety = screenReaderFoldingLeaseSafetyEvidence()
+                val ownersBeforeGeometry = onEdt {
+                    MarkFlowOwnedNativeFileEditor.liveEditorCountForDiagnostics to
+                        MarkFlowOwnedNativeFileEditor.livePresentationOwnerCountForDiagnostics
+                }
+                try {
+                    screenReaderSoftWrapGeometryDiagnostic()
+                } catch (cancelled: com.intellij.openapi.progress.ProcessCanceledException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    // A failed geometry setup is separate from the late decode experiment.
+                    // Continue only when cleanup truly returned to the initial mode/owners.
+                    val ownerStateRestored = onEdt {
+                        !ScreenReader.isActive() &&
+                            (MarkFlowOwnedNativeFileEditor.liveEditorCountForDiagnostics to
+                                MarkFlowOwnedNativeFileEditor.livePresentationOwnerCountForDiagnostics) == ownersBeforeGeometry
+                    }
+                    if (!ownerStateRestored) throw failure
+                    screenReaderCheckpoints += ScreenReaderCheckpoint(
+                        "lease soft wrap diagnostic setup failed", false, emptyList(),
+                        "${failure.javaClass.simpleName}: ${failure.message.orEmpty().take(240)}",
+                    )
+                }
                 observeScreenReaderTransitions(initiallyActive) + " $leaseSafety"
             } finally {
                 // Also restore if owner construction or the pre-toggle discriminator fails.
@@ -917,6 +939,18 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                     val stampBefore = doc.modificationStamp
                     foreignExact(0)
 
+                    fun visualPair(editor: Editor): Pair<Int, Int> =
+                        editor.caretModel.primaryCaret.visualPosition.let { it.line to it.column }
+                    fun mappedPair(editor: Editor): Pair<Int, Int> =
+                        editor.offsetToVisualPosition(editor.caretModel.primaryCaret.offset).let { it.line to it.column }
+                    val cachedFolded = visualPair(first)
+                    val foldedMapping = mappedPair(first)
+                    val cachedBaselineExact = cachedFolded == foldedMapping && firstModel.isOffsetCollapsed(firstStart + 2)
+                    screenReaderCheckpoints += ScreenReaderCheckpoint(
+                        "lease cached caret geometry preflight", cachedBaselineExact, emptyList(),
+                        "before=$cachedFolded foldedMapping=$foldedMapping",
+                    )
+
                     // Existing accessible contexts observe the platform's synchronous
                     // text-change notification, separately from source readback. No
                     // notification is forged; actual assistive tech is not attached.
@@ -939,6 +973,15 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                     }
                     checkpoint("lease ON synchronous accessible notification observation",
                         "primary=${textEvents[0]} secondary=${textEvents[1]} bundled=${textEvents[2]}")
+                    // Read the cached caret BEFORE other accessible/offset readbacks can
+                    // provoke a layout refresh. Never move it to make the oracle pass.
+                    val cachedOn = visualPair(first)
+                    val mappedOn = mappedPair(first)
+                    val geometryExact = cachedBaselineExact && cachedOn == mappedOn && mappedOn.first > foldedMapping.first
+                    screenReaderCheckpoints += ScreenReaderCheckpoint(
+                        "lease cached caret visual geometry", geometryExact, emptyList(),
+                        "before=$cachedFolded foldedMapping=$foldedMapping actualON=$cachedOn expectedON=$mappedOn",
+                    )
                     check(!firstModel.isFoldingEnabled && !secondModel.isFoldingEnabled && otherModel.isFoldingEnabled) {
                         "lease must affect only the two owned views"
                     }
@@ -1037,6 +1080,118 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                 directEditors.remove(entry)
             }
             return "foldingLeaseSourceSafety=true foldingLeaseBundledControl=true foldingLeasePriorStateRestored=true"
+        }
+
+        /**
+         * Research-only direct cached visual position and actual soft-wrap discriminator.
+         * The separate research validator records a failed geometry observation even if
+         * the old logical/source contract still passes; it never changes the user's editor.
+         */
+        private fun screenReaderSoftWrapGeometryDiagnostic() {
+            check(!onEdt { ScreenReader.isActive() })
+            val longLine = "visible word ".repeat(110).trimEnd()
+            val source = listOf("plain top", "fold start", longLine, "fold end", longLine, "tail caret here")
+                .joinToString("\n", postfix = "\n")
+            val fixture = createFixture("screen-reader-soft-wrap-geometry.md", source)
+            var priorEditor: EditorEx? = null
+            var priorSoftWrap: Boolean? = null
+            val doc = fixture.document
+            try {
+                val owned = openFile(fixture.file).filterIsInstance<MarkFlowOwnedNativeFileEditor>().single()
+                val editor = owned.editor as EditorEx
+                priorEditor = editor
+                priorSoftWrap = onEdt { editor.settings.isUseSoftWraps }
+                fun pair(position: VisualPosition): Pair<Int, Int> = position.line to position.column
+                fun wraps(line: Int): Int =
+                    editor.offsetToVisualPosition(doc.getLineEndOffset(line) - 2).line -
+                        editor.offsetToVisualPosition(doc.getLineStartOffset(line)).line
+                onEdt {
+                    val manager = project.getService(FileEditorManager::class.java)
+                    manager.setSelectedEditor(fixture.file, MarkFlowOwnedNativeFileEditorProvider.EDITOR_TYPE_ID)
+                    check(manager.getSelectedEditor(fixture.file) === owned)
+                    editor.settings.isUseSoftWraps = true
+                    editor.reinitSettings()
+                }
+                val limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+                var wrapControl = onEdt { wraps(4) }
+                while (wrapControl <= 0 && System.nanoTime() < limit) {
+                    Thread.sleep(100)
+                    wrapControl = onEdt { wraps(4) }
+                }
+                screenReaderCheckpoints += ScreenReaderCheckpoint(
+                    "lease soft wrap preflight", wrapControl > 0, emptyList(),
+                    "visibleControlWrapLines=$wrapControl",
+                )
+                if (wrapControl <= 0) return
+                onEdt {
+                    val model = editor.foldingModel as FoldingModelEx
+                    val foldStart = doc.getLineStartOffset(1)
+                    val foldEnd = doc.getLineEndOffset(3)
+                    val offset = doc.getLineStartOffset(5) + 3
+                    editor.caretModel.moveToOffset(offset)
+                    editor.selectionModel.setSelection(offset, offset + 2)
+                    var witness: FoldRegion? = null
+                    model.runBatchFoldingOperationDoNotCollapseCaret {
+                        witness = model.addFoldRegion(foldStart, foldEnd, "foreign soft-wrap fold")
+                        witness?.isExpanded = false
+                    }
+                    val foreign = requireNotNull(witness)
+                    check(!foreign.isExpanded && model.isOffsetCollapsed(foldStart + 2))
+                    val before = pair(editor.caretModel.primaryCaret.visualPosition)
+                    val beforeMapped = pair(editor.offsetToVisualPosition(offset))
+                    val stamp = doc.modificationStamp
+                    val selection = editor.selectionModel.selectionStart to editor.selectionModel.selectionEnd
+                    check(before == beforeMapped) { "soft-wrap baseline cached caret mismatch before mode toggle" }
+
+                    ScreenReader.setActive(true)
+                    val cachedOn = pair(editor.caretModel.primaryCaret.visualPosition)
+                    val mappedOn = pair(editor.offsetToVisualPosition(offset))
+                    val hiddenWraps = wraps(2)
+                    val visibleWraps = wraps(4)
+                    val roundTripOffset = doc.getLineEndOffset(2) - 3
+                    val roundTrip = editor.visualPositionToOffset(editor.offsetToVisualPosition(roundTripOffset))
+                    val sourceStatus = accessibleSourceStatus(editor, source)
+                    val onSafe = cachedOn == mappedOn && mappedOn.first > beforeMapped.first &&
+                        hiddenWraps > 0 && visibleWraps > 0 && roundTrip == roundTripOffset &&
+                        sourceStatus.safe && !model.isFoldingEnabled && editor.caretModel.offset == offset &&
+                        (editor.selectionModel.selectionStart to editor.selectionModel.selectionEnd) == selection &&
+                        doc.text == source && doc.modificationStamp == stamp &&
+                        model.getFoldRegion(foldStart, foldEnd) === foreign && !foreign.isExpanded
+                    screenReaderCheckpoints += ScreenReaderCheckpoint(
+                        "lease soft wrap ON actual geometry", onSafe, emptyList(),
+                        "before=$before cachedON=$cachedOn mappedON=$mappedOn hiddenWrapLines=$hiddenWraps " +
+                            "visibleWrapLines=$visibleWraps roundTrip=$roundTrip/$roundTripOffset source=$sourceStatus",
+                    )
+
+                    ScreenReader.setActive(false)
+                    val cachedOff = pair(editor.caretModel.primaryCaret.visualPosition)
+                    val mappedOff = pair(editor.offsetToVisualPosition(offset))
+                    val offSafe = cachedOff == mappedOff && mappedOff == beforeMapped &&
+                        model.isFoldingEnabled && model.getFoldRegion(foldStart, foldEnd) === foreign &&
+                        !foreign.isExpanded && model.isOffsetCollapsed(foldStart + 2) &&
+                        editor.caretModel.offset == offset &&
+                        (editor.selectionModel.selectionStart to editor.selectionModel.selectionEnd) == selection &&
+                        doc.text == source && doc.modificationStamp == stamp
+                    screenReaderCheckpoints += ScreenReaderCheckpoint(
+                        "lease soft wrap OFF actual geometry", offSafe, emptyList(),
+                        "before=$before cachedOFF=$cachedOff mappedOFF=$mappedOff foreignRestored=${!foreign.isExpanded}",
+                    )
+                }
+            } finally {
+                try {
+                    onEdt {
+                        ScreenReader.setActive(false)
+                        val editor = priorEditor
+                        val prior = priorSoftWrap
+                        if (editor != null && !editor.isDisposed && prior != null) {
+                            editor.settings.isUseSoftWraps = prior
+                            editor.reinitSettings()
+                        }
+                    }
+                } finally {
+                    closeFile(fixture.file)
+                }
+            }
         }
 
         private fun observeScreenReaderTransitions(initiallyActive: Boolean): String {
@@ -1340,7 +1495,82 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                     closeOwners(fixture, pair)
                     onEdt { ScreenReader.setActive(initiallyActive) }
                 }
-                "pendingOnFallback=true noLateRich=true pendingOffRich=true freshRequests=true"
+                val lateFixture = createFixture("screen-reader-late-decode.md", source)
+                val (latePair, lateStamp, holds) = onEdt {
+                    val pair = openOwners(lateFixture)
+                    val stamp = lateFixture.document.modificationStamp
+                    val gates = listOf(pair.first, pair.second).map { owned ->
+                        requireNotNull(NativeMarkFlowProductionLifecycle.ownedController(owned.editor))
+                            .armArtifactDecodeHoldForDiagnostics()
+                    }
+                    Triple(pair, stamp, gates)
+                }
+                try {
+                    val stage = "dispatched actual backend artifact held"
+                    val preOn = awaitObservation(stage, 180, {
+                        onEdt { sample(lateFixture, latePair, lateStamp, false, stage) }
+                    }) { observations ->
+                        onEdt { holds.all { it.witness != null } } &&
+                            observations.all { it.requests >= 2 && it.rendererFailures == 0L }
+                    }
+                    val carets = preOn.map { it.caret }
+                    val baseline = onEdt {
+                        val witnesses = holds.map { requireNotNull(it.witness) }
+                        check(witnesses.all { it.width > 0 && it.height > 0 })
+                        val exactBefore = sample(lateFixture, latePair, lateStamp, false, "actual renderer artifacts captured")
+                        check(exactBefore.map { it.caret } == carets && exactBefore.all { it.rendererFailures == 0L })
+                        screenReaderCheckpoints += ScreenReaderCheckpoint(
+                            "actual renderer artifacts captured", true, exactBefore, witnesses.toString(),
+                        )
+                        ScreenReader.setActive(true)
+                        val beforeRelease = sample(lateFixture, latePair, lateStamp, true, "late decode ON before release")
+                        val safe = fallback(beforeRelease) && beforeRelease.map { it.caret } == carets
+                        screenReaderCheckpoints += ScreenReaderCheckpoint("late decode ON before release", safe, beforeRelease)
+                        check(safe) { "source not revealed before actual held decode release: $beforeRelease" }
+                        // These are the two actual backend artifacts, submitted to the ordinary
+                        // production decode executor only after ON revoked their generations.
+                        holds.forEach(NativeArtifactDecodeHold::release)
+                        beforeRelease
+                    }
+                    val completed = awaitObservation(
+                        "actual late decode rejected while ON", 30,
+                        {
+                            sample(lateFixture, latePair, lateStamp, true, "actual late decode rejected while ON").also {
+                                if (!fallback(it) || it.map { observed -> observed.caret } != carets) {
+                                    screenReaderCheckpoints += ScreenReaderCheckpoint("late decode source violation", false, it)
+                                }
+                                check(fallback(it) && it.map { observed -> observed.caret } == carets) {
+                                    "actual late decode interrupted source fallback: $it"
+                                }
+                            }
+                        },
+                    ) { observations ->
+                        fallback(observations) && observations.map { it.caret } == carets &&
+                            observations.zip(baseline).all { (after, before) -> after.staleRejected > before.staleRejected } &&
+                            onEdt { holds.all { it.released && it.staleRejected } }
+                    }
+                    onEdt {
+                        val acknowledged = holds.all { it.released && it.staleRejected }
+                        screenReaderCheckpoints += ScreenReaderCheckpoint(
+                            "actual held decode exact rejection acknowledgments", acknowledged, completed,
+                            holds.joinToString { "released=${it.released} staleRejected=${it.staleRejected}" },
+                        )
+                        check(acknowledged)
+                    }
+                    check(completed.zip(baseline).all { (after, before) -> after.staleRejected > before.staleRejected })
+                    onEdt { ScreenReader.setActive(false) }
+                    val restored = awaitObservation(
+                        "late decode OFF rich", 120,
+                        { sample(lateFixture, latePair, lateStamp, false, "late decode OFF rich") }, ::rich,
+                    )
+                    check(restored.map { it.caret } == carets &&
+                        restored.zip(preOn).all { (after, old) -> after.requests > old.requests })
+                } finally {
+                    closeOwners(lateFixture, latePair)
+                    onEdt { ScreenReader.setActive(initiallyActive) }
+                }
+                "pendingOnFallback=true noLateRich=true pendingOffRich=true freshRequests=true " +
+                    "realBackendDecodeHeldBoth=true lateDecodedBothRejected=true lateDecodeOffRich=true"
             } else {
                 "pendingNotApplicableNoJcef=true"
             }

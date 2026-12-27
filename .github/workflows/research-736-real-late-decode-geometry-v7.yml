@@ -1,0 +1,196 @@
+# Actual late decode and cached-caret/soft-wrap research only. Never merge this workflow or candidate to product without approval.
+name: Research 736 real late decode and cached geometry
+on:
+  push:
+    branches: [research/736-real-late-decode-geometry-v7]
+permissions:
+  contents: read
+  actions: read
+cache-mode: read
+jobs:
+  java-lts:
+    uses: $/.github/workflows/java-lts.yml
+    permissions: {}
+  package:
+    needs: java-lts
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 18
+    env:
+      JAVA_LTS_MAJOR: ${{ needs.java-lts.outputs.major }}
+      MARKFLOW_EXPECTED_CANONICAL_PLATFORM: '2026.3'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        with:
+          distribution: zulu
+          java-version: ${{ needs.java-lts.outputs.major }}
+          check-latest: true
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb
+        with:
+          cache-read-only: true
+      - name: Verify exact V7 parent and build research candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          fail() { printf '::error::Research 736 folding lease preflight: %s\n' "$1" >&2; exit 1; }
+          parent=fa75448361b3550d388e166f6f20761e22481894
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]] || fail 'source SHA mismatch'
+          [[ "$(git show -s --format=%P HEAD)" == "$parent" ]] || fail 'exact V7 parent mismatch'
+          [[ "$(git show -s --format=%T "$parent")" == a9bcf4a7fb865287350d9cebffd4c900301f06f0 ]] || fail 'V7 tree mismatch'
+          expected=$'.github/workflows/research-736-real-late-decode-geometry-v7.yml\nsrc/main/kotlin/com/algorist/markflow/editor/native/NativeArtifactDecodeHold.kt\nsrc/main/kotlin/com/algorist/markflow/editor/native/NativeDerivedPresentationController.kt\nsrc/main/kotlin/com/algorist/markflow/editor/native/NativePresentationController.kt\nsrc/main/kotlin/com/algorist/markflow/editor/native/OwnedNativeFileEditorRuntimeProbe.kt\nsrc/test/kotlin/com/algorist/markflow/editor/native/NativeArtifactDecodeHoldTest.kt'
+          [[ "$(git diff --name-only "$parent" HEAD)" == "$expected" ]] || fail 'research scope mismatch'
+          [[ "$(python3 .github/scripts/runtime-package.py platform)" == 2026.3 ]] || fail 'platform mismatch'
+          printf 'Research #736 exact V7-parent candidate scope: PASS\n'
+          ./gradlew test --tests com.algorist.markflow.editor.native.NativeArtifactDecodeHoldTest buildPlugin
+          python3 .github/scripts/runtime-package.py produce --source "$GITHUB_SHA" --platform 2026.3
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: research-736-late-geometry-exact-package
+          path: build/runtime-package
+          if-no-files-found: error
+  observe:
+    needs: [java-lts, package]
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 28
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mode: jcef-enabled
+            expect: 'true'
+            evidence: evidence-jcef.json
+          - mode: jcef-plugin-absent
+            expect: 'false'
+            evidence: evidence-no-jcef.json
+    env:
+      JAVA_LTS_MAJOR: ${{ needs.java-lts.outputs.major }}
+      SOURCE_SHA: ${{ github.sha }}
+      NATIVE_FLOOR_PLATFORM: '2026.3'
+      NATIVE_EXPECTED_IDE_BUILD: IU-263.7307.200
+      MODE: ${{ matrix.mode }}
+      EXPECT_JCEF: ${{ matrix.expect }}
+      EVIDENCE_FILE: ${{ matrix.evidence }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        with:
+          distribution: zulu
+          java-version: ${{ needs.java-lts.outputs.major }}
+          check-latest: true
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb
+        with:
+          cache-read-only: true
+      - name: Install existing pinned ARM64 probe dependency
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(uname -m)" == aarch64 && "$RUNNER_ARCH" == ARM64 ]]
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libegl1
+          ldconfig -p | grep -F libEGL.so.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: research-736-late-geometry-exact-package
+          path: build/runtime-package
+      - name: Exercise one independently isolated IDE mode using unchanged canonical helper
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]]
+          [[ "$MODE" == jcef-enabled || "$MODE" == jcef-plugin-absent ]]
+          export EXPECTED_PACKAGE_SHA256="$(sha256sum build/runtime-package/plugin.zip | cut -d ' ' -f1)"
+          export EXPECTED_MANIFEST_SHA256="$(sha256sum build/runtime-package/manifest.json | cut -d ' ' -f1)"
+          export PROBE_MARKER_VALIDATOR="$GITHUB_WORKSPACE/.github/scripts/owned_native_evidence_markers.py"
+          export PROBE_MARKER_VALIDATOR_SHA256="$(sha256sum "$PROBE_MARKER_VALIDATOR" | cut -d ' ' -f1)"
+          bash .github/scripts/run-owned-native-file-editor-probe.sh "$MODE"
+      - name: Validate source-first research ledger without weakening the canonical gate
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ['RUNNER_TEMP']) / 'markflow-owned-native' / os.environ['MODE']
+          manifest = json.loads((root/'build/runtime-package/manifest.json').read_text())
+          evidence = json.loads((root/'build/owned-native-file-editor-runtime'/os.environ['EVIDENCE_FILE']).read_text())
+          assert manifest['source_sha'] == os.environ['SOURCE_SHA']
+          assert manifest['run_id'] == os.environ['GITHUB_RUN_ID'] and manifest['run_attempt'] == os.environ['GITHUB_RUN_ATTEMPT']
+          assert manifest['platform_version'] == '2026.3'
+          assert evidence['ideBuild'] == 'IU-263.7307.200' and evidence['expectJcef'] is (os.environ['EXPECT_JCEF'] == 'true')
+          assert evidence['selectedShell'] == 'MARKFLOW_OWNED_NATIVE_FILE_EDITOR_PRODUCTION'
+          rows = [c for c in evidence['cases'] if c['id'] == 'screen-reader-transition-two-editors']
+          print('Research strict product verdict (unchanged):', evidence['verdict'], rows)
+          print(json.dumps(evidence.get('screenReaderCheckpoints', []), indent=2))
+          assert len(rows) == 1 and rows[0]['outcome'] == 'PASS' and evidence['verdict'] == 'PASS'
+          assert {'foldingLeaseSourceSafety=true', 'foldingLeaseBundledControl=true',
+                  'foldingLeasePriorStateRestored=true'} <= set(rows[0]['detail'].split())
+          required = ['lease ON synchronous accessible notification observation',
+                      'lease ON actual accessible and visual source', 'lease bundled negative control',
+                      'lease new fold rejected', 'lease collapse attempt full source',
+                      'lease edited actual source', 'lease prior policy and edited undo restored',
+                      'lease repeated ON actual source', 'lease initial ON actual source',
+                      'lease independent ON disposal restored']
+          rows = [c for c in evidence['screenReaderCheckpoints'] if c['stage'] in required]
+          assert [c['stage'] for c in rows] == required
+          assert all(c['reached'] is True and c.get('detail') for c in rows)
+          checkpoints = evidence['screenReaderCheckpoints']
+          def stage(name):
+              found = [c for c in checkpoints if c['stage'] == name]
+              assert len(found) == 1, (name, len(found))
+              return found[0]
+          geometry = ['lease cached caret geometry preflight', 'lease cached caret visual geometry', 'lease soft wrap preflight',
+                      'lease soft wrap ON actual geometry', 'lease soft wrap OFF actual geometry']
+          geo = {name: [c for c in checkpoints if c['stage'] == name] for name in geometry}
+          # Raw geometry first, regardless of the separately tested backend result. Report
+          # diagnostic setup failures distinctly from an actual visual mismatch.
+          print('Research cached geometry:', json.dumps(geo))
+          jcef = os.environ['EXPECT_JCEF'] == 'true'
+          if jcef:
+              names = ['dispatched actual backend artifact held', 'actual renderer artifacts captured',
+                       'late decode ON before release', 'actual late decode rejected while ON',
+                       'actual held decode exact rejection acknowledgments', 'late decode OFF rich']
+              assert all(stage(name)['reached'] is True for name in names)
+              assert stage(names[1]).get('detail')
+              assert not any(c['stage'] == 'late decode source violation' for c in checkpoints)
+              before = stage(names[2])['observations']
+              after = stage(names[3])['observations']
+              ack = stage(names[4])
+              assert ack.get('detail') == 'released=true staleRejected=true, released=true staleRejected=true'
+              assert ack['observations'] == after
+              off = stage(names[5])['observations']
+              assert len(before) == len(after) == len(off) == 2
+              for a, b, c in zip(before, after, off):
+                  assert b['staleRejected'] > a['staleRejected']
+                  assert b['caret'] == a['caret'] == c['caret']
+                  assert b['sourceStatus']['textExact'] is True
+                  assert b['sourceStatus']['noCollapsedOffsets'] is True
+                  assert b['foldingEnabled'] is False
+                  assert b['pending'] == b['decoded'] == b['derivedFolds'] == b['derivedInlays'] == 0
+                  assert c['foldingEnabled'] is True and c['decoded'] == c['derivedFolds'] == c['derivedInlays'] == 2
+                  assert c['requests'] > a['requests']
+              print('Actual real backend decoded artifact late rejection in both owners: PASS')
+          else:
+              assert not any(c['stage'] in ('dispatched actual backend artifact held', 'actual renderer artifacts captured',
+                                            'actual late decode rejected while ON') for c in checkpoints)
+              print('No-JCEF mode: late backend proof not applicable')
+          assert not any(c['stage'] == 'lease soft wrap diagnostic setup failed' for c in checkpoints)
+          assert all(len(items) == 1 and items[0]['reached'] is True for items in geo.values()), geo
+          print('Research geometry and actual late proof complete; canonical native result remains independently required.')
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: research-736-late-geometry-${{ matrix.mode }}
+          path: |
+            ${{ runner.temp }}/markflow-owned-native/${{ matrix.mode }}/build/runtime-package/manifest.json
+            ${{ runner.temp }}/markflow-owned-native/${{ matrix.mode }}/build/runtime-package/installed-manifest.txt
+            ${{ runner.temp }}/markflow-owned-native/${{ matrix.mode }}/build/owned-native-file-editor-runtime/
+            ${{ runner.temp }}/markflow-owned-native/${{ matrix.mode }}/.intellijPlatform/sandbox/**/idea.log
+            ${{ runner.temp }}/markflow-owned-native/${{ matrix.mode }}/markflow-owned-native-file-editor-runtime-xvfb.log
+          if-no-files-found: warn

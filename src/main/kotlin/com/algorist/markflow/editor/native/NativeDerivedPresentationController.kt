@@ -136,6 +136,7 @@ internal class NativeDerivedPresentationController(
     private var lastObservedVisibleAreaWidth = editor.scrollingModel.visibleArea.width
     private var lastRequestedPresentationWidth: Int? = null
     private var staleResultsRejected = 0L
+    private var nextArtifactDecodeHoldForDiagnostics: NativeArtifactDecodeHold? = null
     private var rendererFailures = 0L
     private var missingArtifacts = 0L
     private var accessibilityFallbacks = 0L
@@ -600,6 +601,17 @@ internal class NativeDerivedPresentationController(
         }
     }
 
+    /** Only the isolated owned-editor probe can request a one-shot real decode witness. */
+    internal fun armArtifactDecodeHoldForDiagnostics(): NativeArtifactDecodeHold {
+        requireAlive()
+        ApplicationManager.getApplication().assertIsDispatchThread()
+        check(!System.getProperty(OwnedNativeFileEditorRuntimeProbe.OUTPUT_PROPERTY).isNullOrBlank()) {
+            "artifact decode hold requires isolated owned-editor probe"
+        }
+        check(nextArtifactDecodeHoldForDiagnostics == null) { "artifact decode hold already armed" }
+        return NativeArtifactDecodeHold(executeArtifactDecode).also { nextArtifactDecodeHoldForDiagnostics = it }
+    }
+
     private fun decodeArtifactAsync(
         expected: PendingRequest,
         artifact: DerivedRendererPresentationArtifact,
@@ -608,7 +620,10 @@ internal class NativeDerivedPresentationController(
         val mermaidGeneration = mermaidDecodeGeneration.takeIf {
             expected.projection.kind == NativeDerivedProjectionKind.MERMAID
         }
-        executeArtifactDecode {
+        // Only this exact captured task may acknowledge its own stale EDT delivery.
+        // Other pending decodes cannot satisfy the diagnostic observation.
+        var heldWitness: NativeArtifactDecodeHold? = null
+        val decodeTask: () -> Unit = {
             val decodedArtifact = decodeArtifact(artifact)
             ApplicationManager.getApplication().invokeLater {
                 if (disposed || editor.isDisposed) return@invokeLater
@@ -617,6 +632,7 @@ internal class NativeDerivedPresentationController(
                     (mermaidGeneration != null && mermaidGeneration != mermaidDecodeGeneration)
                 ) {
                     staleResultsRejected += 1
+                    heldWitness?.acknowledgeStaleRejection()
                     return@invokeLater
                 }
                 if (decodedArtifact == null) {
@@ -630,6 +646,14 @@ internal class NativeDerivedPresentationController(
                     installIfCurrent(expected.planIdentity, expected.projection, decodedArtifact)
                 }
             }
+        }
+        // A real accepted backend artifact has already arrived at this point. No
+        // synthetic result is injected. Default production scheduling is unchanged.
+        val hold = nextArtifactDecodeHoldForDiagnostics
+        if (hold?.capture(expected.projection.kind.name, artifact, decodeTask) == true) {
+            heldWitness = hold
+        } else {
+            executeArtifactDecode(decodeTask)
         }
     }
 
@@ -842,6 +866,8 @@ internal class NativeDerivedPresentationController(
             return
         }
         viewportRefreshGeneration += 1
+        nextArtifactDecodeHoldForDiagnostics?.close()
+        nextArtifactDecodeHoldForDiagnostics = null
         editor.removeEditorMouseListener(mouseListener)
         editor.scrollingModel.removeVisibleAreaListener(visibleAreaListener)
         editor.contentComponent.removePropertyChangeListener("font", fontListener)
