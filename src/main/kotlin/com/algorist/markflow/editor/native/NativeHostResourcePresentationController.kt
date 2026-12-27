@@ -237,6 +237,12 @@ internal class NativeHostResourcePresentationController(
     internal fun handleExplicitNavigation(mouse: MouseEvent) {
         if (disposed || editor.isDisposed) return
         if (mouse.button != MouseEvent.BUTTON1 || (!mouse.isControlDown && !mouse.isMetaDown)) return
+        // Revoked navigation may follow an unverified folding rollback. Avoid
+        // querying the editor's potentially invalid coordinate mapping at all.
+        if (navigationSnapshot == null) {
+            navigationRejected += 1
+            return
+        }
         val offset = editor.logicalPositionToOffset(editor.xyToLogicalPosition(mouse.point))
         if (activateExternalLinkAt(offset, explicitUserGesture = true)) {
             mouse.consume()

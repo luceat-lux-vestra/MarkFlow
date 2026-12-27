@@ -514,6 +514,11 @@ internal class NativePresentationController(
             return false
         }
         sourceOnlyTransitionInProgress = true
+        fun revokeLeaseSource() {
+            // A verified prior layout may still provide the old explicit link
+            // coordinate mapping. An unfinished rollback cannot establish it.
+            revokeForSource(retainNavigationOnLeaseFailure && screenReaderFoldingLease?.geometryVerified != false)
+        }
         try {
             // If an ON cleanup failed while the model was source-safe, an OFF
             // transition must not re-enable an old still-collapsed owned fold.
@@ -526,7 +531,7 @@ internal class NativePresentationController(
             if (!retryBeforeRestore) sourceCleanupPending = true
             if (!reconcileNativeAccessibilityLease(
                     reconcile = { screenReaderFoldingLease?.reconcile(startingMode) },
-                    revokeSource = { revokeForSource(retainNavigationOnLeaseFailure) },
+                    revokeSource = ::revokeLeaseSource,
                     revokeAfterSuccess = !retryBeforeRestore,
                     reportRecoverableLayout = sourceSafeLayoutReporter(reportRecoverableLayout),
                 )
@@ -539,7 +544,7 @@ internal class NativePresentationController(
                     screenReaderFoldingLease?.reconcile(ScreenReader.isActive())
                 } else if (!reconcileNativeAccessibilityLease(
                         reconcile = { screenReaderFoldingLease?.reconcile(ScreenReader.isActive()) },
-                        revokeSource = { revokeForSource(retainNavigationOnLeaseFailure) },
+                        revokeSource = ::revokeLeaseSource,
                         revokeAfterSuccess = false,
                         reportRecoverableLayout = sourceSafeLayoutReporter(reportRecoverableLayout),
                     )
@@ -548,6 +553,9 @@ internal class NativePresentationController(
             hostResources?.invalidateNavigation()
             return true
         } finally {
+            // This also covers an exceptional subsequent direct lease
+            // reconciliation, where no source-revocation callback runs.
+            if (screenReaderFoldingLease?.geometryVerified == false) hostResources?.invalidateNavigation()
             sourceOnlyTransitionInProgress = false
         }
     }

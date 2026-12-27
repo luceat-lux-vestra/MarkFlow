@@ -139,6 +139,137 @@ class NativeAccessibilityRecoveryTest : BasePlatformTestCase() {
     fun testGeometryOnlyRecoveryCannotRetainNavigationAfterSameSourcePlannerFailure() =
         withScreenReaderOff { verifyOwnedTransition(Fault.PERSISTENT, failReplacement = true) }
 
+    fun testUnverifiedOnGeometryRollbackInvalidatesPriorNavigationBeforeGestureMapping() =
+        withScreenReaderOff { verifyUnverifiedRollback() }
+
+    private fun verifyUnverifiedRollback() {
+        val fixture = fixture()
+        val editor = fixture.editor
+        val writes = mutableListOf<Boolean>()
+        val opened = mutableListOf<String>()
+        val first = IllegalStateException("injected original raw geometry failure")
+        val second = IllegalStateException("injected bounded raw geometry retry failure")
+        val priorRestore = IllegalStateException("injected prior geometry rollback failure")
+        val rawRestore = IllegalStateException("injected final raw geometry rollback failure")
+        var faultArmed = false
+        var rawAttempts = 0
+        var enabledAttempts = 0
+        val lease = fixture.lease(writes) {
+            fixture.refreshGeometry {
+                if (faultArmed) {
+                    if (fixture.model.isFoldingEnabled) {
+                        enabledAttempts++
+                        throw priorRestore
+                    }
+                    rawAttempts++
+                    throw when (rawAttempts) {
+                        1 -> first
+                        2 -> second
+                        else -> rawRestore
+                    }
+                }
+            }
+        }
+        val host = NativeHostResourcePresentationController(
+            editor = editor,
+            documentPathProvider = { null },
+            externalNavigator = { uri -> opened += uri.toString() },
+            richPresentationEnabled = { !ScreenReader.isActive() && !lease.sourceVisibilityRequired },
+        )
+        var owner: NativePresentationController? = null
+        val offset = fixture.source.indexOf("allowed") + 2
+
+        fun position(): Point = editor.offsetToXY(offset).let { Point(it.x, it.y + editor.lineHeight / 2) }
+        fun click(point: Point): MouseEvent {
+            val event = MouseEvent(editor.contentComponent, MouseEvent.MOUSE_CLICKED, System.currentTimeMillis(),
+                InputEvent.CTRL_DOWN_MASK, point.x, point.y, 1, false, MouseEvent.BUTTON1)
+            host.handleExplicitNavigation(event)
+            return event
+        }
+
+        try {
+            val controller = NativePresentationController(
+                editor = editor,
+                hostResources = host,
+                richPresentationEnabled = { !ScreenReader.isActive() && !lease.sourceVisibilityRequired },
+                screenReaderFoldingLease = lease,
+            )
+            owner = controller
+            val initialIdentity = checkNotNull(host.evidenceSnapshot().navigationIdentity)
+            val initialPoint = position()
+            assertTrue(editor.logicalPositionToOffset(editor.xyToLogicalPosition(initialPoint)) in
+                fixture.source.indexOf("allowed") until fixture.source.indexOf("allowed") + "allowed".length)
+            assertTrue(click(initialPoint).isConsumed)
+            assertEquals(listOf("https://example.com/docs"), opened)
+
+            faultArmed = true
+            val failure = runCatching { ScreenReader.setActive(true) }.exceptionOrNull()
+            assertSame(first, failure)
+            assertTrue(first.suppressed.any { it === second })
+            assertTrue(first.suppressed.any { it === priorRestore })
+            assertTrue(priorRestore.suppressed.any { it === rawRestore })
+            assertEquals(3, rawAttempts)
+            assertEquals(1, enabledAttempts)
+            assertEquals(listOf(false, true, false), writes)
+            assertTrue(ScreenReader.isActive())
+            assertFalse(fixture.model.isFoldingEnabled)
+            assertFalse("the final maintained raw refresh also failed", lease.geometryVerified)
+            assertTrue(lease.sourceVisibilityRequired)
+            assertTrue(lease.restorationDeferred)
+            assertNull(controller.currentPlan)
+            assertNull(host.evidenceSnapshot().planIdentity)
+            assertNull("the prior exact link is not authority for unverified mouse mapping",
+                host.evidenceSnapshot().navigationIdentity)
+            assertEquals(0, host.evidenceSnapshot().externalLinks)
+            // Do not consult the currently unverified editor geometry. Reuse
+            // the previously valid actual mouse position and require no consume
+            // or dispatch; direct activation is also denied.
+            val rejectedBefore = host.evidenceSnapshot().navigationRejected
+            assertFalse(click(initialPoint).isConsumed)
+            assertFalse(host.activateExternalLinkAt(offset, explicitUserGesture = true))
+            assertEquals(rejectedBefore + 2, host.evidenceSnapshot().navigationRejected)
+            assertEquals(1, opened.size)
+            assertTrue(fixture.foreignIdentityExact())
+            assertTrue(fixture.stableSourceAndCaret())
+
+            faultArmed = false
+            assertEquals(ProjectionApplyResult.APPLIED, controller.refreshDeferredAccessibility())
+            assertEquals(listOf(false, true, false), writes)
+            assertTrue(lease.geometryVerified)
+            assertFalse(lease.restorationDeferred)
+            assertTrue(fixture.rawOffsetsVisible())
+            assertTrue(fixture.visualLinesDistinct())
+            assertTrue(fixture.caretGeometryExact())
+            assertTrue(fixture.accessibleTextExact())
+            assertTrue(fixture.foreignIdentityExact())
+            assertTrue(fixture.stableSourceAndCaret())
+            assertEquals(initialIdentity, host.evidenceSnapshot().navigationIdentity)
+            val repairedPoint = position()
+            assertTrue(editor.logicalPositionToOffset(editor.xyToLogicalPosition(repairedPoint)) in
+                fixture.source.indexOf("allowed") until fixture.source.indexOf("allowed") + "allowed".length)
+            assertTrue(click(repairedPoint).isConsumed)
+            assertEquals(List(2) { "https://example.com/docs" }, opened)
+
+            ScreenReader.setActive(false)
+            assertEquals(listOf(false, true, false, true), writes)
+            assertTrue(fixture.model.isFoldingEnabled)
+            assertTrue(fixture.foreignIdentityExact())
+            assertTrue(fixture.stableSourceAndCaret())
+            assertTrue(fixture.caretGeometryExact())
+        } finally {
+            faultArmed = false
+            try {
+                owner?.disposeAndRetireTree() ?: retireNativePresentationTree(host)
+            } finally {
+                try {
+                    lease.close()
+                } finally {
+                    fixture.cleanup()
+                }
+            }
+        }
+    }
+
     private fun verifyOwnedTransition(fault: Fault, failReplacement: Boolean = false) {
         val fixture = fixture()
         val editor = fixture.editor
