@@ -23,6 +23,7 @@ internal object NativeMarkFlowProductionLifecycle {
     )
     private val ownedControllers = IdentityHashMap<Editor, NativePresentationController>()
     private val liveOwnedControllers = AtomicInteger(0)
+    private var siblingRecoveryInProgress = false
 
     private fun controller(editor: Editor): NativePresentationController? = editor.getUserData(controllerKey)
 
@@ -36,7 +37,10 @@ internal object NativeMarkFlowProductionLifecycle {
     internal val liveOwnedControllerCountForDiagnostics: Int
         get() = liveOwnedControllers.get()
 
-    private fun attachController(editor: Editor): Boolean {
+    private fun attachController(
+        editor: Editor,
+        planner: (ProjectionSnapshot) -> NativeProjectionPlan,
+    ): Boolean {
         ApplicationManager.getApplication().assertIsDispatchThread()
         if (editor.isDisposed || editor.isViewer || controller(editor) != null) return false
         val project = editor.project ?: return false
@@ -68,6 +72,8 @@ internal object NativeMarkFlowProductionLifecycle {
                 rawHtmlPresentation = rawHtmlPresentation,
                 richPresentationEnabled = richEnabled,
                 screenReaderFoldingLease = foldingLease,
+                planner = planner,
+                recoverOwnedSiblingsAfterFailure = ::recoverOwnedSiblingsAfterFailure,
             )
             editor.putUserData(controllerKey, controller)
             true
@@ -93,13 +99,16 @@ internal object NativeMarkFlowProductionLifecycle {
      * The owned registry is the only production attachment surface, so a bundled IntelliJ editor
      * can never acquire MarkFlow presentation merely by being eligible Markdown.
      */
-    fun attachOwned(editor: Editor): Boolean {
+    fun attachOwned(
+        editor: Editor,
+        planner: (ProjectionSnapshot) -> NativeProjectionPlan = NativeMarkdownProjectionPlanner::plan,
+    ): Boolean {
         if (!ApplicationManager.getApplication().isDispatchThread) {
-            ApplicationManager.getApplication().invokeLater { attachOwned(editor) }
+            ApplicationManager.getApplication().invokeLater { attachOwned(editor, planner) }
             return false
         }
         if (ownedControllers.containsKey(editor)) return false
-        if (!attachController(editor)) return false
+        if (!attachController(editor, planner)) return false
         val controller = controller(editor) ?: return false
         ownedControllers[editor] = controller
         liveOwnedControllers.incrementAndGet()
@@ -138,6 +147,26 @@ internal object NativeMarkFlowProductionLifecycle {
             LOG.warn("MarkFlow native production presentation dispose failed", failure)
         }
         return true
+    }
+
+    /**
+     * A failed MarkFlow listener may abort the platform's property dispatch.
+     * Only already registered owned controllers are eligible; there is no
+     * change to platform listener registration, foreign editors or global mode.
+     */
+    private fun recoverOwnedSiblingsAfterFailure(failed: NativePresentationController) {
+        ApplicationManager.getApplication().assertIsDispatchThread()
+        if (siblingRecoveryInProgress) return
+        siblingRecoveryInProgress = true
+        try {
+            val siblings = ownedControllers.values.filter { it !== failed }
+            val operations = siblings.map { sibling ->
+                { sibling.recoverScreenReaderSourceAfterSiblingFailure() }
+            }
+            completeNativePresentationDisposal(*operations.toTypedArray())
+        } finally {
+            siblingRecoveryInProgress = false
+        }
     }
 
     /** Refresh only live MarkFlow-owned presentation controllers. */

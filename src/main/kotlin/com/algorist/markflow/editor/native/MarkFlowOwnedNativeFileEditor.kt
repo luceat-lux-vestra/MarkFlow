@@ -94,6 +94,7 @@ class MarkFlowOwnedNativeFileEditorProvider : FileEditorProvider, DumbAware {
 internal class MarkFlowOwnedNativeFileEditor(
     project: Project,
     private val file: VirtualFile,
+    planner: (ProjectionSnapshot) -> NativeProjectionPlan = NativeMarkdownProjectionPlanner::plan,
 ) : UserDataHolderBase(), TextEditor {
     private val document = requireNotNull(FileDocumentManager.getInstance().getDocument(file)) {
         "No authoritative Document for ${file.path}"
@@ -119,7 +120,7 @@ internal class MarkFlowOwnedNativeFileEditor(
         ApplicationManager.getApplication().assertIsDispatchThread()
         liveEditors.incrementAndGet()
         try {
-            presentationAttached = NativeMarkFlowProductionLifecycle.attachOwned(editor)
+            presentationAttached = NativeMarkFlowProductionLifecycle.attachOwned(editor, planner)
             NativeImagePasteOwner.register(editor)
         } catch (failure: Throwable) {
             val cleanup = runCatching { dispose() }.exceptionOrNull()

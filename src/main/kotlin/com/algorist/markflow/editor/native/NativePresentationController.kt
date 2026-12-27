@@ -101,6 +101,7 @@ internal class NativePresentationController(
     private val screenReaderListenerLifetime: Disposable =
         Disposer.newDisposable("MarkFlow native screen reader listener"),
     private val screenReaderFoldingLease: OwnedScreenReaderFoldingLease? = null,
+    private val recoverOwnedSiblingsAfterFailure: ((NativePresentationController) -> Unit)? = null,
 ) : Disposable {
     private val ordinaryPresentation = NativeOrdinaryPresentationController(
         editor = editor,
@@ -112,6 +113,10 @@ internal class NativePresentationController(
     )
     private var disposed = false
     private var ownedEditorBeingReleased = false
+    private var screenReaderNotificationInProgress = false
+    private var sourceOnlyTransitionInProgress = false
+    private var sourceRefreshDeferred = false
+    private var deferredSourceModeGeneration = 0L
     private var refreshRequestGeneration = 0L
     private var activityRefreshRequestGeneration = 0L
     private var refreshesApplied = 0L
@@ -172,11 +177,32 @@ internal class NativePresentationController(
     fun refreshNow(): ProjectionApplyResult {
         requireAlive()
         ApplicationManager.getApplication().assertIsDispatchThread()
+        if (sourceOnlyTransitionInProgress || screenReaderFoldingLease?.reconciliationInProgress == true) {
+            deferNestedSourceMode()
+            return ProjectionApplyResult.DEGRADED_TO_SOURCE
+        }
         if (ScreenReader.isActive()) {
             revokeAfterScreenReaderLeaseReconciliation()
         }
+        val modeBeforePlan = ScreenReader.isActive()
+        val modeGenerationBeforePlan = deferredSourceModeGeneration
         val snapshot = ProjectionSnapshot.capture(editor.document, configGeneration())
-        return tryApply(planner(snapshot))
+        val plan = planner(snapshot)
+        if (sourceModeChangedSince(modeBeforePlan, modeGenerationBeforePlan)) {
+            // A newer mode arrived while planning. Never install or request
+            // artifacts from this obsolete plan, even if the latest mode is OFF.
+            revokeAfterScreenReaderLeaseReconciliation()
+            return ProjectionApplyResult.DEGRADED_TO_SOURCE
+        }
+        val result = tryApply(plan)
+        if (sourceModeChangedSince(modeBeforePlan, modeGenerationBeforePlan)) {
+            // A notification during owner application is deferred to avoid
+            // reentrant model mutation. Source wins over an obsolete rich plan.
+            revokeAfterScreenReaderLeaseReconciliation()
+            return ProjectionApplyResult.DEGRADED_TO_SOURCE
+        }
+        if (result != ProjectionApplyResult.STALE_REJECTED) sourceRefreshDeferred = false
+        return result
     }
 
     /**
@@ -316,23 +342,33 @@ internal class NativePresentationController(
         // old presentation and pending generations before a queued renderer completion.
         val refresh: () -> Unit = {
             if (!disposed && !editor.isDisposed) {
-                if (screenReaderFoldingLease?.reconciliationInProgress == true) {
-                    // The outer drain owns model mutation. Record a synchronous
-                    // mode notification, but never apply owner presentation inside
-                    // an in-progress platform geometry rebuild.
-                    screenReaderFoldingLease.reconcile(ScreenReader.isActive())
+                if (screenReaderNotificationInProgress || sourceOnlyTransitionInProgress ||
+                    screenReaderFoldingLease?.reconciliationInProgress == true
+                ) {
+                    // A nested mode notification must not start another owner
+                    // plan or enter an in-progress geometry mutation.
+                    deferNestedSourceMode()
                 } else {
+                    screenReaderNotificationInProgress = true
                     try {
-                        // A mode transition always revokes the old generation before
-                        // planning. Even a failed layout reconciliation cannot skip
-                        // the independent presentation owners' source fallback.
+                        // Every transition revokes the previous generation before
+                        // planning, including a failed lease reconciliation.
                         if (!ScreenReader.isActive()) revokeAfterScreenReaderLeaseReconciliation()
                         refreshNow()
-                    } catch (failure: IllegalStateException) {
-                        if (failure.isNativePresentationControlFlow()) throw failure
-                        // The platform can reject invalid layout restoration. The
-                        // old generation was still revoked; ordinary activity may retry.
-                        LOG.warn("MarkFlow native accessibility presentation refresh failed", failure)
+                    } catch (failure: Throwable) {
+                        if (failure is IllegalStateException && !failure.isNativePresentationControlFlow()) {
+                            // Expected invalid layout restoration remains recoverable.
+                            LOG.warn("MarkFlow native accessibility presentation refresh failed", failure)
+                        } else {
+                            // The platform dispatches property listeners synchronously:
+                            // escaping failure can prevent later MarkFlow listeners
+                            // from seeing this mode. Revoke only their own presentation
+                            // before rethrowing the original prioritized failure.
+                            val recovery = runCatching { recoverOwnedSiblingsAfterFailure?.invoke(this) }.exceptionOrNull()
+                            throw if (recovery == null) failure else combineNativePresentationFailures(failure, recovery)
+                        }
+                    } finally {
+                        screenReaderNotificationInProgress = false
                     }
                 }
             }
@@ -340,11 +376,54 @@ internal class NativePresentationController(
         if (application.isDispatchThread) refresh() else application.invokeLater(refresh)
     }
 
-    private fun revokeAfterScreenReaderLeaseReconciliation() =
-        completeNativePresentationDisposal(
-            { screenReaderFoldingLease?.reconcile(ScreenReader.isActive()) },
-            { revokeForSource() },
-        )
+    private fun sourceModeChangedSince(active: Boolean, generation: Long): Boolean =
+        ScreenReader.isActive() != active || deferredSourceModeGeneration != generation
+
+    private fun deferNestedSourceMode() {
+        sourceRefreshDeferred = true
+        deferredSourceModeGeneration += 1
+        if (screenReaderFoldingLease?.reconciliationInProgress == true) {
+            // The outer lease drain owns model mutation; it accepts the newest
+            // request without nesting geometry operations.
+            screenReaderFoldingLease.reconcile(ScreenReader.isActive())
+        }
+    }
+
+    /** A failed sibling interrupted the global notification; no replacement planner here. */
+    internal fun recoverScreenReaderSourceAfterSiblingFailure() {
+        if (disposed || editor.isDisposed) return
+        ApplicationManager.getApplication().assertIsDispatchThread()
+        if (screenReaderNotificationInProgress || sourceOnlyTransitionInProgress ||
+            screenReaderFoldingLease?.reconciliationInProgress == true
+        ) {
+            deferNestedSourceMode()
+            return
+        }
+        revokeAfterScreenReaderLeaseReconciliation()
+    }
+
+    private fun revokeAfterScreenReaderLeaseReconciliation() {
+        sourceRefreshDeferred = true
+        if (sourceOnlyTransitionInProgress) {
+            deferNestedSourceMode()
+            return
+        }
+        sourceOnlyTransitionInProgress = true
+        try {
+            val startingMode = ScreenReader.isActive()
+            completeNativePresentationDisposal(
+                { screenReaderFoldingLease?.reconcile(startingMode) },
+                { revokeForSource() },
+            )
+            if (ScreenReader.isActive() != startingMode) {
+                // A mode notification during the source-clear phase was deferred.
+                // Reconcile the latest mode once; the lease owns bounded reentry.
+                screenReaderFoldingLease?.reconcile(ScreenReader.isActive())
+            }
+        } finally {
+            sourceOnlyTransitionInProgress = false
+        }
+    }
 
     private fun revokeForSource() {
         // Drop the authoritative plan and all asynchronous generations without
@@ -398,10 +477,12 @@ internal class NativePresentationController(
         // A folding geometry callback belongs to the outer reconciliation.
         // Its eventual plan handles the current caret; never mutate folds or
         // inlays from a synchronous layout rebuild callback.
-        if (screenReaderFoldingLease?.reconciliationInProgress == true) return
-        // Recheck the deferred restoration only in a later settled EDT turn,
-        // not during the platform's synchronous caret/selection callback.
-        if (screenReaderFoldingLease?.restorationDeferred == true) scheduleRefresh()
+        if (sourceOnlyTransitionInProgress || screenReaderNotificationInProgress ||
+            screenReaderFoldingLease?.reconciliationInProgress == true
+        ) return
+        // A source-only revocation (including sibling recovery) and a failed
+        // lease restoration are retried only on later settled editor activity.
+        if (sourceRefreshDeferred || screenReaderFoldingLease?.restorationDeferred == true) scheduleRefresh()
         val plan = currentPlan ?: return
         if (!matchesCurrentIdentity(plan.identity)) return
 

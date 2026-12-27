@@ -290,6 +290,30 @@ class NativeDerivedPresentationControllerTest : BasePlatformTestCase() {
             assertEquals(source.indexOf("Plain body") + 2, editor.caretModel.offset)
 
             failTransition = false
+            if (!failPlanning) {
+                // The failed ON layout acquisition restored the prior flag.
+                // A normal settled caret activity must retry without a source
+                // edit or a ScreenReader OFF/ON toggle.
+                assertTrue(enabled)
+                assertTrue(lease.restorationDeferred)
+                assertFalse(lease.sourceVisibilityRequired)
+                val retryOffset = editor.caretModel.offset + 1
+                editor.caretModel.moveToOffset(retryOffset)
+                awaitCleanupFixtureCondition { !enabled && owner.currentPlan != null }
+                assertTrue(ScreenReader.isActive())
+                assertTrue(lease.sourceVisibilityRequired)
+                assertFalse(lease.restorationDeferred)
+                assertEquals(retryOffset, editor.caretModel.offset)
+                assertEquals(source, editor.document.text)
+                assertEquals(stamp, editor.document.modificationStamp)
+                assertEquals(0, owner.evidenceSnapshot().headingFolds)
+                assertEquals(0, owner.tableEvidenceSnapshot().ownedInlays)
+                assertEquals(0, owner.footnoteEvidenceSnapshot().ownedInlays)
+                assertEquals(0, host.evidenceSnapshot().ownedImageInlays)
+                assertEquals(0, raw.evidenceSnapshot().ownedInlays)
+                assertEquals(0, derived.evidenceSnapshot().ownedInlays)
+                assertEquals(3, runtime.rendered.size)
+            }
             ScreenReader.setActive(false)
             assertTrue(owner.evidenceSnapshot().headingFolds > 0)
             assertTrue(owner.tableEvidenceSnapshot().ownedInlays > 0)
@@ -318,6 +342,67 @@ class NativeDerivedPresentationControllerTest : BasePlatformTestCase() {
             Thread.sleep(10)
         }
         assertTrue("fixture callback did not reach the required evidence before its deadline", condition())
+    }
+
+    fun testNestedScreenReaderModeDoesNotStartRendererForObsoletePlan() {
+        val source = representativeSource()
+        myFixture.configureByText("screen-reader-obsolete-plan.md", source)
+        val editor = myFixture.editor
+        val caret = source.indexOf("Plain body") + 2
+        editor.caretModel.moveToOffset(caret)
+        val stamp = editor.document.modificationStamp
+        val initial = ScreenReader.isActive()
+        val runtime = DeferredRuntime(callbackOnCancel = true)
+        var nestedMode = false
+        var parent: NativePresentationController? = null
+        try {
+            ScreenReader.setActive(false)
+            val derived = NativeDerivedPresentationController(
+                editor = editor,
+                runtime = runtime,
+                settingsProvider = { runtimeSettings() },
+                presentationWidthProvider = { 731 },
+            )
+            val owner = NativePresentationController(
+                editor = editor,
+                planner = { snapshot ->
+                    if (nestedMode) {
+                        nestedMode = false
+                        ScreenReader.setActive(false)
+                    }
+                    NativeMarkdownProjectionPlanner.plan(snapshot)
+                },
+                derivedPresentation = derived,
+            )
+            parent = owner
+            val before = runtime.rendered.toList()
+            val appliedBefore = owner.evidenceSnapshot().refreshesApplied
+            assertEquals(3, before.size)
+            assertEquals(3, derived.evidenceSnapshot().pendingRequests)
+
+            nestedMode = true
+            ScreenReader.setActive(true)
+            assertFalse(ScreenReader.isActive())
+            assertNull(owner.currentPlan)
+            assertEquals(appliedBefore, owner.evidenceSnapshot().refreshesApplied)
+            assertEquals(before.size, runtime.rendered.size)
+            assertEquals(before.map { it.request.requestId }, runtime.cancelled)
+            assertEquals(0, derived.evidenceSnapshot().pendingRequests)
+            assertEquals(0, derived.evidenceSnapshot().ownedFolds)
+            assertEquals(0, derived.evidenceSnapshot().ownedInlays)
+
+            editor.caretModel.moveToOffset(caret + 1)
+            awaitCleanupFixtureCondition { derived.evidenceSnapshot().pendingRequests == 3 }
+            assertEquals(before.size + 3, runtime.rendered.size)
+            assertTrue(owner.evidenceSnapshot().refreshesApplied > appliedBefore)
+            assertEquals(source, editor.document.text)
+            assertEquals(stamp, editor.document.modificationStamp)
+            assertEquals(caret + 1, editor.caretModel.offset)
+        } finally {
+            nestedMode = false
+            parent?.let(Disposer::dispose)
+            ScreenReader.setActive(initial)
+        }
     }
 
     fun testFailingBackendCancellationRevokesAllRequestsAndVisualsBeforePropagating() =

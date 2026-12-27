@@ -118,12 +118,34 @@ class OwnedScreenReaderFoldingLeaseTest {
             assertEquals("synthetic layout failure", expected.message)
         }
         assertTrue(m.enabled)
+        assertFalse(m.lease.sourceVisibilityRequired)
+        assertTrue("failed ON acquisition must remain eligible for settled activity retry", m.lease.restorationDeferred)
         assertEquals(listOf("write:false", "refresh:false", "write:true", "refresh:true"), m.effects)
         m.onRefresh = {}
         m.lease.reconcile(true)
         assertFalse(m.enabled)
+        assertTrue(m.lease.sourceVisibilityRequired)
+        assertFalse(m.lease.restorationDeferred)
         m.lease.close()
         assertTrue(m.enabled)
+    }
+
+    @Test
+    fun switchingOffAfterFailedAcquireCancelsDeferredRetryWithoutModelWrites() {
+        val m = Model(true)
+        m.onRefresh = { if (!m.enabled) error("synthetic layout failure") }
+        val failure = runCatching { m.lease.reconcile(true) }.exceptionOrNull()
+        assertTrue(failure is IllegalStateException)
+        assertTrue(m.enabled)
+        assertTrue(m.lease.restorationDeferred)
+        val rollback = m.effects.toList()
+        m.lease.reconcile(false)
+        assertTrue(m.enabled)
+        assertFalse(m.lease.sourceVisibilityRequired)
+        assertFalse("inactive screen reader must not keep a stale retry marker", m.lease.restorationDeferred)
+        assertEquals(rollback, m.effects)
+        m.lease.close()
+        assertEquals(rollback, m.effects)
     }
 
     @Test

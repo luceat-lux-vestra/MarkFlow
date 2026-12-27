@@ -115,6 +115,9 @@ internal class OwnedScreenReaderFoldingLease(
             applyEnabled(false)
         } catch (failure: Throwable) {
             val restoration = runCatching { restore() }.exceptionOrNull()
+            // A successful rollback restores the prior flag, but does not satisfy
+            // the requested ON mode. Retry only on later settled editor activity.
+            restorationDeferred = true
             throw if (restoration == null) failure else combineNativePresentationFailures(failure, restoration)
         }
     }
@@ -123,7 +126,12 @@ internal class OwnedScreenReaderFoldingLease(
         previousEnabled == true && (restoreConflict?.invoke() ?: false)
 
     private fun restore() {
-        val prior = previousEnabled ?: return
+        val prior = previousEnabled ?: run {
+            // OFF after an acquisition rollback has no lease to restore.
+            // Do not retain an obsolete ON retry across the mode change.
+            restorationDeferred = false
+            return
+        }
         if (hasRestoreConflict()) {
             // Turning the flag on would make the platform map a live caret into a
             // collapsed region without its normal caret-collapse transition. Do not
