@@ -2,10 +2,13 @@ package com.algorist.markflow.editor.native
 
 import com.algorist.markflow.renderer.DerivedRendererRuntimeFactory
 import com.google.gson.GsonBuilder
+import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.actionSystem.DataContext
 import com.intellij.openapi.application.ApplicationInfo
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ModalityState
+import com.intellij.openapi.command.CommandEvent
+import com.intellij.openapi.command.CommandListener
 import com.intellij.openapi.command.CommandProcessor
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.command.undo.UndoManager
@@ -43,6 +46,7 @@ import com.intellij.util.ui.update.UiNotifyConnector
 import org.jdom.Element
 import java.awt.BorderLayout
 import java.awt.Dimension
+import java.awt.event.KeyEvent
 import java.awt.Rectangle
 import java.awt.event.InputMethodEvent
 import java.awt.image.BufferedImage
@@ -958,18 +962,62 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                     "keyboard source", 10, { sample(idle, idleOwners, idleStamp, true, "keyboard source") }, ::fallback,
                 )
                 onEdt {
-                    val editor = idleOwners.first.editor
+                    val editor = idleOwners.first.editor as EditorEx
+                    val context = editor.dataContext
+                    // EditorImpl's production key-typed path derives this context from
+                    // the actual editor, including its project. EMPTY_CONTEXT starts
+                    // DefaultRawTypedHandler's command with no project and cannot
+                    // qualify this project's undo stack, even if text was changed.
+                    val emptyProjectMissing = CommonDataKeys.PROJECT.getData(DataContext.EMPTY_CONTEXT) == null
+                    val editorProjectMatches = editor.project === project
+                    val contextProjectMatches = CommonDataKeys.PROJECT.getData(context) === project
+                    val correctContext = emptyProjectMissing && editorProjectMatches && contextProjectMatches
+                    screenReaderCheckpoints += ScreenReaderCheckpoint(
+                        "keyboard project context", correctContext, emptyList(),
+                        "emptyProjectMissing=$emptyProjectMissing editorProjectMatches=$editorProjectMatches " +
+                            "contextProjectMatches=$contextProjectMatches",
+                    )
+                    check(correctContext) { "keyboard production editor context does not carry the exact project" }
+
                     val offset = source.indexOf("Tail caret.") + 2
                     editor.selectionModel.removeSelection()
                     editor.caretModel.moveToOffset(offset)
                     EditorActionManager.getInstance().getActionHandler(IdeActions.ACTION_EDITOR_MOVE_CARET_RIGHT_WITH_SELECTION)
-                        .execute(editor, null, DataContext.EMPTY_CONTEXT)
+                        .execute(editor, null, context)
                     check(editor.selectionModel.selectionStart == offset && editor.selectionModel.selectionEnd == offset + 1) {
                         "keyboard selection: expected=$offset..${offset + 1} actual=" +
                             "${editor.selectionModel.selectionStart}..${editor.selectionModel.selectionEnd}"
                     }
                     screenReaderCheckpoints += ScreenReaderCheckpoint("keyboard selection", true, emptyList())
-                    TypedAction.getInstance().actionPerformed(editor, 'Z', DataContext.EMPTY_CONTEXT)
+                    // Observe the actual typed command, but never supply an artificial
+                    // outer write command or bypass the production keyboard/undo path.
+                    var projectCommands = 0
+                    var nullProjectCommands = 0
+                    var otherProjectCommands = 0
+                    val connection = ApplicationManager.getApplication().messageBus.connect()
+                    val typed = try {
+                        connection.subscribe(CommandListener.TOPIC, object : CommandListener {
+                            override fun commandStarted(event: CommandEvent) {
+                                when {
+                                    event.project === project -> projectCommands++
+                                    event.project == null -> nullProjectCommands++
+                                    else -> otherProjectCommands++
+                                }
+                            }
+                        })
+                        editor.processKeyTyped(
+                            KeyEvent(editor.contentComponent, KeyEvent.KEY_TYPED, System.currentTimeMillis(),
+                                0, KeyEvent.VK_UNDEFINED, 'Z'),
+                        )
+                    } finally {
+                        connection.disconnect()
+                    }
+                    screenReaderCheckpoints += ScreenReaderCheckpoint(
+                        "keyboard production key event", typed, emptyList(),
+                        "projectCommands=$projectCommands nullProjectCommands=$nullProjectCommands " +
+                            "otherProjectCommands=$otherProjectCommands",
+                    )
+                    check(typed) { "keyboard production editor rejected the typed key event" }
                     check(idle.document.text == source.replaceRange(offset, offset + 1, "Z") &&
                         idleOwners.second.editor.document.text == idle.document.text) {
                         "keyboard typed edit: authoritative edit matched=" +
@@ -978,7 +1026,11 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                     }
                     screenReaderCheckpoints += ScreenReaderCheckpoint("keyboard typed edit", true, emptyList())
                     val undo = UndoManager.getInstance(project)
-                    check(undo.isUndoAvailable(idleOwners.first)) { "keyboard undo unavailable for primary owner" }
+                    check(undo.isUndoAvailable(idleOwners.first)) {
+                        "keyboard undo unavailable for primary owner " +
+                            "projectCommands=$projectCommands nullProjectCommands=$nullProjectCommands " +
+                            "otherProjectCommands=$otherProjectCommands"
+                    }
                     undo.undo(idleOwners.first)
                     check(idle.document.text == source) { "keyboard undo did not restore exact source" }
                     screenReaderCheckpoints += ScreenReaderCheckpoint("keyboard undo", true, emptyList())
@@ -2343,6 +2395,7 @@ A *rich* paragraph.
         val stage: String,
         val reached: Boolean,
         val observations: List<ScreenReaderObservation>,
+        val detail: String? = null,
     )
 
     private data class ScreenReaderObservation(
