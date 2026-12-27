@@ -154,6 +154,10 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                     "expectJcef=$expectJcef classPresent=${state.classPresent} supported=${state.supported} rendererFactories=$factories"
                 }
 
+                // Research-branch-only reproduction. This uses a real bundled
+                // plain-text editor before opening any MarkFlow-owned editor.
+                platformFormerFoldSoftWrapResearch()
+
                 val plain = createFixture("owned-runtime-plain.md", plainSource())
                 resourceSnapshots += resourceSnapshot("baseline", openFiles = 0)
 
@@ -814,6 +818,228 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                 // Also restore if owner construction or the pre-toggle discriminator fails.
                 onEdt { ScreenReader.setActive(initiallyActive) }
             }
+        }
+
+        /**
+         * #747 research only: distinguish a missing platform view invalidation
+         * from MarkFlow's projection, ScreenReader listener, or renderer. Use
+         * a disposable real bundled text editor and only the maintained public
+         * FoldingModelEx/EditorEx operations. Observe immediate raw geometry
+         * in the same EDT turn, before any caret move, edit, resize or setting
+         * change. A later genuine expansion of the fixture-owned fold is an
+         * independent positive control, not a proposed application workaround.
+         */
+        private fun platformFormerFoldSoftWrapResearch() {
+            val longLine = "visible word ".repeat(110).trimEnd()
+            val source = listOf("plain top", "fold start", longLine, "fold end", longLine, "tail caret here")
+                .joinToString("\n", postfix = "\n")
+            val fixture = createFixture("platform-former-fold-soft-wrap.txt", source)
+            val document = fixture.document
+            var editorUnderTest: EditorEx? = null
+            var witness: FoldRegion? = null
+            var enabledBefore: Boolean? = null
+            fun checkpoint(stage: String, valid: Boolean, detail: String) {
+                screenReaderCheckpoints += ScreenReaderCheckpoint("research747 $stage", valid, emptyList(), detail)
+                check(valid) { "platform former-fold soft-wrap research invalid: $stage / $detail" }
+            }
+            try {
+                val editors = openFile(fixture.file)
+                val bundled = editors.filterIsInstance<TextEditor>().single()
+                check(bundled !is MarkFlowOwnedNativeFileEditor)
+                val editor = bundled.editor as EditorEx
+                editorUnderTest = editor
+                val model = editor.foldingModel as FoldingModelEx
+                val initialMode = onEdt { ScreenReader.isActive() }
+                check(!initialMode)
+                onEdt {
+                    val providers = FileEditorProviderManager.getInstance().getProviderList(project, fixture.file)
+                    check(providers.none { it.editorTypeId == MarkFlowOwnedNativeFileEditorProvider.EDITOR_TYPE_ID })
+                    check(!NativeMarkFlowProductionLifecycle.hasControllerForDiagnostics(editor))
+                    check(MarkFlowOwnedNativeFileEditor.liveEditorCountForDiagnostics == 0)
+                    check(MarkFlowOwnedNativeFileEditor.livePresentationOwnerCountForDiagnostics == 0)
+                    val manager = project.getService(FileEditorManager::class.java)
+                    manager.setSelectedEditor(fixture.file, PLATFORM_TEXT_EDITOR_TYPE_ID)
+                    check(manager.getSelectedEditor(fixture.file) === bundled)
+                    check(editor.document === document)
+                    // Only the disposable fixture's initial soft-wrap preference
+                    // is set to establish the independent long-line controls.
+                    editor.settings.isUseSoftWraps = true
+                    editor.reinitSettings()
+                    editor.contentComponent.requestFocusInWindow()
+                }
+                fun pair(position: VisualPosition): Pair<Int, Int> = position.line to position.column
+                fun visualWraps(line: Int): Int =
+                    editor.offsetToVisualPosition(document.getLineEndOffset(line) - 2).line -
+                        editor.offsetToVisualPosition(document.getLineStartOffset(line)).line
+                fun visibleWrapEntries(line: Int): Int =
+                    editor.softWrapModel.getSoftWrapsForLine(line).count(editor.softWrapModel::isVisible)
+                fun repairMaintainedView() {
+                    model.rebuild()
+                    editor.reinitSettings()
+                    editor.repaint(0, document.textLength)
+                    editor.contentComponent.revalidate()
+                    editor.component.revalidate()
+                }
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+                var ready = onEdt {
+                    editor.contentComponent.isFocusOwner &&
+                        visualWraps(2) > 0 && visualWraps(4) > 0 &&
+                        visibleWrapEntries(2) > 0 && visibleWrapEntries(4) > 0
+                }
+                while (!ready && System.nanoTime() < deadline) {
+                    Thread.sleep(75)
+                    ready = onEdt {
+                        editor.contentComponent.isFocusOwner &&
+                            visualWraps(2) > 0 && visualWraps(4) > 0 &&
+                            visibleWrapEntries(2) > 0 && visibleWrapEntries(4) > 0
+                    }
+                }
+                checkpoint("bundled actual preflight", ready, onEdt {
+                    "bundledOnly=true markFlowOwners=0 focus=${editor.contentComponent.isFocusOwner} " +
+                        "hiddenLineBefore=${visualWraps(2)} visibleControlBefore=${visualWraps(4)} " +
+                        "hiddenEntriesBefore=${visibleWrapEntries(2)} visibleEntriesBefore=${visibleWrapEntries(4)}"
+                })
+                onEdt {
+                    enabledBefore = model.isFoldingEnabled
+                    check(enabledBefore == true)
+                    val stamp = document.modificationStamp
+                    val foldStart = document.getLineStartOffset(1)
+                    val foldEnd = document.getLineEndOffset(3)
+                    val tail = document.getLineStartOffset(5) + 3
+                    editor.caretModel.moveToOffset(tail)
+                    editor.selectionModel.setSelection(tail, tail + 2)
+                    val caret = editor.caretModel.primaryCaret
+                    val selection = editor.selectionModel.selectionStart to editor.selectionModel.selectionEnd
+                    val focus = java.awt.KeyboardFocusManager.getCurrentKeyboardFocusManager().focusOwner
+                    val wrapsEnabled = editor.settings.isUseSoftWraps
+                    model.runBatchFoldingOperationDoNotCollapseCaret {
+                        witness = model.addFoldRegion(foldStart, foldEnd, "fixture-owned foreign fold")
+                        requireNotNull(witness).isExpanded = false
+                    }
+                    val region = requireNotNull(witness)
+                    fun sameRegion(): Boolean = region.isValid && !region.isExpanded &&
+                        model.getFoldRegion(foldStart, foldEnd) === region
+                    fun sourceAndOwnerStable(): Boolean =
+                        document.text == source && document.modificationStamp == stamp &&
+                            editor.document === document && editor.caretModel.primaryCaret === caret &&
+                            editor.caretModel.offset == tail &&
+                            (editor.selectionModel.selectionStart to editor.selectionModel.selectionEnd) == selection &&
+                            editor.settings.isUseSoftWraps == wrapsEnabled &&
+                            editor.contentComponent.isFocusOwner &&
+                            java.awt.KeyboardFocusManager.getCurrentKeyboardFocusManager().focusOwner === focus &&
+                            ScreenReader.isActive() == initialMode &&
+                            !NativeMarkFlowProductionLifecycle.hasControllerForDiagnostics(editor)
+                    val foldedMapping = pair(editor.offsetToVisualPosition(tail))
+                    val foldedHiddenWraps = visualWraps(2)
+                    val foldedControlWraps = visualWraps(4)
+                    val foldedHiddenEntries = visibleWrapEntries(2)
+                    val foldedControlEntries = visibleWrapEntries(4)
+                    val foldedViewportWidth = editor.scrollingModel.visibleArea.width
+                    checkpoint("actual collapsed preflight",
+                        sameRegion() && model.isOffsetCollapsed(document.getLineStartOffset(2)) &&
+                            foldedHiddenWraps == 0 && foldedHiddenEntries == 0 &&
+                            foldedControlWraps > 0 && foldedControlEntries > 0 && sourceAndOwnerStable() &&
+                            pair(caret.visualPosition) == foldedMapping && foldedViewportWidth > 0,
+                        "foreignExact=${sameRegion()} hiddenFolded=$foldedHiddenWraps visibleControl=$foldedControlWraps " +
+                            "hiddenEntriesFolded=$foldedHiddenEntries visibleEntriesFolded=$foldedControlEntries " +
+                            "foldedCaret=${foldedMapping.first},${foldedMapping.second} " +
+                            "foldedViewportWidth=$foldedViewportWidth")
+
+                    // No MarkFlow lease, presentation owner, or ScreenReader
+                    // property change participates in this direct public API path.
+                    model.setFoldingEnabled(false)
+                    repairMaintainedView()
+                    val cachedRaw = pair(caret.visualPosition)
+                    val mappedRaw = pair(editor.offsetToVisualPosition(tail))
+                    val formerWraps = visualWraps(2)
+                    val controlWraps = visualWraps(4)
+                    val formerEntries = visibleWrapEntries(2)
+                    val controlEntries = visibleWrapEntries(4)
+                    val accessible = accessibleSourceStatus(editor, source)
+                    val rawViewportWidth = editor.scrollingModel.visibleArea.width
+                    val valid = !model.isFoldingEnabled && sameRegion() && sourceAndOwnerStable() &&
+                        cachedRaw == mappedRaw && mappedRaw.first > foldedMapping.first &&
+                        accessible.safe && controlWraps > 0 && controlEntries > 0 &&
+                        ((formerWraps == 0 && formerEntries == 0) || (formerWraps > 0 && formerEntries > 0))
+                    checkpoint("immediate raw wrap observation", valid,
+                        "reproduced=${formerWraps == 0 && formerEntries == 0} formerWraps=$formerWraps " +
+                            "formerEntries=$formerEntries visibleWraps=$controlWraps visibleEntries=$controlEntries " +
+                            "sourceSafe=${accessible.safe} sourceChars=${accessible.accessibleCharCount} " +
+                            "cachedCaretExact=${cachedRaw == mappedRaw} foreignExact=${sameRegion()} " +
+                            "sourceOwnerSettingsFocusStable=${sourceAndOwnerStable()} foldingSuspended=${!model.isFoldingEnabled} " +
+                            "viewportWidthBefore=$foldedViewportWidth viewportWidthAfter=$rawViewportWidth " +
+                            "viewportWidthChanged=${rawViewportWidth != foldedViewportWidth}")
+
+                    model.setFoldingEnabled(true)
+                    repairMaintainedView()
+                    val restoredCached = pair(caret.visualPosition)
+                    val restoredMapped = pair(editor.offsetToVisualPosition(tail))
+                    val restoredHiddenWraps = visualWraps(2)
+                    val restoredControlWraps = visualWraps(4)
+                    val restoredHiddenEntries = visibleWrapEntries(2)
+                    val restoredControlEntries = visibleWrapEntries(4)
+                    val restoredViewportWidth = editor.scrollingModel.visibleArea.width
+                    checkpoint("verified prior restoration",
+                        model.isFoldingEnabled && sameRegion() &&
+                            model.isOffsetCollapsed(document.getLineStartOffset(2)) && sourceAndOwnerStable() &&
+                            restoredCached == restoredMapped && restoredMapped == foldedMapping &&
+                            restoredHiddenWraps == foldedHiddenWraps && restoredControlWraps == foldedControlWraps &&
+                            restoredHiddenEntries == foldedHiddenEntries && restoredControlEntries == foldedControlEntries &&
+                            restoredViewportWidth == foldedViewportWidth,
+                        "priorEnabled=${model.isFoldingEnabled} foreignExact=${sameRegion()} " +
+                            "sourceOwnerSettingsFocusStable=${sourceAndOwnerStable()} " +
+                            "restoredCached=${restoredCached.first},${restoredCached.second} " +
+                            "restoredMapped=${restoredMapped.first},${restoredMapped.second} " +
+                            "restoredHidden=$restoredHiddenWraps restoredControl=$restoredControlWraps " +
+                            "restoredHiddenEntries=$restoredHiddenEntries restoredControlEntries=$restoredControlEntries " +
+                            "restoredViewportWidth=$restoredViewportWidth")
+
+                    // Separate control: genuine normal expansion of our own
+                    // fixture region after restoration and immediate capture.
+                    model.runBatchFoldingOperationDoNotCollapseCaret { region.isExpanded = true }
+                    val expandedWraps = visualWraps(2)
+                    val expandedEntries = visibleWrapEntries(2)
+                    checkpoint("normal fixture expansion control",
+                        region.isExpanded && model.getFoldRegion(foldStart, foldEnd) === region &&
+                            expandedWraps > 0 && expandedEntries > 0 && sourceAndOwnerStable(),
+                        "expandedWraps=$expandedWraps expandedEntries=$expandedEntries " +
+                            "sameRegion=${model.getFoldRegion(foldStart, foldEnd) === region} " +
+                            "sourceOwnerSettingsFocusStable=${sourceAndOwnerStable()}")
+                    model.runBatchFoldingOperationDoNotCollapseCaret { region.isExpanded = false }
+                    check(sameRegion() && sourceAndOwnerStable())
+                }
+            } finally {
+                try {
+                    val editor = editorUnderTest
+                    if (editor != null && !editor.isDisposed) onEdt {
+                        val model = editor.foldingModel as FoldingModelEx
+                        val prior = enabledBefore
+                        if (prior != null && model.isFoldingEnabled != prior) {
+                            model.setFoldingEnabled(prior)
+                            model.rebuild()
+                            editor.reinitSettings()
+                        }
+                        val region = witness
+                        if (region != null && region.isValid &&
+                            model.getFoldRegion(region.startOffset, region.endOffset) === region
+                        ) {
+                            model.runBatchFoldingOperationDoNotCollapseCaret { model.removeFoldRegion(region) }
+                        }
+                        Unit
+                    }
+                } finally {
+                    closeFile(fixture.file)
+                }
+            }
+            val disposeDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+            var disposed = onEdt { editorUnderTest?.isDisposed == true }
+            while (!disposed && System.nanoTime() < disposeDeadline) {
+                Thread.sleep(75)
+                disposed = onEdt { editorUnderTest?.isDisposed == true }
+            }
+            checkpoint("bundled fixture cleanup", disposed && MarkFlowOwnedNativeFileEditor.liveEditorCountForDiagnostics == 0 &&
+                MarkFlowOwnedNativeFileEditor.livePresentationOwnerCountForDiagnostics == 0,
+                "disposed=$disposed markFlowOwners=${MarkFlowOwnedNativeFileEditor.livePresentationOwnerCountForDiagnostics}")
         }
 
         private fun accessibleSourceStatus(editor: Editor, expected: String): AccessibleSourceStatus {

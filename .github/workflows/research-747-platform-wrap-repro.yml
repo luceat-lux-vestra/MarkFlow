@@ -1,0 +1,181 @@
+# Research only. Reproduce the public folding/soft-wrap boundary on a bundled
+# plain-text editor before exercising unchanged normal MarkFlow native probes.
+name: Research 747 platform soft-wrap reproduction
+on:
+  push:
+    branches: [research/747-platform-wrap-repro-v1]
+permissions:
+  contents: read
+  actions: read
+cache-mode: read
+jobs:
+  java-lts:
+    uses: $/.github/workflows/java-lts.yml
+    permissions: {}
+  package:
+    needs: java-lts
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 18
+    env:
+      JAVA_LTS_MAJOR: ${{ needs.java-lts.outputs.major }}
+      MARKFLOW_EXPECTED_CANONICAL_PLATFORM: '2026.3'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        with:
+          distribution: zulu
+          java-version: ${{ needs.java-lts.outputs.major }}
+          check-latest: true
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb
+        with:
+          cache-read-only: true
+      - name: Verify exact research-only scope and package
+        shell: bash
+        run: |
+          set -euo pipefail
+          parent=de8c0889c605181cee6887a7e91c54be7767ee6f
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          [[ "$(git show -s --format=%P HEAD)" == "$parent" ]]
+          [[ "$(git show -s --format=%T "$parent")" == fc1d451d60ee32a8f021dfa8a123c0b666620c4d ]]
+          expected=$'.github/workflows/research-747-platform-wrap-repro.yml\nsrc/main/kotlin/com/algorist/markflow/editor/native/OwnedNativeFileEditorRuntimeProbe.kt'
+          [[ "$(git diff --name-only "$parent" HEAD)" == "$expected" ]]
+          [[ "$(python3 .github/scripts/runtime-package.py platform)" == 2026.3 ]]
+          ./gradlew buildPlugin
+          python3 .github/scripts/runtime-package.py produce --source "$GITHUB_SHA" --platform 2026.3
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: research-747-exact-package
+          path: build/runtime-package
+          if-no-files-found: error
+  observe:
+    needs: [java-lts, package]
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 28
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mode: jcef-enabled
+            expect: 'true'
+            evidence: evidence-jcef.json
+          - mode: jcef-plugin-absent
+            expect: 'false'
+            evidence: evidence-no-jcef.json
+    env:
+      JAVA_LTS_MAJOR: ${{ needs.java-lts.outputs.major }}
+      SOURCE_SHA: ${{ github.sha }}
+      NATIVE_FLOOR_PLATFORM: '2026.3'
+      NATIVE_EXPECTED_IDE_BUILD: IU-263.7307.200
+      MODE: ${{ matrix.mode }}
+      EXPECT_JCEF: ${{ matrix.expect }}
+      EVIDENCE_FILE: ${{ matrix.evidence }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        with:
+          distribution: zulu
+          java-version: ${{ needs.java-lts.outputs.major }}
+          check-latest: true
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb
+        with:
+          cache-read-only: true
+      - name: Install existing pinned ARM64 probe dependency
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(uname -m)" == aarch64 && "$RUNNER_ARCH" == ARM64 ]]
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libegl1
+          ldconfig -p | grep -F libEGL.so.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: research-747-exact-package
+          path: build/runtime-package
+      - name: Actual bundled editor observation with unchanged canonical probe helper
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]]
+          EXPECTED_PACKAGE_SHA256="$(sha256sum build/runtime-package/plugin.zip | cut -d ' ' -f1)"
+          EXPECTED_MANIFEST_SHA256="$(sha256sum build/runtime-package/manifest.json | cut -d ' ' -f1)"
+          PROBE_MARKER_VALIDATOR="$GITHUB_WORKSPACE/.github/scripts/owned_native_evidence_markers.py"
+          PROBE_MARKER_VALIDATOR_SHA256="$(sha256sum "$PROBE_MARKER_VALIDATOR" | cut -d ' ' -f1)"
+          export EXPECTED_PACKAGE_SHA256 EXPECTED_MANIFEST_SHA256 PROBE_MARKER_VALIDATOR PROBE_MARKER_VALIDATOR_SHA256
+          bash .github/scripts/run-owned-native-file-editor-probe.sh "$MODE"
+      - name: Read independent platform-only observation (not a product fix verdict)
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ['RUNNER_TEMP']) / 'markflow-owned-native' / os.environ['MODE']
+          manifest = json.loads((root/'build/runtime-package/manifest.json').read_text())
+          evidence = json.loads((root/'build/owned-native-file-editor-runtime'/os.environ['EVIDENCE_FILE']).read_text())
+          assert manifest['source_sha'] == os.environ['SOURCE_SHA']
+          assert manifest['run_id'] == os.environ['GITHUB_RUN_ID'] and manifest['run_attempt'] == os.environ['GITHUB_RUN_ATTEMPT']
+          assert manifest['platform_version'] == '2026.3'
+          assert evidence['ideBuild'] == 'IU-263.7307.200' and evidence['expectJcef'] is (os.environ['EXPECT_JCEF'] == 'true')
+          assert evidence['selectedShell'] == 'MARKFLOW_OWNED_NATIVE_FILE_EDITOR_PRODUCTION'
+          names = ['bundled actual preflight', 'actual collapsed preflight', 'immediate raw wrap observation',
+                   'verified prior restoration', 'normal fixture expansion control', 'bundled fixture cleanup']
+          rows = [x for x in evidence.get('screenReaderCheckpoints', []) if x.get('stage', '').startswith('research747 ')]
+          print('Actual standalone platform observation:', json.dumps(rows, indent=2))
+          assert [x['stage'] for x in rows] == ['research747 ' + n for n in names], 'research missing a stage'
+          assert all(x.get('reached') is True and isinstance(x.get('detail'), str) for x in rows)
+          pre, folded, immediate, restored, expanded, cleanup = [
+              dict(w.split('=', 1) for w in x['detail'].split()) for x in rows
+          ]
+          assert pre['bundledOnly'] == 'true' and pre['markFlowOwners'] == '0' and pre['focus'] == 'true'
+          assert all(int(pre[k]) > 0 for k in ('hiddenLineBefore', 'visibleControlBefore', 'hiddenEntriesBefore', 'visibleEntriesBefore'))
+          assert folded['foreignExact'] == 'true' and int(folded['hiddenFolded']) == 0 and int(folded['visibleControl']) > 0
+          assert int(folded['hiddenEntriesFolded']) == 0 and int(folded['visibleEntriesFolded']) > 0
+          assert int(folded['foldedViewportWidth']) > 0
+          assert all(immediate[k] == 'true' for k in ('sourceSafe', 'cachedCaretExact', 'foreignExact',
+                      'sourceOwnerSettingsFocusStable', 'foldingSuspended'))
+          fixture = '\n'.join(['plain top', 'fold start', ('visible word '*110).rstrip(), 'fold end',
+                               ('visible word '*110).rstrip(), 'tail caret here']) + '\n'
+          assert int(immediate['sourceChars']) == len(fixture)
+          assert int(immediate['viewportWidthBefore']) == int(folded['foldedViewportWidth'])
+          assert int(immediate['viewportWidthAfter']) > 0
+          changed_width = int(immediate['viewportWidthAfter']) != int(immediate['viewportWidthBefore'])
+          assert immediate['viewportWidthChanged'] == str(changed_width).lower()
+          if changed_width:
+              print('Observation caveat: actual viewport width changed during folding-view refresh; equal-content visible control retained.')
+          former, entries = int(immediate['formerWraps']), int(immediate['formerEntries'])
+          assert int(immediate['visibleWraps']) > 0 and int(immediate['visibleEntries']) > 0
+          assert (former == 0 and entries == 0 and immediate['reproduced'] == 'true') or (
+              former > 0 and entries > 0 and immediate['reproduced'] == 'false')
+          assert all(restored[k] == 'true' for k in ('priorEnabled', 'foreignExact', 'sourceOwnerSettingsFocusStable'))
+          assert restored['restoredCached'] == restored['restoredMapped'] == folded['foldedCaret']
+          for a, b in (('restoredHidden', 'hiddenFolded'), ('restoredControl', 'visibleControl'),
+                       ('restoredHiddenEntries', 'hiddenEntriesFolded'), ('restoredControlEntries', 'visibleEntriesFolded'),
+                       ('restoredViewportWidth', 'foldedViewportWidth')):
+              assert int(restored[a]) == int(folded[b])
+          assert int(expanded['expandedWraps']) > 0 and int(expanded['expandedEntries']) > 0
+          assert expanded['sameRegion'] == expanded['sourceOwnerSettingsFocusStable'] == 'true'
+          assert cleanup['disposed'] == 'true' and cleanup['markFlowOwners'] == '0'
+          print('RESEARCH747_PLATFORM_OBSERVATION_COMPLETE '
+                f"mode={os.environ['MODE']} reproduced={immediate['reproduced']} "
+                f"formerWraps={former} formerEntries={entries} "
+                f"visibleWraps={immediate['visibleWraps']} expandedWraps={expanded['expandedWraps']} "
+                'plainBundledEditor=true sourceOwnerSettingsFocusRestored=true')
+          # The unchanged canonical helper, not this observation classifier,
+          # decides the normal product qualification. This branch is not a PR.
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: research-747-platform-observation-${{ matrix.mode }}
+          if-no-files-found: warn
+          path: |
+            ${{ runner.temp }}/markflow-owned-native/${{ matrix.mode }}/build/runtime-package/manifest.json
+            ${{ runner.temp }}/markflow-owned-native/${{ matrix.mode }}/build/runtime-package/installed-manifest.txt
+            ${{ runner.temp }}/markflow-owned-native/${{ matrix.mode }}/build/owned-native-file-editor-runtime/*.json
+            ${{ runner.temp }}/markflow-owned-native/${{ matrix.mode }}/.intellijPlatform/sandbox/MarkFlow/IU-2026.3/log*/idea.log
