@@ -95,6 +95,10 @@ internal class NativePresentationController(
     private val richPresentationEnabled: () -> Boolean = { !ScreenReader.isActive() },
     private val tablePresentation: NativeTablePresentationController =
         NativeTablePresentationController(editor, richPresentationEnabled),
+    // A dedicated lifetime, transferred to this owner. Tests can observe actual platform
+    // listener removal on this same lifetime without relying on the disposed-editor guard.
+    private val screenReaderListenerLifetime: Disposable =
+        Disposer.newDisposable("MarkFlow native screen reader listener"),
 ) : Disposable {
     private val ordinaryPresentation = NativeOrdinaryPresentationController(
         editor = editor,
@@ -104,9 +108,6 @@ internal class NativePresentationController(
         editor = editor,
         postMouseActivityReconciliation = ::schedulePostMouseActivityReconciliation,
     )
-    // Explicitly disposed by this owner, including legacy/direct dispose() callers that
-    // do not enter the IntelliJ Disposer tree. The listener is process-global.
-    private val screenReaderListenerLifetime = Disposer.newDisposable("MarkFlow native screen reader listener")
     private var disposed = false
     private var refreshRequestGeneration = 0L
     private var activityRefreshRequestGeneration = 0L
@@ -157,8 +158,9 @@ internal class NativePresentationController(
             }
             refreshNow()
         } catch (failure: Throwable) {
-            // Constructor failure must not strand listeners or child presentation owners whose
-            // lifetime was already registered against this controller before the initial refresh.
+            // Constructor failure must not strand registered editor listeners or child owners.
+            // Disposer calls this owner's dispose(), which explicitly retires the dedicated
+            // process-global listener lifetime before disposing the presentation owners.
             runCatching { Disposer.dispose(this) }
             throw failure
         }
@@ -305,6 +307,7 @@ internal class NativePresentationController(
                 try {
                     refreshNow()
                 } catch (cancelled: ProcessCanceledException) {
+                    // IntelliJ cancellation is control flow, not a logged refresh failure.
                     throw cancelled
                 } catch (failure: Exception) {
                     LOG.warn("MarkFlow native accessibility presentation refresh failed", failure)

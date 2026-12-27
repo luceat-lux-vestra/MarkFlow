@@ -59,9 +59,15 @@ class NativeDerivedPresentationControllerTest : BasePlatformTestCase() {
         val initial = ScreenReader.isActive()
         val runtime = DeferredRuntime(callbackOnCancel = true)
         val decodes = ArrayDeque<() -> Unit>()
-        ScreenReader.setActive(false)
+        val screenReaderLifetime = Disposer.newDisposable("screen reader lifetime witness")
+        Disposer.register(testRootDisposable, screenReaderLifetime)
+        var lifetimeNotifications = 0
         var parent: NativePresentationController? = null
         try {
+            ScreenReader.setActive(false)
+            ScreenReader.addPropertyChangeListener(ScreenReader.SCREEN_READER_ACTIVE_PROPERTY, screenReaderLifetime) {
+                lifetimeNotifications++
+            }
             val derived = NativeDerivedPresentationController(
                 editor = editor,
                 runtime = runtime,
@@ -69,7 +75,12 @@ class NativeDerivedPresentationControllerTest : BasePlatformTestCase() {
                 presentationWidthProvider = { 731 },
                 executeArtifactDecode = { decodes.addLast(it) },
             )
-            val owner = NativePresentationController(editor, configGeneration = { 1L }, derivedPresentation = derived)
+            val owner = NativePresentationController(
+                editor,
+                configGeneration = { 1L },
+                derivedPresentation = derived,
+                screenReaderListenerLifetime = screenReaderLifetime,
+            )
             parent = owner
             val originalPlan = owner.currentPlan!!.identity
             val old = runtime.rendered.toList()
@@ -111,13 +122,15 @@ class NativeDerivedPresentationControllerTest : BasePlatformTestCase() {
             assertEquals(source, editor.document.text)
             assertEquals(stamp, editor.document.modificationStamp)
 
-            // Existing native-controller tests also call dispose() directly. The global
-            // listener must retire under either path, then the parent Disposer can finish
-            // disposing registered editor listeners without disposing the runtime twice.
+            // A real platform listener sharing the exact lifetime is independent of the
+            // controller's disposed guard. It must receive both active transitions and no
+            // notifications after direct disposal, even though the platform is still toggled.
+            assertEquals(2, lifetimeNotifications)
             owner.dispose()
             val requestCount = runtime.rendered.size
             ScreenReader.setActive(true)
             ScreenReader.setActive(false)
+            assertEquals("global listener lifetime must be retired", 2, lifetimeNotifications)
             assertEquals(requestCount, runtime.rendered.size)
             Disposer.dispose(owner)
             parent = null
