@@ -35,6 +35,8 @@ MARKERS = {
         'keyboardSelectionEditUndo=true', 'screenReaderStateRestored=true', 'ownersReleased=true',
         'foldingLeaseSourceSafety=true', 'foldingLeaseBundledControl=true', 'foldingLeasePriorStateRestored=true',
         'foldingLeaseCaretGeometry=true', 'foldingLeaseFormerFoldKeyboardEditUndo=true', 'formerFoldNavigationReflow=true',
+        'foldingLeaseConflictDeferred=true', 'foldingLeaseSafeActivityRestored=true', 'foldingLeaseTerminalConflictDisposed=true',
+        'deferredRichOwnerIsolation=true', 'deferredLiveDetachSafety=true',
     ),
 }
 
@@ -45,6 +47,12 @@ SCOPED_SCREEN_READER_STAGES = (
     'lease soft wrap multicaret ON', 'lease soft wrap multicaret OFF',
     'former fold usability preflight', 'former fold horizontal caret navigation',
     'former fold keyboard selection', 'former fold keyboard edit', 'former fold project undo',
+    'former fold OFF conflicting caret deferred', 'former fold keyboard safe exit restored',
+    'former fold OFF multicaret selection deferred', 'former fold OFF overlapping selection alone deferred',
+    'former fold OFF deferred edit shifted foreign', 'former fold selection safe exit restored',
+    'former fold conflicting terminal owner disposed', 'deferred rich owner positive controls',
+    'deferred rich owners ON source', 'deferred conflicting owner raw sibling rich',
+    'deferred rich ordinary user exit restored', 'deferred live owner release after safe exit',
 )
 IMMEDIATE_WRAP_STAGE = 'lease soft wrap ON actual geometry'
 JCEF_LATE_STAGES = (

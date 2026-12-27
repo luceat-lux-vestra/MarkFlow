@@ -64,6 +64,12 @@ if [[ "$GITHUB_EVENT_NAME" = workflow_dispatch ]]; then
   if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e 'foldingLeaseCaretGeometry=true foldingLeaseFormerFoldKeyboardEditUndo=true formerFoldNavigationReflow=true' "$SOURCE_SHA" -- "$probe_source_path"; then
     fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires scoped former-fold navigation, edit and Undo evidence"
   fi
+  if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e 'foldingLeaseConflictDeferred=true foldingLeaseSafeActivityRestored=true foldingLeaseTerminalConflictDisposed=true' "$SOURCE_SHA" -- "$probe_source_path"; then
+    fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires conflicting-fold deferred restoration and owner disposal evidence"
+  fi
+  if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e 'deferredRichOwnerIsolation=true deferredLiveDetachSafety=true' "$SOURCE_SHA" -- "$probe_source_path"; then
+    fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires deferred rich-owner isolation and live-detach evidence"
+  fi
   if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e 'realBackendDecodeHeldBoth=true lateDecodedBothRejected=true lateDecodeOffRich=true' "$SOURCE_SHA" -- "$probe_source_path"; then
     fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires actual held backend artifact evidence"
   fi

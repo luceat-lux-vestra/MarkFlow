@@ -11,6 +11,8 @@ class OwnedScreenReaderFoldingLeaseTest {
         var enabled = initial
         var depth = 0
         var maxDepth = 0
+        var conflict = false
+        var captures = 0
         val effects = mutableListOf<String>()
         var onRefresh: () -> Unit = {}
         val lease = OwnedScreenReaderFoldingLease(
@@ -19,6 +21,12 @@ class OwnedScreenReaderFoldingLeaseTest {
                 check(depth == 0) { "nested folding state mutation" }
                 enabled = it
                 effects += "write:$it"
+            },
+            captureRestoreConflict = {
+                check(enabled)
+                captures++
+                val check: () -> Boolean = { conflict }
+                check
             },
             refreshGeometry = {
                 depth++
@@ -102,7 +110,7 @@ class OwnedScreenReaderFoldingLeaseTest {
     }
 
     @Test
-    fun failedExitInvalidationIsOwedUntilRetryEvenAfterFlagWasRestored() {
+    fun failedExitInvalidationRollsBackToSourceUntilSuccessfulRetry() {
         val m = Model(true)
         m.lease.reconcile(true)
         m.onRefresh = { if (m.enabled) error("synthetic restore layout failure") }
@@ -112,10 +120,14 @@ class OwnedScreenReaderFoldingLeaseTest {
         } catch (expected: IllegalStateException) {
             assertEquals("synthetic restore layout failure", expected.message)
         }
-        assertTrue(m.enabled)
+        assertFalse(m.enabled)
+        assertTrue(m.lease.sourceVisibilityRequired)
+        assertTrue(m.lease.restorationDeferred)
         m.onRefresh = {}
         m.lease.reconcile(false)
-        assertEquals(listOf("write:false", "refresh:false", "write:true", "refresh:true", "refresh:true"), m.effects)
+        assertEquals(listOf("write:false", "refresh:false", "write:true", "refresh:true", "write:false", "refresh:false",
+            "write:true", "refresh:true"), m.effects)
+        assertFalse(m.lease.sourceVisibilityRequired)
         m.lease.close()
         assertTrue(m.enabled)
     }
@@ -145,5 +157,107 @@ class OwnedScreenReaderFoldingLeaseTest {
         m.lease.close()
         assertFalse(m.enabled)
         assertEquals(listOf("write:false", "refresh:false"), m.effects)
+    }
+
+    @Test
+    fun conflictingRestoreRemainsSourceSafeUntilLaterOrdinaryActivity() {
+        val m = Model(true)
+        m.lease.reconcile(true)
+        assertEquals(1, m.captures)
+        m.conflict = true
+        m.lease.reconcile(false)
+        m.lease.reconcile(false)
+        assertFalse(m.enabled)
+        assertTrue(m.lease.sourceVisibilityRequired)
+        assertTrue(m.lease.restorationDeferred)
+        assertFalse(m.lease.prepareLiveRelease())
+        assertEquals(listOf("write:false", "refresh:false"), m.effects)
+        m.conflict = false
+        m.lease.reconcile(false)
+        assertTrue(m.enabled)
+        assertFalse(m.lease.sourceVisibilityRequired)
+        assertFalse(m.lease.restorationDeferred)
+        assertTrue(m.lease.prepareLiveRelease())
+        assertEquals(listOf("write:false", "refresh:false", "write:true", "refresh:true"), m.effects)
+    }
+
+    @Test
+    fun reenteringScreenReaderDoesNotReleaseDeferredOriginalPolicy() {
+        val m = Model(true)
+        m.lease.reconcile(true)
+        m.conflict = true
+        m.lease.reconcile(false)
+        m.lease.reconcile(true)
+        assertTrue(m.lease.sourceVisibilityRequired)
+        assertFalse(m.lease.restorationDeferred)
+        m.conflict = false
+        assertFalse(m.enabled)
+        m.lease.reconcile(false)
+        assertTrue(m.enabled)
+        assertEquals(1, m.captures)
+    }
+
+    @Test
+    fun externalReenableRecapturesLiveModelBeforeDisablingAgain() {
+        val m = Model(true)
+        m.lease.reconcile(true)
+        m.enabled = true
+        m.lease.reconcile(true)
+        assertEquals(2, m.captures)
+        assertFalse(m.enabled)
+        m.conflict = true
+        m.lease.reconcile(false)
+        assertTrue(m.lease.restorationDeferred)
+        assertFalse(m.enabled)
+    }
+
+    @Test
+    fun onlyTerminalEditorDestructionMaySkipConflictingRestoration() {
+        val m = Model(true)
+        m.lease.reconcile(true)
+        m.conflict = true
+        m.lease.reconcile(false)
+        assertFalse(m.lease.prepareLiveRelease())
+        m.lease.close(editorIsBeingReleased = true)
+        assertFalse(m.enabled)
+        assertTrue(m.lease.sourceVisibilityRequired)
+        assertFalse(m.lease.restorationDeferred)
+        m.conflict = false
+        m.lease.reconcile(false)
+        assertFalse(m.enabled)
+        assertEquals(listOf("write:false", "refresh:false"), m.effects)
+    }
+
+    @Test
+    fun failedLiveDetachKeepsTheOwnedLeaseRetryable() {
+        val m = Model(true)
+        m.lease.reconcile(true)
+        m.onRefresh = { if (m.enabled) error("synthetic restore failure") }
+        try {
+            m.lease.prepareLiveRelease()
+            fail("must reject live-detach on failed restoration")
+        } catch (expected: IllegalStateException) {
+            assertEquals("synthetic restore failure", expected.message)
+        }
+        assertFalse(m.enabled)
+        assertTrue(m.lease.sourceVisibilityRequired)
+        assertTrue(m.lease.restorationDeferred)
+        m.onRefresh = {}
+        m.lease.reconcile(false)
+        assertTrue(m.enabled)
+        assertTrue(m.lease.prepareLiveRelease())
+    }
+
+    @Test
+    fun caretBoundariesAndSelectionHalfOpenOverlap() {
+        assertFalse(blocksSafeFoldingRestoration(10, 20, 10, 10, 10))
+        assertFalse(blocksSafeFoldingRestoration(10, 20, 20, 20, 20))
+        assertFalse(blocksSafeFoldingRestoration(10, 20, 5, 5, 10))
+        assertFalse(blocksSafeFoldingRestoration(10, 20, 25, 20, 25))
+        assertTrue(blocksSafeFoldingRestoration(10, 20, 11, 11, 11))
+        assertTrue(blocksSafeFoldingRestoration(10, 20, 25, 5, 25))
+        assertTrue(blocksSafeFoldingRestoration(10, 20, 9, 9, 11))
+        assertTrue(blocksSafeFoldingRestoration(10, 20, 21, 19, 22))
+        assertFalse(blocksSafeFoldingRestoration(10, 10, 10, 9, 11))
     }
 }

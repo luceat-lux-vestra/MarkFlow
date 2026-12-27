@@ -110,6 +110,7 @@ internal class NativePresentationController(
         postMouseActivityReconciliation = ::schedulePostMouseActivityReconciliation,
     )
     private var disposed = false
+    private var ownedEditorBeingReleased = false
     private var refreshRequestGeneration = 0L
     private var activityRefreshRequestGeneration = 0L
     private var refreshesApplied = 0L
@@ -360,6 +361,9 @@ internal class NativePresentationController(
     private fun refreshActivityPresentation() {
         if (disposed || editor.isDisposed) return
         ApplicationManager.getApplication().assertIsDispatchThread()
+        // Recheck the deferred restoration only in a later settled EDT turn,
+        // not during the platform's synchronous caret/selection callback.
+        if (screenReaderFoldingLease?.restorationDeferred == true) scheduleRefresh()
         val plan = currentPlan ?: return
         if (!matchesCurrentIdentity(plan.identity)) return
 
@@ -386,6 +390,17 @@ internal class NativePresentationController(
         check(!editor.isDisposed) { "native editor is disposed" }
     }
 
+    internal fun prepareLiveRelease(): Boolean =
+        screenReaderFoldingLease?.prepareLiveRelease() != false
+
+    internal fun restorationDeferredForDiagnostics(): Boolean =
+        screenReaderFoldingLease?.restorationDeferred == true
+
+    internal fun prepareForOwnedEditorRelease() {
+        ApplicationManager.getApplication().assertIsDispatchThread()
+        ownedEditorBeingReleased = true
+    }
+
     override fun dispose() {
         if (disposed) return
         ApplicationManager.getApplication().assertIsDispatchThread()
@@ -403,9 +418,9 @@ internal class NativePresentationController(
             { hostResources?.dispose() },
             { derivedPresentation?.dispose() },
             { rawHtmlPresentation?.let(Disposer::dispose) },
-            // Restore the previous policy while the owned editor is still live,
-            // even if an earlier child fails. Never mask that earlier failure.
-            { screenReaderFoldingLease?.close() },
+            // Restore ordinary safe policy even if an earlier child fails. Only
+            // final owned editor destruction permits skipping an unsafe reenable.
+            { screenReaderFoldingLease?.close(ownedEditorBeingReleased) },
         )
     }
 

@@ -2,7 +2,6 @@ package com.algorist.markflow.editor.native
 
 import com.algorist.markflow.renderer.DerivedRendererRuntimeFactory
 import com.google.gson.GsonBuilder
-import com.intellij.ide.IdeBundle
 import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.actionSystem.DataContext
 import com.intellij.openapi.application.ApplicationInfo
@@ -807,7 +806,8 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                 // The initial soft-wrap observation is deliberately separate from
                 // successful actual source/caret/navigation/edit/Undo and reflow.
                 // No claim is made that previously hidden long lines wrap immediately.
-                val scopedGeometry = "foldingLeaseCaretGeometry=true foldingLeaseFormerFoldKeyboardEditUndo=true formerFoldNavigationReflow=true"
+                val scopedGeometry = "foldingLeaseCaretGeometry=true foldingLeaseFormerFoldKeyboardEditUndo=true formerFoldNavigationReflow=true " +
+                    "foldingLeaseConflictDeferred=true foldingLeaseSafeActivityRestored=true foldingLeaseTerminalConflictDisposed=true"
                 observeScreenReaderTransitions(initiallyActive) + " $leaseSafety $scopedGeometry " +
                     "initialFormerFoldSoftWrapComplete=$initiallyWrapped"
             } finally {
@@ -1299,6 +1299,10 @@ internal object OwnedNativeFileEditorRuntimeProbe {
          */
         private fun screenReaderFormerFoldSourceUsabilityDiagnostic() {
             check(!onEdt { ScreenReader.isActive() })
+            val baselineOwners = onEdt {
+                MarkFlowOwnedNativeFileEditor.liveEditorCountForDiagnostics to
+                    MarkFlowOwnedNativeFileEditor.livePresentationOwnerCountForDiagnostics
+            }
             val longLine = "ordinary words ".repeat(110).trimEnd()
             val source = listOf("plain top", "fold start", longLine, "fold end", longLine, "tail here")
                 .joinToString("\n", postfix = "\n")
@@ -1306,6 +1310,7 @@ internal object OwnedNativeFileEditorRuntimeProbe {
             val doc = fixture.document
             var cleanupEditor: EditorEx? = null
             var previousWrap: Boolean? = null
+            var terminalFixtureClosed = false
             fun checkpoint(stage: String, reached: Boolean, detail: String) {
                 screenReaderCheckpoints += ScreenReaderCheckpoint(stage, reached, emptyList(), detail)
             }
@@ -1439,6 +1444,162 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                             "hiddenWrapLines=${wraps(2)} exactDialogResponded=$confirmationHandled")
                     check(undoSafe) { "former-fold actual project Undo did not restore exact accessible source and foreign identity" }
                 }
+
+                val controller = onEdt { requireNotNull(NativeMarkFlowProductionLifecycle.ownedController(editor)) }
+                fun caretState(): List<List<Int>> = editor.caretModel.allCarets.map {
+                    listOf(it.offset, it.selectionStart, it.selectionEnd, it.leadSelectionOffset)
+                }
+                fun deferredSource(expected: String, start: Int, end: Int): Boolean {
+                    val raw = accessibleSourceStatus(editor, expected)
+                    return !ScreenReader.isActive() && controller.restorationDeferredForDiagnostics() &&
+                        !model.isFoldingEnabled && raw.safe && doc.text == expected &&
+                        model.getFoldRegion(start, end) === foreign && !foreign.isExpanded &&
+                        editor.caretModel.allCarets.all {
+                            val actual = it.visualPosition
+                            val mapped = editor.offsetToVisualPosition(it.offset)
+                            actual.line == mapped.line && actual.column == mapped.column
+                        }
+                }
+                // Exact V8 failure state: Undo has restored source; caret is still
+                // inside the previously collapsed foreign range when OFF arrives.
+                onEdt {
+                    val before = caretState()
+                    val stamp = doc.modificationStamp
+                    val focus = java.awt.KeyboardFocusManager.getCurrentKeyboardFocusManager().focusOwner
+                    check(before.any { it[0] > rangeStart && it[0] < rangeEnd })
+                    ScreenReader.setActive(false)
+                    val safe = deferredSource(source, rangeStart, rangeEnd) && caretState() == before &&
+                        doc.modificationStamp == stamp &&
+                        java.awt.KeyboardFocusManager.getCurrentKeyboardFocusManager().focusOwner === focus
+                    val refused = !NativeMarkFlowProductionLifecycle.releaseOwned(editor) &&
+                        NativeMarkFlowProductionLifecycle.ownedController(editor) === controller
+                    checkpoint("former fold OFF conflicting caret deferred", safe && refused,
+                        "sourceSafe=$safe liveDetachRefused=$refused foreignIdentity=true noCaretMove=true")
+                    check(safe && refused) { "OFF with a caret inside a foreign collapsed range did not safely defer" }
+                    // Actual normal keyboard action is the user-controlled escape
+                    // from the conflict, never a pre-OFF caret workaround.
+                    val context = editor.dataContext
+                    check(CommonDataKeys.PROJECT.getData(context) === project)
+                    EditorActionManager.getInstance().getActionHandler(IdeActions.ACTION_EDITOR_TEXT_END)
+                        .execute(editor, null, context)
+                    check(editor.caretModel.offset == doc.textLength && !editor.selectionModel.hasSelection())
+                }
+                fun awaitRestored(stage: String, expectedCaret: Int) {
+                    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+                    fun settled(): Boolean = onEdt {
+                        model.isFoldingEnabled && !controller.restorationDeferredForDiagnostics() &&
+                            editor.caretModel.offset == expectedCaret && !editor.selectionModel.hasSelection() &&
+                            doc.text == source && model.getFoldRegion(rangeStart, rangeEnd) === foreign &&
+                            !foreign.isExpanded && model.isOffsetCollapsed(rangeStart + 1)
+                    }
+                    var restored = settled()
+                    while (!restored && System.nanoTime() < deadline) {
+                        Thread.sleep(75)
+                        restored = settled()
+                    }
+                    checkpoint(stage, restored, "priorPolicyRestored=$restored foreignIdentity=$restored exactSource=$restored")
+                    check(restored) { "$stage did not settle from ordinary activity" }
+                }
+                awaitRestored("former fold keyboard safe exit restored", doc.textLength)
+
+                // A second independent caret and an overlapping selection protect
+                // source even when the primary caret itself is already outside.
+                val extra = onEdt {
+                    ScreenReader.setActive(true)
+                    val primary = editor.caretModel.primaryCaret
+                    check(primary.offset == doc.textLength)
+                    primary.setSelection(rangeEnd - 3, rangeEnd + 1)
+                    val extra = requireNotNull(editor.caretModel.addCaret(editor.offsetToLogicalPosition(offset), false))
+                    extra.setSelection(offset - 1, offset + 1)
+                    check(editor.caretModel.allCarets.size == 2 && editor.caretModel.primaryCaret === primary &&
+                        primary.offset > rangeEnd && primary.selectionStart < rangeEnd && primary.selectionEnd > rangeStart &&
+                        extra.offset > rangeStart && extra.offset < rangeEnd)
+                    val before = caretState()
+                    ScreenReader.setActive(false)
+                    val safe = deferredSource(source, rangeStart, rangeEnd) && caretState() == before &&
+                        editor.caretModel.allCarets.any { it === primary } && editor.caretModel.allCarets.any { it === extra }
+                    checkpoint("former fold OFF multicaret selection deferred", safe,
+                        "sourceSafe=$safe caretIdentities=$safe selectionsPreserved=$safe")
+                    check(safe) { "OFF with multiple carets/overlapping selection did not safely defer" }
+                    extra
+                }
+                fun awaitOrdinaryRefresh(before: Long) {
+                    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+                    var reached = onEdt { controller.evidenceSnapshot().refreshesApplied > before }
+                    while (!reached && System.nanoTime() < deadline) {
+                        Thread.sleep(75)
+                        reached = onEdt { controller.evidenceSnapshot().refreshesApplied > before }
+                    }
+                    check(reached) { "ordinary activity did not reach the deferred source reconciliation" }
+                }
+                var refreshBefore = onEdt {
+                    val before = controller.evidenceSnapshot().refreshesApplied
+                    editor.caretModel.removeCaret(extra)
+                    before
+                }
+                awaitOrdinaryRefresh(refreshBefore)
+                onEdt {
+                    val primary = editor.caretModel.primaryCaret
+                    val selectedOnly = editor.caretModel.allCarets.size == 1 && primary.offset > rangeEnd &&
+                        primary.selectionStart < rangeEnd && primary.selectionEnd > rangeStart &&
+                        deferredSource(source, rangeStart, rangeEnd)
+                    checkpoint("former fold OFF overlapping selection alone deferred", selectedOnly, "selectedOnly=$selectedOnly sourceSafe=$selectedOnly")
+                    check(selectedOnly) { "overlapping selection lost deferred source protection" }
+                }
+
+                // The captured foreign object is live, not a stale offset copy. Two
+                // synthetic authoritative edits shift its range and the selection;
+                // the ordinary document listener must preserve deferred visibility.
+                refreshBefore = onEdt {
+                    val before = controller.evidenceSnapshot().refreshesApplied
+                    WriteCommandAction.runWriteCommandAction(project) { doc.insertString(0, "X") }
+                    before
+                }
+                awaitOrdinaryRefresh(refreshBefore)
+                onEdt {
+                    val primary = editor.caretModel.primaryCaret
+                    val shifted = deferredSource("X$source", rangeStart + 1, rangeEnd + 1) &&
+                        primary.hasSelection() && primary.selectionStart < rangeEnd + 1 && primary.selectionEnd > rangeStart + 1
+                    checkpoint("former fold OFF deferred edit shifted foreign", shifted, "liveRegionShifted=$shifted rawExact=$shifted")
+                    check(shifted) { "deferred restoration did not follow live foreign fold offsets" }
+                }
+                refreshBefore = onEdt {
+                    val before = controller.evidenceSnapshot().refreshesApplied
+                    WriteCommandAction.runWriteCommandAction(project) { doc.deleteString(0, 1) }
+                    before
+                }
+                awaitOrdinaryRefresh(refreshBefore)
+                val outsideCaret = onEdt {
+                    val primary = editor.caretModel.primaryCaret
+                    check(deferredSource(source, rangeStart, rangeEnd) && primary.hasSelection() &&
+                        primary.selectionStart < rangeEnd && primary.selectionEnd > rangeStart)
+                    val outside = primary.offset
+                    check(outside >= rangeEnd)
+                    // Clear the remaining selected source as an ordinary selection
+                    // operation; this is independent of the interior-caret case.
+                    editor.selectionModel.removeSelection()
+                    check(editor.caretModel.offset == outside)
+                    outside
+                }
+                awaitRestored("former fold selection safe exit restored", outsideCaret)
+
+                // Separate actual terminal ownership test: no remaining live editor
+                // may observe the unsafe enabled flag while this owner is destroyed.
+                onEdt {
+                    ScreenReader.setActive(true)
+                    editor.caretModel.moveToOffset(offset)
+                    ScreenReader.setActive(false)
+                    check(deferredSource(source, rangeStart, rangeEnd))
+                }
+                closeFile(fixture.file)
+                terminalFixtureClosed = true
+                val terminal = onEdt {
+                    editor.isDisposed && !NativeMarkFlowProductionLifecycle.hasControllerForDiagnostics(editor) &&
+                        (MarkFlowOwnedNativeFileEditor.liveEditorCountForDiagnostics to
+                            MarkFlowOwnedNativeFileEditor.livePresentationOwnerCountForDiagnostics) == baselineOwners
+                }
+                checkpoint("former fold conflicting terminal owner disposed", terminal, "exactEditorDisposed=$terminal ownersReleased=$terminal")
+                check(terminal) { "conflicted terminal owner did not release its editor and presentation" }
             } finally {
                 try {
                     onEdt {
@@ -1451,7 +1612,7 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                         }
                     }
                 } finally {
-                    closeFile(fixture.file)
+                    if (!terminalFixtureClosed) closeFile(fixture.file)
                 }
             }
         }
@@ -1472,8 +1633,11 @@ internal object OwnedNativeFileEditorRuntimeProbe {
             check(editedFixtureUnchanged())
             val owner = checkNotNull(SwingUtilities.getWindowAncestor(editor.contentComponent))
             val originalWindows = Window.getWindows().toSet()
-            val title = IdeBundle.message("undo.dialog.title")
-            // Pinned platform UndoRedo.askUser uses IdeBundle "undo.command"
+            // The isolated actual IDE probe explicitly selects English. Avoid
+            // depending on the platform's internal localization bundle in the plugin.
+            check(java.util.Locale.getDefault().language == "en") { "fixture Undo dialog requires the pinned English runtime" }
+            val title = "Undo"
+            // Pinned platform UndoRedo.askUser uses "undo.command"
             // with the full command name plus '?'; the public description is
             // ActionsBundle "action.undo.description" with that same name.
             val description = undo.getUndoActionNameAndDescription(owned).second + "?"
@@ -1586,12 +1750,14 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                 stamp: Long,
                 active: Boolean,
                 stage: String,
+                expectedSource: String = source,
+                deferredOwnerIndex: Int? = null,
             ): List<ScreenReaderObservation> = onEdt {
                 check(ScreenReader.isActive() == active) {
                     "$stage: screen reader state expected=$active actual=${ScreenReader.isActive()}"
                 }
-                check(fixture.document.text == source && fixture.document.modificationStamp == stamp) {
-                    "$stage: authoritative source/stamp differs sourceEqual=${fixture.document.text == source} " +
+                check(fixture.document.text == expectedSource && fixture.document.modificationStamp == stamp) {
+                    "$stage: authoritative source/stamp differs sourceEqual=${fixture.document.text == expectedSource} " +
                         "expectedStamp=$stamp actualStamp=${fixture.document.modificationStamp}"
                 }
                 listOf(pair.first, pair.second).mapIndexed { index, owned ->
@@ -1606,11 +1772,11 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                     val identity = requireNotNull(ordinary.planIdentity) {
                         "$stage owner=$index: missing ordinary plan identity"
                     }
-                    check(identity.source == source && identity.modificationStamp == stamp &&
+                    check(identity.source == expectedSource && identity.modificationStamp == stamp &&
                         ordinary.planStatus == ProjectionPlanStatus.READY &&
                         table.planIdentity == identity && derived.planIdentity == identity) {
                         "$stage owner=$index: plan identity mismatch " +
-                            "sourceEqual=${identity.source == source} stampEqual=${identity.modificationStamp == stamp} " +
+                            "sourceEqual=${identity.source == expectedSource} stampEqual=${identity.modificationStamp == stamp} " +
                             "status=${ordinary.planStatus} tableEqual=${table.planIdentity == identity} " +
                             "derivedEqual=${derived.planIdentity == identity}"
                     }
@@ -1619,7 +1785,7 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                             "table=${table.tableModels} derived=${derived.derivedFragments}"
                     }
                     val foldingEnabled = (owned.editor.foldingModel as FoldingModelEx).isFoldingEnabled
-                    val sourceStatus = if (active) accessibleSourceStatus(owned.editor, source) else null
+                    val sourceStatus = if (active || index == deferredOwnerIndex) accessibleSourceStatus(owned.editor, expectedSource) else null
                     ScreenReaderObservation(
                         owned.editor.caretModel.offset,
                         ordinary.collapsedFolds, ordinary.headingInlays, ordinary.headingFullyConcealed,
@@ -1666,6 +1832,103 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                 screenReaderCheckpoints += ScreenReaderCheckpoint(stage, reached, result)
                 check(reached) { "$stage not reached: $result" }
                 return result
+            }
+
+            // A conflicted owned editor remains raw after global ScreenReader OFF,
+            // while a separate owner of the same Document restores its own rich
+            // behavior. Include actual host image and raw HTML positive controls;
+            // no network resources or foreign editor state are altered.
+            val deferredAsset = "screen-reader-deferred-local.png"
+            val deferredSource = source + "\n![local]($deferredAsset)\n\nBefore <span>safe content</span> after.\n"
+            val deferredFixture = createFixture("screen-reader-deferred-rich-owners.md", deferredSource)
+            val assetPath = deferredFixture.path.resolveSibling(deferredAsset)
+            val pixels = BufferedImage(2, 2, BufferedImage.TYPE_INT_RGB)
+            pixels.setRGB(0, 0, java.awt.Color.BLUE.rgb)
+            check(javax.imageio.ImageIO.write(pixels, "png", assetPath.toFile()))
+            val deferredOwners = openOwners(deferredFixture)
+            try {
+                val primaryEditor = deferredOwners.first.editor as EditorEx
+                val secondaryEditor = deferredOwners.second.editor as EditorEx
+                val primaryController = onEdt { requireNotNull(NativeMarkFlowProductionLifecycle.ownedController(primaryEditor)) }
+                val secondaryController = onEdt { requireNotNull(NativeMarkFlowProductionLifecycle.ownedController(secondaryEditor)) }
+                val foldStart = source.indexOf("Tail caret.")
+                val foldEnd = foldStart + "Tail caret.".length
+                val deferredStamp = onEdt { deferredFixture.document.modificationStamp }
+                val foreign = onEdt {
+                    primaryEditor.selectionModel.removeSelection()
+                    primaryEditor.caretModel.moveToOffset(deferredSource.length)
+                    var region: FoldRegion? = null
+                    primaryEditor.foldingModel.runBatchFoldingOperationDoNotCollapseCaret {
+                        region = primaryEditor.foldingModel.addFoldRegion(foldStart, foldEnd, "foreign deferred rich control")
+                        region?.isExpanded = false
+                    }
+                    requireNotNull(region).also { check(!it.isExpanded) }
+                }
+                fun resourceRich(controller: NativePresentationController): Boolean = onEdt {
+                    val host = requireNotNull(controller.hostResourceEvidenceSnapshot())
+                    val raw = requireNotNull(controller.rawHtmlEvidenceSnapshot())
+                    host.localImages == 1 && host.pendingImageLoads == 0 && host.decodedImages == 1 &&
+                        host.ownedImageInlays == 1 && host.ownedImageFolds == 1 &&
+                        raw.fragments == 1 && raw.pendingRequests == 0 && raw.decodedArtifacts == 1 &&
+                        raw.ownedInlays == 1 && raw.ownedFolds == 1
+                }
+                fun resourceFallback(controller: NativePresentationController): Boolean = onEdt {
+                    val host = requireNotNull(controller.hostResourceEvidenceSnapshot())
+                    val raw = requireNotNull(controller.rawHtmlEvidenceSnapshot())
+                    host.localImages == 1 && host.pendingImageLoads == 0 && host.decodedImages == 0 &&
+                        host.ownedImageInlays == 0 && host.ownedImageFolds == 0 &&
+                        raw.fragments == 1 && raw.pendingRequests == 0 && raw.decodedArtifacts == 0 &&
+                        raw.ownedInlays == 0 && raw.ownedFolds == 0
+                }
+                awaitObservation("deferred rich owner positive controls", 180, {
+                    sample(deferredFixture, deferredOwners, deferredStamp, false, "deferred rich owner positive controls", deferredSource)
+                }) { values -> rich(values) && resourceRich(primaryController) && resourceRich(secondaryController) }
+                onEdt { ScreenReader.setActive(true) }
+                val on = awaitObservation("deferred rich owners ON source", 10, {
+                    sample(deferredFixture, deferredOwners, deferredStamp, true, "deferred rich owners ON source", deferredSource)
+                }) { values -> fallback(values) && resourceFallback(primaryController) && resourceFallback(secondaryController) }
+                val target = foldStart + 3
+                onEdt {
+                    primaryEditor.caretModel.moveToOffset(target)
+                    check(primaryEditor.caretModel.offset == target)
+                    ScreenReader.setActive(false)
+                    check(primaryController.restorationDeferredForDiagnostics() && !secondaryController.restorationDeferredForDiagnostics())
+                }
+                awaitObservation("deferred conflicting owner raw sibling rich", 180, {
+                    sample(deferredFixture, deferredOwners, deferredStamp, false,
+                        "deferred conflicting owner raw sibling rich", deferredSource, deferredOwnerIndex = 0).also {
+                        check(fallback(listOf(it.first())) && resourceFallback(primaryController) &&
+                            it.first().requests == on.first().requests && it.first().caret == target &&
+                            onEdt { primaryController.restorationDeferredForDiagnostics() }) {
+                            "deferred owner exposed rich content, moved its caret or started fresh renderer work"
+                        }
+                    }
+                }) { values -> rich(listOf(values.last())) && resourceRich(secondaryController) }
+                onEdt {
+                    check(primaryEditor.foldingModel.getFoldRegion(foldStart, foldEnd) === foreign && !foreign.isExpanded)
+                    val blocked = !NativeMarkFlowProductionLifecycle.releaseOwned(primaryEditor)
+                    check(blocked && NativeMarkFlowProductionLifecycle.ownedController(primaryEditor) === primaryController)
+                    EditorActionManager.getInstance().getActionHandler(IdeActions.ACTION_EDITOR_TEXT_END)
+                        .execute(primaryEditor, null, primaryEditor.dataContext)
+                    check(primaryEditor.caretModel.offset == deferredSource.length)
+                }
+                awaitObservation("deferred rich ordinary user exit restored", 180, {
+                    sample(deferredFixture, deferredOwners, deferredStamp, false,
+                        "deferred rich ordinary user exit restored", deferredSource).also {
+                        check(it.first().caret == deferredSource.length)
+                    }
+                }) { values -> rich(values) && resourceRich(primaryController) && resourceRich(secondaryController) }
+                onEdt {
+                    check(!primaryController.restorationDeferredForDiagnostics() &&
+                        primaryEditor.foldingModel.getFoldRegion(foldStart, foldEnd) === foreign && !foreign.isExpanded)
+                    val detached = NativeMarkFlowProductionLifecycle.releaseOwned(primaryEditor)
+                    check(detached && !NativeMarkFlowProductionLifecycle.hasControllerForDiagnostics(primaryEditor) &&
+                        primaryEditor.foldingModel.isFoldingEnabled && !primaryEditor.isDisposed)
+                    screenReaderCheckpoints += ScreenReaderCheckpoint("deferred live owner release after safe exit", true, emptyList())
+                }
+            } finally {
+                closeOwners(deferredFixture, deferredOwners)
+                onEdt { ScreenReader.setActive(initiallyActive) }
             }
 
             val idle = createFixture("screen-reader-idle.md", source)
@@ -1924,7 +2187,7 @@ internal object OwnedNativeFileEditorRuntimeProbe {
             }
             return "twoOwnedEditors=true sameDocument=true ordinaryHeadingFoldControl=true idleOnFallback=true " +
                 "idleOffRich=true idleSourceStampCaretStable=true keyboardSelectionEditUndo=true " +
-                "screenReaderStateRestored=true ownersReleased=true $pendingMode"
+                "screenReaderStateRestored=true ownersReleased=true deferredRichOwnerIsolation=true deferredLiveDetachSafety=true $pendingMode"
         }
 
         private fun historyFixturePath(): Path =

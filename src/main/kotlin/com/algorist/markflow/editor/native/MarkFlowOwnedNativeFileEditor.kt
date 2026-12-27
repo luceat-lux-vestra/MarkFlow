@@ -122,8 +122,11 @@ internal class MarkFlowOwnedNativeFileEditor(
             presentationAttached = NativeMarkFlowProductionLifecycle.attachOwned(editor)
             NativeImagePasteOwner.register(editor)
         } catch (failure: Throwable) {
-            if (!editor.isDisposed) EditorFactory.getInstance().releaseEditor(editor)
-            liveEditors.decrementAndGet()
+            try {
+                dispose()
+            } catch (cleanupFailure: Throwable) {
+                if (failure !== cleanupFailure) failure.addSuppressed(cleanupFailure)
+            }
             throw failure
         }
     }
@@ -244,17 +247,26 @@ internal class MarkFlowOwnedNativeFileEditor(
         ApplicationManager.getApplication().assertIsDispatchThread()
         disposed = true
         pendingVerticalScrollOffset = null
-        cancelViewportRestoreRegistration()
-        NativeImagePasteOwner.unregister(editor)
-        try {
-            if (presentationAttached) {
-                NativeMarkFlowProductionLifecycle.releaseOwned(editor)
-                presentationAttached = false
-            }
-        } finally {
-            if (!editor.isDisposed) EditorFactory.getInstance().releaseEditor(editor)
-            liveEditors.decrementAndGet()
-        }
+        // Every teardown step is attempted, particularly final editor release.
+        // The terminal folding-lease path is valid only because this owner then
+        // destroys its exact editor even when an earlier cleanup throws.
+        completeNativePresentationDisposal(
+            { cancelViewportRestoreRegistration() },
+            { NativeImagePasteOwner.unregister(editor) },
+            {
+                if (presentationAttached) {
+                    NativeMarkFlowProductionLifecycle.releaseOwned(editor, editorBeingReleased = true)
+                    presentationAttached = false
+                }
+            },
+            {
+                if (!editor.isDisposed) EditorFactory.getInstance().releaseEditor(editor)
+                check(editor.isDisposed) { "owned native editor release did not dispose the exact editor" }
+            },
+            // A failed platform release must not make a still-live editor disappear
+            // from diagnostics. Count down only after actual editor disposal.
+            { if (editor.isDisposed) liveEditors.decrementAndGet() },
+        )
     }
 
     companion object {

@@ -273,6 +273,10 @@ def validate(workflow, helper):
         'fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires owned folding lease source safety evidence; the historical producer is missing that evidence or could not be inspected"',
         'if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e \'foldingLeaseCaretGeometry=true foldingLeaseFormerFoldKeyboardEditUndo=true formerFoldNavigationReflow=true\' "$SOURCE_SHA" -- "$probe_source_path"; then',
         'fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires scoped former-fold navigation, edit and Undo evidence"',
+        'if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e \'foldingLeaseConflictDeferred=true foldingLeaseSafeActivityRestored=true foldingLeaseTerminalConflictDisposed=true\' "$SOURCE_SHA" -- "$probe_source_path"; then',
+        'fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires conflicting-fold deferred restoration and owner disposal evidence"',
+        'if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e \'deferredRichOwnerIsolation=true deferredLiveDetachSafety=true\' "$SOURCE_SHA" -- "$probe_source_path"; then',
+        'fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires deferred rich-owner isolation and live-detach evidence"',
         'if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e \'realBackendDecodeHeldBoth=true lateDecodedBothRejected=true lateDecodeOffRich=true\' "$SOURCE_SHA" -- "$probe_source_path"; then',
         'fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires actual held backend artifact evidence"',
         '[[ "${PROBE_MARKER_VALIDATOR_SHA256:?}" =~ ^[0-9a-f]{64}$ ]] || fail',
@@ -544,6 +548,8 @@ def validate_screen_reader_evidence():
         'keyboardSelectionEditUndo=true', 'screenReaderStateRestored=true', 'ownersReleased=true',
         'foldingLeaseSourceSafety=true', 'foldingLeaseBundledControl=true', 'foldingLeasePriorStateRestored=true',
         'foldingLeaseCaretGeometry=true', 'foldingLeaseFormerFoldKeyboardEditUndo=true', 'formerFoldNavigationReflow=true',
+        'foldingLeaseConflictDeferred=true', 'foldingLeaseSafeActivityRestored=true', 'foldingLeaseTerminalConflictDisposed=true',
+        'deferredRichOwnerIsolation=true', 'deferredLiveDetachSafety=true',
     )
     initial = ('initialFormerFoldSoftWrapComplete=false',)
     initial_true = ('initialFormerFoldSoftWrapComplete=true',)
@@ -759,6 +765,8 @@ def main():
         (workflow, helper.replace("    'screen-reader-transition-two-editors',\n", '', 1)),
         (workflow, helper.replace("foldingLeaseSourceSafety=true foldingLeaseBundledControl=true foldingLeasePriorStateRestored=true", "other-marker=true", 1)),
         (workflow, helper.replace("foldingLeaseCaretGeometry=true foldingLeaseFormerFoldKeyboardEditUndo=true formerFoldNavigationReflow=true", "other-marker=true", 1)),
+        (workflow, helper.replace("foldingLeaseConflictDeferred=true foldingLeaseSafeActivityRestored=true foldingLeaseTerminalConflictDisposed=true", "other-marker=true", 1)),
+        (workflow, helper.replace("deferredRichOwnerIsolation=true deferredLiveDetachSafety=true", "other-marker=true", 1)),
         (workflow, helper.replace("realBackendDecodeHeldBoth=true lateDecodedBothRejected=true lateDecodeOffRich=true", "other-marker=true", 1)),
         (workflow, helper.replace('python3 -I "$PROBE_MARKER_VALIDATOR" "$evidence" "$expect_jcef"', 'true', 1)),
         (workflow, helper.replace('\nset -Eeuo pipefail\n', '\nset -Euo pipefail\n', 1)),

@@ -12,6 +12,7 @@ import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.util.Key
+import com.intellij.util.ui.accessibility.ScreenReader
 import java.util.IdentityHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -46,14 +47,17 @@ internal object NativeMarkFlowProductionLifecycle {
         var hostResources: NativeHostResourcePresentationController? = null
         var derivedPresentation: NativeDerivedPresentationController? = null
         var rawHtmlPresentation: NativeRawHtmlPresentationController? = null
+        val foldingLease = OwnedScreenReaderFoldingLease.forOwnedEditor(editor)
         return try {
-            hostResources = NativeHostResourcePresentationController(editor)
+            val richEnabled = { !ScreenReader.isActive() && foldingLease?.sourceVisibilityRequired != true }
+            hostResources = NativeHostResourcePresentationController(editor, richPresentationEnabled = richEnabled)
             derivedPresentation = NativeDerivedPresentationController(
                 editor = editor,
                 runtime = null,
                 runtimeProvider = ::createRendererRuntimeOrNull,
+                richPresentationEnabled = richEnabled,
             )
-            rawHtmlPresentation = NativeRawHtmlPresentationController(editor)
+            rawHtmlPresentation = NativeRawHtmlPresentationController(editor, richPresentationEnabled = richEnabled)
             val controller = NativePresentationController(
                 editor = editor,
                 configGeneration = {
@@ -62,7 +66,8 @@ internal object NativeMarkFlowProductionLifecycle {
                 derivedPresentation = derivedPresentation,
                 hostResources = hostResources,
                 rawHtmlPresentation = rawHtmlPresentation,
-                screenReaderFoldingLease = OwnedScreenReaderFoldingLease.forOwnedEditor(editor),
+                richPresentationEnabled = richEnabled,
+                screenReaderFoldingLease = foldingLease,
             )
             editor.putUserData(controllerKey, controller)
             true
@@ -71,6 +76,10 @@ internal object NativeMarkFlowProductionLifecycle {
             throw failure
         } catch (failure: Throwable) {
             cleanupPartial(rawHtmlPresentation, derivedPresentation, hostResources)
+            // A constructor that could not retire its source lease must not leave
+            // a live ownerless editor disabled. The owning FileEditor constructor
+            // releases its editor on this terminal attachment failure.
+            if (foldingLease?.sourceVisibilityRequired == true) throw failure
             LOG.warn(
                 "MarkFlow native production presentation could not attach; exact source editor remains available",
                 failure,
@@ -79,9 +88,21 @@ internal object NativeMarkFlowProductionLifecycle {
         }
     }
 
-    private fun releaseController(editor: Editor): Boolean {
+    private fun releaseController(editor: Editor, editorBeingReleased: Boolean): Boolean {
         ApplicationManager.getApplication().assertIsDispatchThread()
         val controller = controller(editor) ?: return false
+        if (!editorBeingReleased) {
+            val prepared = try {
+                controller.prepareLiveRelease()
+            } catch (cancelled: ProcessCanceledException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                LOG.warn("MarkFlow live editor presentation detach deferred after restoration failure", failure)
+                return false
+            }
+            if (!prepared) return false
+        }
+        if (editorBeingReleased) controller.prepareForOwnedEditorRelease()
         editor.putUserData(controllerKey, null)
         runCatching { Disposer.dispose(controller) }
             .onFailure { failure -> LOG.warn("MarkFlow native production presentation dispose failed", failure) }
@@ -107,14 +128,15 @@ internal object NativeMarkFlowProductionLifecycle {
         return true
     }
 
-    fun releaseOwned(editor: Editor): Boolean {
+    fun releaseOwned(editor: Editor, editorBeingReleased: Boolean = false): Boolean {
         if (!ApplicationManager.getApplication().isDispatchThread) {
+            check(!editorBeingReleased) { "terminal owned editor release must be synchronous on its owner EDT" }
             ApplicationManager.getApplication().invokeLater { releaseOwned(editor) }
             return false
         }
         val owned = ownedControllers[editor] ?: return false
         if (controller(editor) !== owned) return false
-        if (!releaseController(editor)) return false
+        if (!releaseController(editor, editorBeingReleased)) return false
         ownedControllers.remove(editor)
         liveOwnedControllers.decrementAndGet()
         return true

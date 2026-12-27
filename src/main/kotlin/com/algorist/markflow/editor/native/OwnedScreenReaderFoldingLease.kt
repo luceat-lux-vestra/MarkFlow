@@ -7,15 +7,25 @@ import com.intellij.openapi.editor.ex.FoldingModelEx
 
 /**
  * Lease the folding visibility mode of one owned editor, never its regions.
- * The previous policy is restored on exit or owner disposal; no folding callback is registered.
+ * Restore only when doing so cannot conceal an active caret/selection in a foreign
+ * collapsed region. Otherwise the owned editor keeps the source-safe lease until
+ * ordinary settled activity can retry, or it is actually being destroyed.
  */
 internal class OwnedScreenReaderFoldingLease(
     private val readEnabled: () -> Boolean,
     private val writeEnabled: (Boolean) -> Unit,
     private val refreshGeometry: () -> Unit,
     private val assertOwnerThread: () -> Unit = {},
+    private val captureRestoreConflict: () -> (() -> Boolean) = { { false } },
 ) {
     private var previousEnabled: Boolean? = null
+    private var restoreConflict: (() -> Boolean)? = null
+    private var editorBeingReleased = false
+    @Volatile
+    var sourceVisibilityRequired: Boolean = false
+        private set
+    var restorationDeferred: Boolean = false
+        private set
     private var geometryDirty = false
     private var draining = false
     private var requestedMode: Boolean? = null
@@ -29,9 +39,30 @@ internal class OwnedScreenReaderFoldingLease(
         drain()
     }
 
-    fun close() {
+    /** Restore successfully before allowing a detached but still-live editor. */
+    fun prepareLiveRelease(): Boolean {
+        assertOwnerThread()
+        if (closed) return true
+        if (draining || hasRestoreConflict()) return false
+        try {
+            close()
+        } catch (failure: Throwable) {
+            // A failed live-detach preflight leaves the existing controller/lease
+            // owned and able to retry on later ordinary activity.
+            closing = false
+            requestedMode = null
+            throw failure
+        }
+        return closed
+    }
+
+    fun close(editorIsBeingReleased: Boolean = false) {
         assertOwnerThread()
         if (closed) return
+        check(editorIsBeingReleased || !hasRestoreConflict()) {
+            "cannot retire a source-safe folding lease while an active caret/selection conflicts"
+        }
+        editorBeingReleased = editorBeingReleased || editorIsBeingReleased
         closing = true
         requestedMode = false
         drain()
@@ -64,22 +95,66 @@ internal class OwnedScreenReaderFoldingLease(
 
     private fun acquire() {
         if (previousEnabled == null) previousEnabled = readEnabled()
+        sourceVisibilityRequired = true
+        restorationDeferred = false
+        // The platform returns no fold regions while disabled. Snapshot references
+        // while enabled; public add/create APIs reject new normal/custom folds while
+        // disabled, and live region references track later offsets/state/invalidation.
         try {
+            if (readEnabled()) restoreConflict = captureRestoreConflict()
             applyEnabled(false)
         } catch (failure: Throwable) {
             try {
                 restore()
             } catch (restorationFailure: Throwable) {
-                failure.addSuppressed(restorationFailure)
+                if (failure !== restorationFailure) failure.addSuppressed(restorationFailure)
             }
             throw failure
         }
     }
 
+    private fun hasRestoreConflict(): Boolean =
+        previousEnabled == true && (restoreConflict?.invoke() ?: false)
+
     private fun restore() {
         val prior = previousEnabled ?: return
-        applyEnabled(prior)
+        if (hasRestoreConflict()) {
+            // Turning the flag on would make the platform map a live caret into a
+            // collapsed region without its normal caret-collapse transition. Do not
+            // move carets, alter foreign folds or evaluate the broken enabled view.
+            applyEnabled(false)
+            restorationDeferred = true
+            if (closing) {
+                check(editorBeingReleased) { "cannot restore conflicting folding policy on a live editor" }
+                // The owned FileEditor now releases this exact editor in its finally
+                // block. Keep safe source until destruction, not an invalid enabled view.
+                previousEnabled = null
+                restoreConflict = null
+                restorationDeferred = false
+            }
+            return
+        }
+        // Reinit may synchronously notify caret listeners. The raw lease remains
+        // active until success, but no redundant deferred retry is scheduled.
+        restorationDeferred = false
+        try {
+            applyEnabled(prior)
+        } catch (failure: Throwable) {
+            // Never leave the rich path enabled after a failed restoration refresh.
+            restorationDeferred = true
+            if (prior) {
+                try {
+                    applyEnabled(false)
+                } catch (recoveryFailure: Throwable) {
+                    if (failure !== recoveryFailure) failure.addSuppressed(recoveryFailure)
+                }
+            }
+            throw failure
+        }
         previousEnabled = null
+        restoreConflict = null
+        restorationDeferred = false
+        sourceVisibilityRequired = false
     }
 
     private fun applyEnabled(enabled: Boolean) {
@@ -114,7 +189,41 @@ internal class OwnedScreenReaderFoldingLease(
                     nativeEditor.component.revalidate()
                 },
                 assertOwnerThread = { ApplicationManager.getApplication().assertIsDispatchThread() },
+                captureRestoreConflict = {
+                    check(model.isFoldingEnabled) { "capture folding regions before suspending the model" }
+                    val regions = model.allFoldRegions.toList()
+                    val conflict: () -> Boolean = {
+                        val carets = nativeEditor.caretModel.allCarets
+                        regions.any { region ->
+                            // The original region object must still belong to this model.
+                            // Public exact lookup is available while folding is disabled;
+                            // allFoldRegions is deliberately empty. Never alter the region.
+                            region.isValid && !region.isExpanded && region.startOffset < region.endOffset &&
+                                model.getFoldRegion(region.startOffset, region.endOffset) === region &&
+                                carets.any { caret ->
+                                    blocksSafeFoldingRestoration(
+                                        region.startOffset, region.endOffset, caret.offset,
+                                        caret.selectionStart, caret.selectionEnd,
+                                    )
+                                }
+                        }
+                    }
+                    conflict
+                },
             )
         }
     }
 }
+
+
+/** A fold-boundary caret is legal; interior carets or selected source must remain visible. */
+internal fun blocksSafeFoldingRestoration(
+    foldStart: Int,
+    foldEnd: Int,
+    caretOffset: Int,
+    selectionStart: Int,
+    selectionEnd: Int,
+): Boolean =
+    foldStart < foldEnd &&
+        (caretOffset > foldStart && caretOffset < foldEnd ||
+            selectionStart < selectionEnd && selectionStart < foldEnd && selectionEnd > foldStart)
