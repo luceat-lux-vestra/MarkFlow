@@ -62,6 +62,7 @@ internal object NativeMarkFlowProductionLifecycle {
                 derivedPresentation = derivedPresentation,
                 hostResources = hostResources,
                 rawHtmlPresentation = rawHtmlPresentation,
+                screenReaderFoldingLease = OwnedScreenReaderFoldingLease.forOwnedEditor(editor),
             )
             editor.putUserData(controllerKey, controller)
             true
