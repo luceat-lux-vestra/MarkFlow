@@ -146,6 +146,78 @@ class NativeDerivedPresentationControllerTest : BasePlatformTestCase() {
         }
     }
 
+    fun testHeldValidDecodedArtifactAcknowledgesStaleRejection() =
+        verifyHeldStaleDecodeProof(validPng = true)
+
+    fun testHeldInvalidArtifactCannotAcknowledgeSuccessfulStaleDecodeRejection() =
+        verifyHeldStaleDecodeProof(validPng = false)
+
+    private fun verifyHeldStaleDecodeProof(validPng: Boolean) {
+        myFixture.configureByText("held-stale-decode.md", representativeSource())
+        val editor = myFixture.editor
+        editor.caretModel.moveToOffset(editor.document.text.indexOf("Plain body") + 2)
+        val source = editor.document.text
+        val stamp = editor.document.modificationStamp
+        val caret = editor.caretModel.offset
+        val runtime = DeferredRuntime()
+        val decodes = ArrayDeque<() -> Unit>()
+        val controller = NativeDerivedPresentationController(
+            editor = editor,
+            runtime = runtime,
+            settingsProvider = { runtimeSettings() },
+            richPresentationEnabled = { true },
+            presentationWidthProvider = { 731 },
+            executeArtifactDecode = { decodes.addLast(it) },
+        )
+        val property = OwnedNativeFileEditorRuntimeProbe.OUTPUT_PROPERTY
+        val previous = System.getProperty(property)
+        try {
+            // Exercise the existing guarded diagnostic boundary; no probe startup
+            // or real filesystem output is invoked by this fixture.
+            System.setProperty(property, "held-stale-decode-test-only")
+            controller.applyPlan(plan(configGeneration = 1L))
+            val hold = controller.armArtifactDecodeHoldForDiagnostics()
+            val math = runtime.rendered.single {
+                it.request.kind.wireName == "katex" && it.request.configJson.contains("\"displayMode\":false")
+            }
+            val valid = successWithPng(math.request)
+            val result = if (validPng) valid else valid.copy(
+                presentationArtifact = requireNotNull(valid.presentationArtifact).copy(
+                    contentBase64 = Base64.getEncoder().encodeToString(byteArrayOf(1, 2, 3, 4)),
+                ),
+            )
+            math.callback(result)
+            assertEquals(NativeArtifactDecodeHold.Witness("KATEX_INLINE", 1, 1), hold.witness)
+            assertTrue("captured decode must not run before release", decodes.isEmpty())
+
+            controller.revokeForSource()
+            val before = controller.evidenceSnapshot()
+            hold.release()
+            assertTrue(hold.released)
+            assertEquals(1, decodes.size)
+            decodes.removeFirst().invoke()
+            UIUtil.dispatchAllInvocationEvents()
+
+            val stale = controller.evidenceSnapshot()
+            assertEquals(before.staleResultsRejected + 1, stale.staleResultsRejected)
+            assertEquals(before.missingArtifacts, stale.missingArtifacts)
+            assertEquals("only a successfully decoded stale artifact is diagnostic proof", validPng, hold.staleRejected)
+            assertEquals(0, stale.decodedArtifacts)
+            assertEquals(0, stale.ownedInlays)
+            assertEquals(0, stale.ownedFolds)
+            assertEquals(0, stale.pendingRequests)
+            assertEquals(source, editor.document.text)
+            assertEquals(stamp, editor.document.modificationStamp)
+            assertEquals(caret, editor.caretModel.offset)
+        } finally {
+            try {
+                Disposer.dispose(controller)
+            } finally {
+                if (previous == null) System.clearProperty(property) else System.setProperty(property, previous)
+            }
+        }
+    }
+
     fun testScreenReaderLayoutFailureStillRevokesExistingOwnersAndPendingDecode() =
         verifyFailedScreenReaderTransition(failPlanning = false)
 

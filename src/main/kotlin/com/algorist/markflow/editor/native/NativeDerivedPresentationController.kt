@@ -697,7 +697,9 @@ internal class NativeDerivedPresentationController(
                     (mermaidGeneration != null && mermaidGeneration != mermaidDecodeGeneration)
                 ) {
                     staleResultsRejected += 1
-                    heldWitness?.acknowledgeStaleRejection()
+                    // A failed decode is still stale, but cannot prove that a valid
+                    // decoded artifact was prevented from installing rich presentation.
+                    if (decodedArtifact != null) heldWitness?.acknowledgeStaleRejection()
                     return@invokeLater
                 }
                 if (decodedArtifact == null) {
