@@ -1,0 +1,96 @@
+# Research-only observations; never merge to main or product PR.
+name: Research 736 V15 layout recovery
+on:
+  push:
+    branches: [research/736-v15-layout-recovery]
+permissions:
+  contents: read
+jobs:
+  java-lts:
+    uses: $/.github/workflows/java-lts.yml
+    permissions: {}
+  observe:
+    needs: java-lts
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        with:
+          distribution: zulu
+          java-version: ${{ needs.java-lts.outputs.major }}
+          check-latest: true
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb
+        with:
+          cache-read-only: true
+      - name: Verify exact unmodified V15 product and isolated test scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          parent=30dfc79a2187020953f6425d2f370d96528e9cb8
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          [[ "$(git show -s --format=%P HEAD)" == "$parent" ]]
+          [[ "$(git show -s --format=%T "$parent")" == 50505d7c4e11157cbfae801db56414358ce0c6d0 ]]
+          expected=$'.github/workflows/research-736-v15-layout-recovery.yml\nsrc/test/kotlin/com/algorist/markflow/editor/native/NativeAccessibilityRecoveryResearchTest.kt'
+          [[ "$(git diff --name-only "$parent" HEAD)" == "$expected" ]]
+          [[ "$(python3 .github/scripts/runtime-package.py platform)" == 2026.3 ]]
+          printf 'RESEARCH_PARENT_SOURCE=%s\nRESEARCH_PARENT_TREE=%s\nRESEARCH_HEAD=%s\n' "$parent" "$(git show -s --format=%T "$parent")" "$GITHUB_SHA"
+      - name: Observe existing failure and bounded variants in pinned BasePlatformTestCase (not product qualification)
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v Xvfb
+          Xvfb :99 -screen 0 1920x1080x24 >"$RUNNER_TEMP/research-736-v15-layout-xvfb.log" 2>&1 &
+          xvfb_pid=$!
+          trap 'kill "$xvfb_pid" 2>/dev/null || true' EXIT
+          export DISPLAY=:99
+          for attempt in {1..30}; do
+            test -S /tmp/.X11-unix/X99 && break
+            sleep 0.2
+          done
+          test -S /tmp/.X11-unix/X99
+          ./gradlew -I .github/scripts/test-progress.init.gradle test --tests 'com.algorist.markflow.editor.native.NativeAccessibilityRecoveryResearchTest' | tee "$RUNNER_TEMP/research-736-v15-layout-test.log"
+      - name: Classify exact observations and bounded variant results
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, xml.etree.ElementTree as ET
+          path = pathlib.Path("build/test-results/test/TEST-com.algorist.markflow.editor.native.NativeAccessibilityRecoveryResearchTest.xml")
+          root = ET.parse(path).getroot()
+          cases = {case.attrib["name"]: case for case in root.findall("testcase")}
+          expected = {
+              "testObserveOldRecoverableOnFailureConcealsForeignSourceAndDisablesExactLink",
+              "testObserveSingleBoundedRawGeometryRetryCanEstablishActualSourceVisibility",
+              "testObservePersistentRawGeometryFailureStillRequiresVerifiedPriorRollback",
+              "testObserveControlFlowDoesNotRetryAndPreservesExactRollbackIdentity",
+          }
+          assert set(cases) == expected, f"incomplete research fixture: {set(cases)}"
+          output = "\n".join(e.text or "" for e in root.findall("system-out"))
+          print(output)
+          expected_markers = (
+              "RESEARCH_736_V15_ON_RED=true ordinaryRecoveryReturned=true foreignConcealed=true foreignIdentity=true caretGeometryExact=true exactLinkUnavailable=true sourceExact=true",
+              "RESEARCH_736_V15_LATER_RETRY=true rawVisible=true caretGeometryExact=true exactLinkRestored=true foreignIdentity=true sourceExact=true",
+              "RESEARCH_736_V15_BOUNDED_TRANSIENT=true attempts=2 rawVisible=true caretGeometryExact=true foreignIdentity=true sourceExact=true",
+              "RESEARCH_736_V15_BOUNDED_PERSISTENT=true attempts=2 verifiedPriorGeometry=true foreignConcealed=true failureIdentity=true sourceExact=true",
+              "RESEARCH_736_V15_BOUNDED_CONTROL=true attempts=1 verifiedPriorGeometry=true cancellationIdentity=true foreignIdentity=true sourceExact=true",
+          )
+          for marker in expected_markers:
+              assert output.count(marker) == 1, f"unproven research marker: {marker}"
+          assert all(not any(case.find(tag) is not None for tag in ("failure", "error", "skipped")) for case in cases.values())
+          print("RESEARCH_ONLY_V15_LAYOUT_RECOVERY_AND_HOST_OBSERVATIONS_NOT_PRODUCT_PASS")
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: research-736-v15-layout-recovery
+          path: |
+            build/test-results/test/TEST-com.algorist.markflow.editor.native.NativeAccessibilityRecoveryResearchTest.xml
+            ${{ runner.temp }}/research-736-v15-layout-test.log
+            ${{ runner.temp }}/research-736-v15-layout-xvfb.log
+          if-no-files-found: warn
+          retention-days: 7
