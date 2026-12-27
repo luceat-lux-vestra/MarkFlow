@@ -386,26 +386,43 @@ internal class NativePresentationController(
     override fun dispose() {
         if (disposed) return
         ApplicationManager.getApplication().assertIsDispatchThread()
-        try {
-            Disposer.dispose(screenReaderListenerLifetime)
-            refreshRequestGeneration += 1
-            activityRefreshRequestGeneration += 1
-            ordinaryPresentation.dispose()
-            footnotePresentation.dispose()
-            tablePresentation.dispose()
-            hostResources?.dispose()
-            derivedPresentation?.dispose()
-            rawHtmlPresentation?.let(Disposer::dispose)
-        } finally {
-            // Restore the exact prior mode while the owned editor is still live,
-            // including failed construction and direct disposal paths.
-            screenReaderFoldingLease?.close()
-        }
-        currentPlan = null
+        // Enter terminal state before any child cleanup or synchronous folding/layout
+        // callbacks. A failed or reentrant disposal must never re-run presentation owners.
         disposed = true
+        currentPlan = null
+        refreshRequestGeneration += 1
+        activityRefreshRequestGeneration += 1
+        completeNativePresentationDisposal(
+            { Disposer.dispose(screenReaderListenerLifetime) },
+            { ordinaryPresentation.dispose() },
+            { footnotePresentation.dispose() },
+            { tablePresentation.dispose() },
+            { hostResources?.dispose() },
+            { derivedPresentation?.dispose() },
+            { rawHtmlPresentation?.let(Disposer::dispose) },
+            // Restore the previous policy while the owned editor is still live,
+            // even if an earlier child fails. Never mask that earlier failure.
+            { screenReaderFoldingLease?.close() },
+        )
     }
 
     companion object {
         private val LOG = Logger.getInstance(NativePresentationController::class.java)
     }
+}
+
+
+/** Attempt each independent owner cleanup once; preserve the first failure and later evidence. */
+internal fun completeNativePresentationDisposal(vararg operations: () -> Unit) {
+    var failure: Throwable? = null
+    for (operation in operations) {
+        try {
+            operation()
+        } catch (next: Throwable) {
+            val first = failure
+            if (first == null) failure = next
+            else if (first !== next) first.addSuppressed(next)
+        }
+    }
+    failure?.let { throw it }
 }
