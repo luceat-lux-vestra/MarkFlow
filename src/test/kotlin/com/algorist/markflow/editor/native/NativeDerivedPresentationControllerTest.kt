@@ -5,9 +5,12 @@ import com.algorist.markflow.renderer.DerivedRendererRuntime
 import com.algorist.markflow.renderer.DerivedRendererRuntimeRequest
 import com.algorist.markflow.renderer.DerivedRendererRuntimeResult
 import com.algorist.markflow.settings.state.MarkFlowRuntimeSettings
+import com.algorist.markflow.trust.NativeLocalImageArtifact
+import com.algorist.markflow.trust.NativeLocalImageResult
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.editor.ex.EditorEx
 import com.intellij.openapi.editor.markup.TextAttributes
+import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.util.Disposer
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import com.intellij.util.ui.UIUtil
@@ -21,6 +24,8 @@ import java.io.ByteArrayOutputStream
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.Base64
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import javax.imageio.ImageIO
 
 class NativeDerivedPresentationControllerTest : BasePlatformTestCase() {
@@ -139,6 +144,289 @@ class NativeDerivedPresentationControllerTest : BasePlatformTestCase() {
             parent?.let(Disposer::dispose)
             ScreenReader.setActive(initial)
         }
+    }
+
+    fun testScreenReaderLayoutFailureStillRevokesExistingOwnersAndPendingDecode() =
+        verifyFailedScreenReaderTransition(failPlanning = false)
+
+    fun testScreenReaderPlannerCancellationStillRevokesExistingOwnersAndPendingDecode() =
+        verifyFailedScreenReaderTransition(failPlanning = true)
+
+    private fun verifyFailedScreenReaderTransition(failPlanning: Boolean) {
+        val source = """
+            # Heading
+
+            | name | value |
+            | --- | --- |
+            | alpha | beta |
+
+            Reference[^note].
+
+            [^note]: Footnote body.
+
+            ![ready](ready.png)
+
+            ![held](held.png)
+
+            Before <span>safe</span> after.
+
+            Before <span>held</span> after.
+
+        """.trimIndent() + "\n" + representativeSource()
+        myFixture.configureByText("screen-reader-failed-transition.md", source)
+        val editor = myFixture.editor
+        editor.caretModel.moveToOffset(source.indexOf("Plain body") + 2)
+        val stamp = editor.document.modificationStamp
+        val initial = ScreenReader.isActive()
+        val runtime = DeferredRuntime(callbackOnCancel = true)
+        val decodes = ArrayDeque<() -> Unit>()
+        val imageEntered = CountDownLatch(1)
+        val imageRelease = CountDownLatch(1)
+        val htmlCallbacks = mutableListOf<(NativeRawHtmlRenderResult) -> Unit>()
+        val cancelled = ProcessCanceledException()
+        var failTransition = false
+        var enabled = true
+        var parent: NativePresentationController? = null
+        try {
+            ScreenReader.setActive(false)
+            val lease = OwnedScreenReaderFoldingLease(
+                readEnabled = { enabled },
+                writeEnabled = { enabled = it },
+                refreshGeometry = {
+                    if (failTransition && !failPlanning && !enabled) {
+                        error("synthetic folding layout failure")
+                    }
+                },
+            )
+            val derived = NativeDerivedPresentationController(
+                editor = editor,
+                runtime = runtime,
+                settingsProvider = { runtimeSettings() },
+                presentationWidthProvider = { 731 },
+                executeArtifactDecode = { decodes.addLast(it) },
+            )
+            // Both host images are inert in-memory fixtures. One is held until
+            // the failure-path revocation; no real filesystem or navigation.
+            val host = NativeHostResourcePresentationController(
+                editor = editor,
+                documentPathProvider = { Path.of("fixture.md") },
+                imageResolver = { _, target ->
+                    if (target == "held.png") {
+                        imageEntered.countDown()
+                        check(imageRelease.await(15, TimeUnit.SECONDS))
+                    }
+                    NativeLocalImageResult.Success(
+                        NativeLocalImageArtifact(BufferedImage(1, 1, BufferedImage.TYPE_INT_ARGB), "image/png"),
+                    )
+                },
+                externalNavigator = { error("unexpected navigation") },
+            )
+            val raw = NativeRawHtmlPresentationController(
+                editor = editor,
+                renderer = NativeRawHtmlRenderer { _, callback -> htmlCallbacks += callback },
+            )
+            val owner = NativePresentationController(
+                editor = editor,
+                planner = { snapshot ->
+                    if (failTransition && failPlanning) throw cancelled
+                    NativeMarkdownProjectionPlanner.plan(snapshot)
+                },
+                derivedPresentation = derived,
+                hostResources = host,
+                rawHtmlPresentation = raw,
+                screenReaderFoldingLease = lease,
+            )
+            parent = owner
+            assertTrue(owner.evidenceSnapshot().headingFolds > 0)
+            assertTrue(owner.tableEvidenceSnapshot().ownedInlays > 0)
+            assertTrue(owner.footnoteEvidenceSnapshot().ownedInlays > 0)
+            assertTrue(imageEntered.await(5, TimeUnit.SECONDS))
+            awaitCleanupFixtureCondition { host.evidenceSnapshot().ownedImageInlays == 1 }
+            assertEquals(1, host.evidenceSnapshot().pendingImageLoads)
+            assertEquals(2, htmlCallbacks.size)
+            htmlCallbacks.first()(NativeRawHtmlRenderResult.Success(BufferedImage(1, 1, BufferedImage.TYPE_INT_ARGB)))
+            assertEquals(1, raw.evidenceSnapshot().ownedInlays)
+            assertEquals(1, raw.evidenceSnapshot().pendingRequests)
+            val old = runtime.rendered.toList()
+            assertEquals(3, old.size)
+            old.first { it.request.kind.wireName == "katex" }.let { it.callback(successWithPng(it.request)) }
+            assertEquals(1, decodes.size)
+
+            failTransition = true
+            val failure = runCatching { ScreenReader.setActive(true) }.exceptionOrNull()
+            if (failPlanning) assertSame(cancelled, failure) else assertNull(failure)
+            assertNull(owner.currentPlan)
+            assertEquals(0, owner.evidenceSnapshot().headingFolds)
+            assertEquals(0, owner.tableEvidenceSnapshot().ownedInlays)
+            assertEquals(0, owner.footnoteEvidenceSnapshot().ownedInlays)
+            assertEquals(0, owner.footnoteEvidenceSnapshot().ownedFolds)
+            assertEquals(0, host.evidenceSnapshot().ownedImageInlays)
+            assertEquals(0, host.evidenceSnapshot().ownedImageFolds)
+            assertEquals(0, host.evidenceSnapshot().pendingImageLoads)
+            assertEquals(0, raw.evidenceSnapshot().ownedInlays)
+            assertEquals(0, raw.evidenceSnapshot().ownedFolds)
+            assertEquals(0, raw.evidenceSnapshot().pendingRequests)
+            imageRelease.countDown()
+            awaitCleanupFixtureCondition { host.evidenceSnapshot().staleImageResultsRejected == 1L }
+            val htmlStaleAfterRevocation = raw.evidenceSnapshot().staleResultsRejected
+            htmlCallbacks.last()(NativeRawHtmlRenderResult.Success(BufferedImage(1, 1, BufferedImage.TYPE_INT_ARGB)))
+            // Raw HTML's existing protocol discards removed request IDs without
+            // incrementing the stale-delivery counter; the late callback owns nothing.
+            assertEquals(htmlStaleAfterRevocation, raw.evidenceSnapshot().staleResultsRejected)
+            assertEquals(0, raw.evidenceSnapshot().decodedArtifacts)
+            assertEquals(0, host.evidenceSnapshot().ownedImageInlays)
+            assertEquals(0, raw.evidenceSnapshot().ownedInlays)
+            val fallback = derived.evidenceSnapshot()
+            assertEquals(0, fallback.pendingRequests)
+            assertEquals(0, fallback.ownedFolds)
+            assertEquals(0, fallback.ownedInlays)
+            assertEquals(2, runtime.cancelled.size)
+            decodes.removeFirst().invoke()
+            UIUtil.dispatchAllInvocationEvents()
+            assertEquals(1L, derived.evidenceSnapshot().staleResultsRejected)
+            assertEquals(0, derived.evidenceSnapshot().ownedInlays)
+            assertEquals(source, editor.document.text)
+            assertEquals(stamp, editor.document.modificationStamp)
+            assertEquals(source.indexOf("Plain body") + 2, editor.caretModel.offset)
+
+            failTransition = false
+            ScreenReader.setActive(false)
+            assertTrue(owner.evidenceSnapshot().headingFolds > 0)
+            assertTrue(owner.tableEvidenceSnapshot().ownedInlays > 0)
+            assertTrue(owner.footnoteEvidenceSnapshot().ownedInlays > 0)
+            awaitCleanupFixtureCondition { host.evidenceSnapshot().ownedImageInlays == 2 }
+            assertEquals(4, htmlCallbacks.size)
+            htmlCallbacks.takeLast(2).forEach {
+                it(NativeRawHtmlRenderResult.Success(BufferedImage(1, 1, BufferedImage.TYPE_INT_ARGB)))
+            }
+            assertEquals(2, raw.evidenceSnapshot().ownedInlays)
+            assertEquals(6, runtime.rendered.size)
+            assertEquals(source, editor.document.text)
+            assertEquals(stamp, editor.document.modificationStamp)
+        } finally {
+            imageRelease.countDown()
+            failTransition = false
+            parent?.let(Disposer::dispose)
+            ScreenReader.setActive(initial)
+        }
+    }
+
+    private fun awaitCleanupFixtureCondition(condition: () -> Boolean) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (!condition() && System.nanoTime() < deadline) {
+            UIUtil.dispatchAllInvocationEvents()
+            Thread.sleep(10)
+        }
+        assertTrue("fixture callback did not reach the required evidence before its deadline", condition())
+    }
+
+    fun testFailingBackendCancellationRevokesAllRequestsAndVisualsBeforePropagating() =
+        verifyBackendCleanupFailure(ProcessCanceledException(), terminal = false, disposeFailure = false)
+
+    fun testFatalBackendCancellationStillDisposesExactRuntimeAndClearsVisualsOnce() =
+        verifyBackendCleanupFailure(LinkageError("synthetic fatal cancel"), terminal = true, disposeFailure = false)
+
+    fun testBackendDisposalCancellationPropagatesAfterOrdinaryCancelFailuresAndCleanup() =
+        verifyBackendCleanupFailure(ProcessCanceledException(), terminal = true, disposeFailure = true)
+
+    private fun verifyBackendCleanupFailure(expected: Throwable, terminal: Boolean, disposeFailure: Boolean) {
+        val source = representativeSource().replace("Plain body", "Another \$x+y\$.\n\nPlain body")
+        myFixture.configureByText("derived-cleanup-failure.md", source)
+        val editor = myFixture.editor
+        editor.caretModel.moveToOffset(source.indexOf("Plain body") + 2)
+        val stamp = editor.document.modificationStamp
+        val runtime = DeferredRuntime(callbackOnCancel = true)
+        val controller = NativeDerivedPresentationController(
+            editor = editor,
+            runtime = runtime,
+            settingsProvider = { runtimeSettings() },
+            richPresentationEnabled = { true },
+            presentationWidthProvider = { 731 },
+            executeArtifactDecode = { it() },
+        )
+        try {
+            controller.applyPlan(plan(configGeneration = 1L))
+            val original = runtime.rendered.toList()
+            assertEquals(4, original.size)
+            val mermaid = original.first { it.request.kind.wireName == "mermaid" }
+            mermaid.callback(
+                DerivedRendererRuntimeResult(
+                    requestId = mermaid.request.requestId,
+                    status = "failure",
+                    kind = mermaid.request.kind.wireName,
+                    identity = mermaid.request.identity,
+                    code = "RENDER_FAILED",
+                    retryable = false,
+                    message = "synthetic renderer failure",
+                )
+            )
+            val math = original.first { it.request.kind.wireName == "katex" }
+            math.callback(successWithPng(math.request))
+            UIUtil.dispatchAllInvocationEvents()
+            val remaining = original.filter { it !== mermaid && it !== math }
+            val ids = remaining.map { it.request.requestId }
+            assertEquals(2, ids.size)
+            val before = controller.evidenceSnapshot()
+            assertEquals(2, before.pendingRequests)
+            assertEquals(1, before.ownedInlays)
+            assertEquals(1, before.ownedErrorInlays)
+
+            runtime.cancelHook = { requestId ->
+                // Simulate a synchronous backend callback for a different selected
+                // request before this cancel throws. Both must already be revoked.
+                if (requestId == ids.first()) {
+                    remaining.last().let { it.callback(successWithPng(it.request)) }
+                }
+            }
+            if (disposeFailure) {
+                // Ordinary optional backend cleanup failures must not mask the
+                // later cancellation/fatal outcome or skip remaining requests.
+                runtime.cancelFailure = { IllegalStateException("synthetic optional cancel") }
+                runtime.terminalFailure = expected
+            } else {
+                runtime.cancelFailure = { requestId -> if (requestId == ids.first()) expected else null }
+            }
+
+            val actual = runCatching {
+                if (terminal) controller.dispose() else controller.revokeForSource()
+            }.exceptionOrNull()
+            assertSame(expected, actual)
+            assertEquals(ids, runtime.cancelled)
+            remaining.forEach { it.callback(successWithPng(it.request)) }
+            UIUtil.dispatchAllInvocationEvents()
+            val after = controller.evidenceSnapshot()
+            assertEquals(0, after.pendingRequests)
+            assertEquals(0, after.ownedFolds)
+            assertEquals(0, after.ownedInlays)
+            assertEquals(0, after.ownedErrorInlays)
+            assertEquals(0, after.decodedArtifacts)
+            assertEquals(before.rendererFailures, after.rendererFailures)
+            assertNull(after.planIdentity)
+            assertEquals(source, editor.document.text)
+            assertEquals(stamp, editor.document.modificationStamp)
+            assertEquals(source.indexOf("Plain body") + 2, editor.caretModel.offset)
+
+            if (terminal) {
+                assertEquals(1, runtime.disposeCalls)
+                controller.dispose()
+                assertEquals(1, runtime.disposeCalls)
+                assertEquals(ids, runtime.cancelled)
+                val rejected = runCatching { controller.applyPlan(plan(1L)) }.exceptionOrNull()
+                assertEquals("native derived presentation controller is disposed", rejected?.message)
+            } else {
+                assertEquals(0, runtime.disposeCalls)
+                runtime.cancelFailure = { null }
+                runtime.cancelHook = {}
+                controller.applyPlan(plan(1L))
+                assertEquals(4, controller.evidenceSnapshot().pendingRequests)
+            }
+        } finally {
+            runtime.cancelHook = {}
+            runtime.cancelFailure = { null }
+            runtime.terminalFailure = null
+            controller.dispose()
+        }
+        assertEquals(1, runtime.disposeCalls)
     }
 
     fun testActiveModeRejectsRendererResultBeforeOwnerRefreshCanRun() {
@@ -1177,6 +1465,9 @@ class NativeDerivedPresentationControllerTest : BasePlatformTestCase() {
         val rendered = mutableListOf<Rendered>()
         val cancelled = mutableListOf<String>()
         var disposeCalls = 0
+        var cancelHook: (String) -> Unit = {}
+        var cancelFailure: (String) -> Throwable? = { null }
+        var terminalFailure: Throwable? = null
 
         override fun render(request: DerivedRendererRuntimeRequest, callback: (DerivedRendererRuntimeResult) -> Unit) {
             rendered += Rendered(request, callback)
@@ -1184,23 +1475,28 @@ class NativeDerivedPresentationControllerTest : BasePlatformTestCase() {
 
         override fun cancel(requestId: String) {
             cancelled += requestId
-            if (!callbackOnCancel) return
-            val renderedRequest = rendered.lastOrNull { it.request.requestId == requestId } ?: return
-            renderedRequest.callback(
-                DerivedRendererRuntimeResult(
-                    requestId = requestId,
-                    status = "failure",
-                    kind = renderedRequest.request.kind.wireName,
-                    identity = renderedRequest.request.identity,
-                    code = "CANCELLED",
-                    retryable = false,
-                    message = "synthetic synchronous cancellation",
-                )
-            )
+            if (callbackOnCancel) {
+                rendered.lastOrNull { it.request.requestId == requestId }?.let { renderedRequest ->
+                    renderedRequest.callback(
+                        DerivedRendererRuntimeResult(
+                            requestId = requestId,
+                            status = "failure",
+                            kind = renderedRequest.request.kind.wireName,
+                            identity = renderedRequest.request.identity,
+                            code = "CANCELLED",
+                            retryable = false,
+                            message = "synthetic synchronous cancellation",
+                        )
+                    )
+                }
+            }
+            cancelHook(requestId)
+            cancelFailure(requestId)?.let { throw it }
         }
 
         override fun dispose() {
             disposeCalls += 1
+            terminalFailure?.let { throw it }
         }
     }
 

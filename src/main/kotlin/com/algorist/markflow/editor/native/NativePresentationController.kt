@@ -2,6 +2,7 @@ package com.algorist.markflow.editor.native
 
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.diagnostic.ControlFlowException
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.event.CaretEvent
@@ -10,9 +11,9 @@ import com.intellij.openapi.editor.event.DocumentEvent
 import com.intellij.openapi.editor.event.DocumentListener
 import com.intellij.openapi.editor.event.SelectionEvent
 import com.intellij.openapi.editor.event.SelectionListener
-import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.util.Disposer
 import com.intellij.util.ui.accessibility.ScreenReader
+import java.util.concurrent.CancellationException
 
 internal enum class ProjectionApplyResult {
     APPLIED,
@@ -163,14 +164,17 @@ internal class NativePresentationController(
             // Constructor failure must not strand registered editor listeners or child owners.
             // Disposer calls this owner's dispose(), which explicitly retires the dedicated
             // process-global listener lifetime before disposing the presentation owners.
-            runCatching { Disposer.dispose(this) }
-            throw failure
+            val cleanup = runCatching { Disposer.dispose(this) }.exceptionOrNull()
+            throw if (cleanup == null) failure else combineNativePresentationFailures(failure, cleanup)
         }
     }
 
     fun refreshNow(): ProjectionApplyResult {
         requireAlive()
         ApplicationManager.getApplication().assertIsDispatchThread()
+        if (ScreenReader.isActive()) {
+            revokeAfterScreenReaderLeaseReconciliation()
+        }
         val snapshot = ProjectionSnapshot.capture(editor.document, configGeneration())
         return tryApply(planner(snapshot))
     }
@@ -312,19 +316,49 @@ internal class NativePresentationController(
         // old presentation and pending generations before a queued renderer completion.
         val refresh: () -> Unit = {
             if (!disposed && !editor.isDisposed) {
-                try {
-                    // Source visibility is established before attempting the new plan.
-                    screenReaderFoldingLease?.reconcile(ScreenReader.isActive())
-                    refreshNow()
-                } catch (cancelled: ProcessCanceledException) {
-                    // IntelliJ cancellation is control flow, not a logged refresh failure.
-                    throw cancelled
-                } catch (failure: Exception) {
-                    LOG.warn("MarkFlow native accessibility presentation refresh failed", failure)
+                if (screenReaderFoldingLease?.reconciliationInProgress == true) {
+                    // The outer drain owns model mutation. Record a synchronous
+                    // mode notification, but never apply owner presentation inside
+                    // an in-progress platform geometry rebuild.
+                    screenReaderFoldingLease.reconcile(ScreenReader.isActive())
+                } else {
+                    try {
+                        // A mode transition always revokes the old generation before
+                        // planning. Even a failed layout reconciliation cannot skip
+                        // the independent presentation owners' source fallback.
+                        if (!ScreenReader.isActive()) revokeAfterScreenReaderLeaseReconciliation()
+                        refreshNow()
+                    } catch (failure: IllegalStateException) {
+                        if (failure.isNativePresentationControlFlow()) throw failure
+                        // The platform can reject invalid layout restoration. The
+                        // old generation was still revoked; ordinary activity may retry.
+                        LOG.warn("MarkFlow native accessibility presentation refresh failed", failure)
+                    }
                 }
             }
         }
         if (application.isDispatchThread) refresh() else application.invokeLater(refresh)
+    }
+
+    private fun revokeAfterScreenReaderLeaseReconciliation() =
+        completeNativePresentationDisposal(
+            { screenReaderFoldingLease?.reconcile(ScreenReader.isActive()) },
+            { revokeForSource() },
+        )
+
+    private fun revokeForSource() {
+        // Drop the authoritative plan and all asynchronous generations without
+        // invoking the parser, configuration provider or replacement planners.
+        currentPlan = null
+        activityRefreshRequestGeneration += 1
+        completeNativePresentationDisposal(
+            { ordinaryPresentation.clearPresentation() },
+            { footnotePresentation.revokeForSource() },
+            { tablePresentation.revokeForSource() },
+            { hostResources?.revokeForSource() },
+            { derivedPresentation?.revokeForSource() },
+            { rawHtmlPresentation?.revokeForSource() },
+        )
     }
 
     private fun scheduleRefresh() {
@@ -361,6 +395,10 @@ internal class NativePresentationController(
     private fun refreshActivityPresentation() {
         if (disposed || editor.isDisposed) return
         ApplicationManager.getApplication().assertIsDispatchThread()
+        // A folding geometry callback belongs to the outer reconciliation.
+        // Its eventual plan handles the current caret; never mutate folds or
+        // inlays from a synchronous layout rebuild callback.
+        if (screenReaderFoldingLease?.reconciliationInProgress == true) return
         // Recheck the deferred restoration only in a later settled EDT turn,
         // not during the platform's synchronous caret/selection callback.
         if (screenReaderFoldingLease?.restorationDeferred == true) scheduleRefresh()
@@ -430,16 +468,39 @@ internal class NativePresentationController(
 }
 
 
-/** Attempt each independent owner cleanup once; preserve the first failure and later evidence. */
+/** Control flow must escape rather than becoming an ordinary logged presentation failure. */
+internal fun Throwable.isNativePresentationControlFlow(): Boolean =
+    this is CancellationException || this is ControlFlowException
+
+private fun nativePresentationFailurePriority(failure: Throwable): Int = when {
+    failure is Error -> 2
+    failure.isNativePresentationControlFlow() -> 1
+    else -> 0
+}
+
+/** First ordinary failure wins; cancellation/fatal errors must never be hidden under it. */
+internal fun combineNativePresentationFailures(first: Throwable, next: Throwable): Throwable {
+    if (first === next) return first
+    val firstPriority = nativePresentationFailurePriority(first)
+    val nextPriority = nativePresentationFailurePriority(next)
+    if (nextPriority > firstPriority) {
+        if (firstPriority == 0) next.addSuppressed(first)
+        return next
+    }
+    // Never attach a cancellation to an error that a caller may log as an
+    // ordinary failure. Ordinary secondary evidence remains on the primary.
+    if (nextPriority == 0 || nextPriority == 2) first.addSuppressed(next)
+    return first
+}
+
+/** Attempt each independent cleanup once; preserve actionable failure and cancellation semantics. */
 internal fun completeNativePresentationDisposal(vararg operations: () -> Unit) {
     var failure: Throwable? = null
     for (operation in operations) {
         try {
             operation()
         } catch (next: Throwable) {
-            val first = failure
-            if (first == null) failure = next
-            else if (first !== next) first.addSuppressed(next)
+            failure = failure?.let { combineNativePresentationFailures(it, next) } ?: next
         }
     }
     failure?.let { throw it }

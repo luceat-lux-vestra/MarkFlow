@@ -145,6 +145,14 @@ internal class NativeFootnotePresentationController(
         editor.addEditorMouseListener(mouseListener)
     }
 
+    fun revokeForSource() {
+        requireAlive()
+        ApplicationManager.getApplication().assertIsDispatchThread()
+        currentPlanIdentity = null
+        currentModels = emptyList()
+        clearOwned()
+    }
+
     fun applyPlan(plan: NativeProjectionPlan, richPresentationEnabled: Boolean) {
         requireAlive()
         ApplicationManager.getApplication().assertIsDispatchThread()

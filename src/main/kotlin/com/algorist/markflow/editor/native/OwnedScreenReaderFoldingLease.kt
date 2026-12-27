@@ -32,6 +32,9 @@ internal class OwnedScreenReaderFoldingLease(
     private var closing = false
     private var closed = false
 
+    val reconciliationInProgress: Boolean
+        get() = draining
+
     fun reconcile(screenReaderActive: Boolean) {
         assertOwnerThread()
         if (closing || closed) return
@@ -84,9 +87,16 @@ internal class OwnedScreenReaderFoldingLease(
                 }
                 if (requestedMode == null && !closing) return
             }
-            // A pathological synchronous mode churn must not strand the model lease.
-            requestedMode = null
-            restore()
+            // Pathological synchronous mode churn must not discard a final ON
+            // request or force foreign concealment back on. One bounded raw-mode
+            // recovery leaves ordinary settled activity able to retry the real mode.
+            acquire()
+            if (closing) {
+                restore()
+                closed = true
+                return
+            }
+            restorationDeferred = true
             error("owned screen reader folding mode did not settle")
         } finally {
             draining = false
@@ -104,12 +114,8 @@ internal class OwnedScreenReaderFoldingLease(
             if (readEnabled()) restoreConflict = captureRestoreConflict()
             applyEnabled(false)
         } catch (failure: Throwable) {
-            try {
-                restore()
-            } catch (restorationFailure: Throwable) {
-                if (failure !== restorationFailure) failure.addSuppressed(restorationFailure)
-            }
-            throw failure
+            val restoration = runCatching { restore() }.exceptionOrNull()
+            throw if (restoration == null) failure else combineNativePresentationFailures(failure, restoration)
         }
     }
 
@@ -143,11 +149,8 @@ internal class OwnedScreenReaderFoldingLease(
             // Never leave the rich path enabled after a failed restoration refresh.
             restorationDeferred = true
             if (prior) {
-                try {
-                    applyEnabled(false)
-                } catch (recoveryFailure: Throwable) {
-                    if (failure !== recoveryFailure) failure.addSuppressed(recoveryFailure)
-                }
+                val recovery = runCatching { applyEnabled(false) }.exceptionOrNull()
+                if (recovery != null) throw combineNativePresentationFailures(failure, recovery)
             }
             throw failure
         }

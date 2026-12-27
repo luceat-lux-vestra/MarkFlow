@@ -86,6 +86,16 @@ internal class NativeRawHtmlPresentationController(
         editor.selectionModel.addSelectionListener(selectionListener, this)
     }
 
+    fun revokeForSource() {
+        requireAlive()
+        ApplicationManager.getApplication().assertIsDispatchThread()
+        invalidatePendingGeneration(countAsStale = false)
+        currentIdentity = null
+        currentProjections = emptyList()
+        artifacts.clear()
+        clearOwnedPresentation()
+    }
+
     fun applyPlan(plan: NativeProjectionPlan) {
         requireAlive()
         ApplicationManager.getApplication().assertIsDispatchThread()

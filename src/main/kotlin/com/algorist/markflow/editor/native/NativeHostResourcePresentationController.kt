@@ -87,6 +87,17 @@ internal class NativeHostResourcePresentationController(
         editor.addEditorMouseListener(mouseListener)
     }
 
+    fun revokeForSource() {
+        requireAlive()
+        ApplicationManager.getApplication().assertIsDispatchThread()
+        requestGeneration += 1
+        pendingImageLoads = 0
+        currentPlanIdentity = null
+        currentResources = emptyList()
+        decodedImages.clear()
+        clearOwnedImages()
+    }
+
     fun applyPlan(plan: NativeProjectionPlan) {
         requireAlive()
         ApplicationManager.getApplication().assertIsDispatchThread()

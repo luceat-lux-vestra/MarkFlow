@@ -79,6 +79,23 @@ class OwnedScreenReaderFoldingLeaseTest {
     }
 
     @Test
+    fun boundedModeChurnCannotDiscardFinalOnOrRestoreForeignConcealment() {
+        val m = Model(true)
+        m.onRefresh = { m.lease.reconcile(m.enabled) }
+        val failure = runCatching { m.lease.reconcile(true) }.exceptionOrNull()
+        assertTrue(failure is IllegalStateException)
+        assertFalse("unsettled mode must remain source safe", m.enabled)
+        assertTrue(m.lease.sourceVisibilityRequired)
+        assertEquals(1, m.maxDepth)
+        m.onRefresh = {}
+        m.lease.reconcile(true)
+        assertFalse(m.enabled)
+        m.lease.reconcile(false)
+        assertTrue(m.enabled)
+        assertFalse(m.lease.sourceVisibilityRequired)
+    }
+
+    @Test
     fun closeDuringLayoutRestoresAfterCurrentOperationWithoutNestedMutation() {
         val m = Model(true)
         m.onRefresh = { if (!m.enabled) m.lease.close() }

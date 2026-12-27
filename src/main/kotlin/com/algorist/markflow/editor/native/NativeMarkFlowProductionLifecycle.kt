@@ -71,11 +71,10 @@ internal object NativeMarkFlowProductionLifecycle {
             )
             editor.putUserData(controllerKey, controller)
             true
-        } catch (failure: ProcessCanceledException) {
-            cleanupPartial(rawHtmlPresentation, derivedPresentation, hostResources)
-            throw failure
-        } catch (failure: Throwable) {
-            cleanupPartial(rawHtmlPresentation, derivedPresentation, hostResources)
+        } catch (initialFailure: Throwable) {
+            val cleanup = runCatching { cleanupPartial(rawHtmlPresentation, derivedPresentation, hostResources) }.exceptionOrNull()
+            val failure = if (cleanup == null) initialFailure else combineNativePresentationFailures(initialFailure, cleanup)
+            if (failure is Error || failure.isNativePresentationControlFlow()) throw failure
             // A constructor that could not retire its source lease must not leave
             // a live ownerless editor disabled. The owning FileEditor constructor
             // releases its editor on this terminal attachment failure.
@@ -86,27 +85,6 @@ internal object NativeMarkFlowProductionLifecycle {
             )
             false
         }
-    }
-
-    private fun releaseController(editor: Editor, editorBeingReleased: Boolean): Boolean {
-        ApplicationManager.getApplication().assertIsDispatchThread()
-        val controller = controller(editor) ?: return false
-        if (!editorBeingReleased) {
-            val prepared = try {
-                controller.prepareLiveRelease()
-            } catch (cancelled: ProcessCanceledException) {
-                throw cancelled
-            } catch (failure: Exception) {
-                LOG.warn("MarkFlow live editor presentation detach deferred after restoration failure", failure)
-                return false
-            }
-            if (!prepared) return false
-        }
-        if (editorBeingReleased) controller.prepareForOwnedEditorRelease()
-        editor.putUserData(controllerKey, null)
-        runCatching { Disposer.dispose(controller) }
-            .onFailure { failure -> LOG.warn("MarkFlow native production presentation dispose failed", failure) }
-        return true
     }
 
     /**
@@ -136,9 +114,29 @@ internal object NativeMarkFlowProductionLifecycle {
         }
         val owned = ownedControllers[editor] ?: return false
         if (controller(editor) !== owned) return false
-        if (!releaseController(editor, editorBeingReleased)) return false
+        if (!editorBeingReleased) {
+            val prepared = try {
+                owned.prepareLiveRelease()
+            } catch (failure: IllegalStateException) {
+                if (failure.isNativePresentationControlFlow()) throw failure
+                LOG.warn("MarkFlow live editor presentation detach deferred after restoration failure", failure)
+                return false
+            }
+            if (!prepared) return false
+        } else {
+            owned.prepareForOwnedEditorRelease()
+        }
+        editor.putUserData(controllerKey, null)
         ownedControllers.remove(editor)
         liveOwnedControllers.decrementAndGet()
+        // Ownership has committed to terminal detachment; cancellation/fatal
+        // cleanup cannot strand a disposed controller in the registry.
+        try {
+            Disposer.dispose(owned)
+        } catch (failure: Exception) {
+            if (failure.isNativePresentationControlFlow()) throw failure
+            LOG.warn("MarkFlow native production presentation dispose failed", failure)
+        }
         return true
     }
 
@@ -155,7 +153,7 @@ internal object NativeMarkFlowProductionLifecycle {
     private fun refreshController(controller: NativePresentationController) {
         runCatching { controller.refreshNow() }
             .onFailure { failure ->
-                if (failure is ProcessCanceledException) throw failure
+                if (failure is Error || failure.isNativePresentationControlFlow()) throw failure
                 LOG.warn(
                     "MarkFlow native production presentation refresh failed; exact source remains authoritative",
                     failure,
@@ -180,9 +178,11 @@ internal object NativeMarkFlowProductionLifecycle {
         derivedPresentation: NativeDerivedPresentationController?,
         hostResources: NativeHostResourcePresentationController?,
     ) {
-        runCatching { rawHtmlPresentation?.let(Disposer::dispose) }
-        runCatching { derivedPresentation?.let(Disposer::dispose) }
-        runCatching { hostResources?.let(Disposer::dispose) }
+        completeNativePresentationDisposal(
+            { rawHtmlPresentation?.let(Disposer::dispose) },
+            { derivedPresentation?.let(Disposer::dispose) },
+            { hostResources?.let(Disposer::dispose) },
+        )
     }
 
     private val LOG = Logger.getInstance(NativeMarkFlowProductionLifecycle::class.java)

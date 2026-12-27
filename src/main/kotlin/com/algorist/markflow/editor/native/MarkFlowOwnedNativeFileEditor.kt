@@ -122,12 +122,8 @@ internal class MarkFlowOwnedNativeFileEditor(
             presentationAttached = NativeMarkFlowProductionLifecycle.attachOwned(editor)
             NativeImagePasteOwner.register(editor)
         } catch (failure: Throwable) {
-            try {
-                dispose()
-            } catch (cleanupFailure: Throwable) {
-                if (failure !== cleanupFailure) failure.addSuppressed(cleanupFailure)
-            }
-            throw failure
+            val cleanup = runCatching { dispose() }.exceptionOrNull()
+            throw if (cleanup == null) failure else combineNativePresentationFailures(failure, cleanup)
         }
     }
 
@@ -255,8 +251,8 @@ internal class MarkFlowOwnedNativeFileEditor(
             { NativeImagePasteOwner.unregister(editor) },
             {
                 if (presentationAttached) {
-                    NativeMarkFlowProductionLifecycle.releaseOwned(editor, editorBeingReleased = true)
                     presentationAttached = false
+                    NativeMarkFlowProductionLifecycle.releaseOwned(editor, editorBeingReleased = true)
                 }
             },
             {

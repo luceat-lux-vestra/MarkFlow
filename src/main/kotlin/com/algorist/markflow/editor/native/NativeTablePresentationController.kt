@@ -441,6 +441,14 @@ internal class NativeTablePresentationController(
         postMouseActivityReconciliation = reconciliation
     }
 
+    fun revokeForSource() {
+        requireAlive()
+        ApplicationManager.getApplication().assertIsDispatchThread()
+        currentPlanIdentity = null
+        currentModels = emptyList()
+        clearOwned()
+    }
+
     fun applyPlan(plan: NativeProjectionPlan) {
         requireAlive()
         ApplicationManager.getApplication().assertIsDispatchThread()
