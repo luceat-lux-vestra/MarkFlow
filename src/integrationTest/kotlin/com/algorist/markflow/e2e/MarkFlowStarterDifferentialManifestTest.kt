@@ -75,9 +75,10 @@ class MarkFlowStarterDifferentialManifestTest {
         failure: WaitForException,
         caseId: String,
     ): Boolean =
-        failure.timeout == 25.seconds && failure.errorMessage.startsWith(
-            "Failed: Bundled Preview Mermaid SVG rendered for: $caseId. Actual: ",
-        )
+        failure.timeout == 25.seconds &&
+            failure.errorMessage.startsWith(
+                "Failed: Bundled Preview Mermaid SVG rendered for: $caseId. Actual: ",
+            )
 
     private fun waitForMermaidReferenceSvg(
         caseId: String,
@@ -87,11 +88,12 @@ class MarkFlowStarterDifferentialManifestTest {
         val waitObservation = MermaidReferenceWaitObservation()
         try {
             if (caseId == "mermaid-flowchart-minimal" || caseId == "mermaid-gantt") {
-                val requiredLabel = if (caseId == "mermaid-gantt") {
-                    "MarkFlow Example Schedule"
-                } else {
-                    "Rendered correctly?"
-                }
+                val requiredLabel =
+                    if (caseId == "mermaid-gantt") {
+                        "MarkFlow Example Schedule"
+                    } else {
+                        "Rendered correctly?"
+                    }
                 waitFor(
                     message = "Bundled Preview Mermaid SVG rendered for: " + caseId,
                     timeout = 25.seconds,
@@ -109,14 +111,14 @@ class MarkFlowStarterDifferentialManifestTest {
                     getter = {
                         readJs(
                             """
-                                (() => {
-                                  const svgs = Array.from(document.querySelectorAll('svg'));
-                                  const sized = svgs.filter(svg => {
-                                    const r = svg.getBoundingClientRect();
-                                    return r.width > 40 && r.height > 40;
-                                  });
-                                  return sized.length > 0 ? 'MERMAID_SVG_READY:' + sized.length : 'WAITING:' + svgs.length;
-                                })()
+                            (() => {
+                              const svgs = Array.from(document.querySelectorAll('svg'));
+                              const sized = svgs.filter(svg => {
+                                const r = svg.getBoundingClientRect();
+                                return r.width > 40 && r.height > 40;
+                              });
+                              return sized.length > 0 ? 'MERMAID_SVG_READY:' + sized.length : 'WAITING:' + svgs.length;
+                            })()
                             """.trimIndent(),
                         ).let(waitObservation::observe)
                     },
