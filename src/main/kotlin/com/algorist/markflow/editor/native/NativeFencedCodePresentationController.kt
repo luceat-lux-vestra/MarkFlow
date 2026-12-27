@@ -236,9 +236,9 @@ internal class NativeFencedCodePresentationController(
     fun clearPresentation() {
         if (disposed) return
         ApplicationManager.getApplication().assertIsDispatchThread()
-        clearOwned()
         currentModels = emptyList()
         currentPlanIdentity = null
+        clearOwned()
     }
 
     fun evidenceSnapshot(): NativeFencedCodePresentationEvidence =
@@ -398,19 +398,20 @@ internal class NativeFencedCodePresentationController(
     }
 
     private fun clearOwned() {
-        owned.keys.toList().forEach(::removeOwned)
+        completeNativePresentationCleanup(owned.keys.toList(), ::removeOwned)
     }
 
-    private fun removeOwned(key: FenceKey) {
-        val presentation = owned.remove(key) ?: return
-        if (presentation.inlay.isValid) presentation.inlay.dispose()
-        removeFolds(presentation.folds)
+    private fun removeOwned(key: FenceKey) = owned.retireNativeOwnedEntry(key) { presentation ->
+        completeNativePresentationDisposal(
+            { if (presentation.inlay.isValid) presentation.inlay.dispose() },
+            { removeFolds(presentation.folds) },
+        )
     }
 
     private fun removeFolds(folds: List<FoldRegion>) {
         if (editor.isDisposed || folds.none(FoldRegion::isValid)) return
         editor.foldingModel.runBatchFoldingOperationDoNotCollapseCaret {
-            folds.asReversed().forEach { fold ->
+            completeNativePresentationCleanup(folds.asReversed()) { fold ->
                 if (fold.isValid) editor.foldingModel.removeFoldRegion(fold)
             }
         }

@@ -84,6 +84,34 @@ class NativeRawHtmlPresentationControllerTest : BasePlatformTestCase() {
         Disposer.dispose(controller)
     }
 
+    fun testActiveModeRejectsPendingHtmlResultBeforeOwnerRefresh() {
+        val source = "Before <span>safe</span> after.\n"
+        myFixture.configureByText("screen-reader-html-result.md", source)
+        myFixture.editor.caretModel.moveToOffset(0)
+        val stamp = myFixture.editor.document.modificationStamp
+        var enabled = true
+        val renderer = DeferredRenderer()
+        val controller = NativeRawHtmlPresentationController(myFixture.editor, renderer) { enabled }
+        Disposer.register(testRootDisposable, controller)
+        val current = plan()
+        controller.applyPlan(current)
+        assertEquals(1, renderer.callbacks.size)
+        enabled = false
+        renderer.callbacks.single()(NativeRawHtmlRenderResult.Success(onePixel()))
+        val withheld = controller.evidenceSnapshot()
+        assertEquals(0, withheld.decodedArtifacts)
+        assertEquals(0, withheld.ownedInlays)
+        assertEquals(0, withheld.ownedFolds)
+        assertEquals(1L, withheld.staleResultsRejected)
+        controller.applyPlan(current)
+        enabled = true
+        controller.applyPlan(current)
+        renderer.callbacks.last()(NativeRawHtmlRenderResult.Success(onePixel()))
+        assertEquals(1, controller.evidenceSnapshot().ownedInlays)
+        assertEquals(source, myFixture.editor.document.text)
+        assertEquals(stamp, myFixture.editor.document.modificationStamp)
+    }
+
     fun testBlockedOrFailedPreviewLeavesOnlyExactEditableSource() {
         val source = "Before <span>safe</span> after.\n"
         myFixture.configureByText("blocked-html.md", source)

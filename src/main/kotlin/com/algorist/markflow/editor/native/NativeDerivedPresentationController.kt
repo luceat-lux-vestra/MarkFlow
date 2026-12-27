@@ -77,6 +77,38 @@ internal fun mermaidPresentationAvailableWidth(editor: Editor): Int? =
         mermaidChromeInset(mermaidLayoutPolicy(editor)),
     )
 
+/** Revoke the selected host requests before a backend can complete/cancel any of them. */
+internal fun <T> revokeNativeRendererRequests(
+    pending: MutableMap<String, T>,
+    predicate: (T) -> Boolean,
+    cancel: (String) -> Unit,
+) {
+    val requestIds = pending.entries
+        .filter { (_, request) -> predicate(request) }
+        .map { (requestId, _) -> requestId }
+    // A synchronous or reentrant callback cannot regain this or another selected
+    // request's ownership, even if the first backend cancellation throws.
+    requestIds.forEach { pending.remove(it) }
+    var failure: Throwable? = null
+    requestIds.forEach { requestId ->
+        try {
+            cleanupOptionalRuntime { cancel(requestId) }
+        } catch (next: Throwable) {
+            failure = failure?.let { combineNativePresentationFailures(it, next) } ?: next
+        }
+    }
+    failure?.let { throw it }
+}
+
+/** Optional backend failures never block native editing; control flow/fatal errors still escape. */
+private fun cleanupOptionalRuntime(operation: () -> Unit) {
+    try {
+        operation()
+    } catch (failure: Throwable) {
+        if (failure is Error || failure.isNativePresentationControlFlow()) throw failure
+    }
+}
+
 internal data class NativeDerivedPresentationEvidence(
     val planIdentity: ProjectionSourceIdentity?,
     val derivedFragments: Int,
@@ -132,9 +164,11 @@ internal class NativeDerivedPresentationController(
     private var disposed = false
     private var viewportRefreshGeneration = 0L
     private var mermaidDecodeGeneration = 0L
+    private var planDecodeGeneration = 0L
     private var lastObservedVisibleAreaWidth = editor.scrollingModel.visibleArea.width
     private var lastRequestedPresentationWidth: Int? = null
     private var staleResultsRejected = 0L
+    private var nextArtifactDecodeHoldForDiagnostics: NativeArtifactDecodeHold? = null
     private var rendererFailures = 0L
     private var missingArtifacts = 0L
     private var accessibilityFallbacks = 0L
@@ -201,10 +235,33 @@ internal class NativeDerivedPresentationController(
         (editor as? EditorEx)?.addPropertyChangeListener(editorFontListener)
     }
 
+    fun revokeForSource() {
+        requireAlive()
+        ApplicationManager.getApplication().assertIsDispatchThread()
+        planDecodeGeneration++
+        mermaidDecodeGeneration++
+        viewportRefreshGeneration++
+        currentPlanIdentity = null
+        currentPlan = null
+        currentDerived = emptyList()
+        lastRequestedPresentationWidth = null
+        lastPlanCarriedArtifacts = 0
+        decoded.clear()
+        errorMessages.clear()
+        completeNativePresentationDisposal(
+            { cancelPending() },
+            { clearOwnedPresentation() },
+            { clearErrorPresentation() },
+        )
+    }
+
     fun applyPlan(plan: NativeProjectionPlan) {
         requireAlive()
         ApplicationManager.getApplication().assertIsDispatchThread()
 
+        // A same-source reapplication (notably screen reader ON/OFF) still revokes
+        // asynchronous decodes. Document/config identity alone cannot distinguish it.
+        planDecodeGeneration++
         val nextDerived = NativeDerivedProjectionPlanner.plan(plan)
         val richEnabled = runCatching(richPresentationEnabled).getOrDefault(false)
         val presentationWidth = currentPresentationWidth()
@@ -222,7 +279,14 @@ internal class NativeDerivedPresentationController(
                 currentPlanIdentity?.configGeneration == plan.identity.configGeneration &&
                 mermaidCarryCompatible
 
-        cancelPending()
+        try {
+            cancelPending()
+        } catch (failure: Throwable) {
+            // A postponed replacement must not retain stale derived presentation
+            // after cancellation/control flow interrupted its generation handoff.
+            val cleanup = runCatching { revokeForSource() }.exceptionOrNull()
+            throw if (cleanup == null) failure else combineNativePresentationFailures(failure, cleanup)
+        }
         val carriedKeys = if (canCarryDecoded) {
             carryForwardStableDecoded(nextDerived)
         } else {
@@ -302,16 +366,22 @@ internal class NativeDerivedPresentationController(
 
         // PNG decoding outlives pending renderer requests. Revoke before releasing their inlays.
         mermaidDecodeGeneration++
-        cancelPending { pendingRequest ->
-            pendingRequest.projection.kind == NativeDerivedProjectionKind.MERMAID
-        }
-        mermaid.forEach { projection ->
-            val key = ProjectionKey.of(projection)
-            decoded.remove(key)
-            errorMessages.remove(key)
-            releaseOwned(key)
-            removeErrorInlay(key)
-        }
+        completeNativePresentationDisposal(
+            {
+                cancelPending { pendingRequest ->
+                    pendingRequest.projection.kind == NativeDerivedProjectionKind.MERMAID
+                }
+            },
+            {
+                mermaid.forEach { projection ->
+                    val key = ProjectionKey.of(projection)
+                    decoded.remove(key)
+                    errorMessages.remove(key)
+                    releaseOwned(key)
+                    removeErrorInlay(key)
+                }
+            },
+        )
 
         val selectedRuntime = runtimeForRequest() ?: run {
                 rendererFailures += mermaid.size
@@ -596,21 +666,40 @@ internal class NativeDerivedPresentationController(
         }
     }
 
+    /** Only the isolated owned-editor probe can request a one-shot real decode witness. */
+    internal fun armArtifactDecodeHoldForDiagnostics(): NativeArtifactDecodeHold {
+        requireAlive()
+        ApplicationManager.getApplication().assertIsDispatchThread()
+        check(!System.getProperty(OwnedNativeFileEditorRuntimeProbe.OUTPUT_PROPERTY).isNullOrBlank()) {
+            "artifact decode hold requires isolated owned-editor probe"
+        }
+        check(nextArtifactDecodeHoldForDiagnostics == null) { "artifact decode hold already armed" }
+        return NativeArtifactDecodeHold(executeArtifactDecode).also { nextArtifactDecodeHoldForDiagnostics = it }
+    }
+
     private fun decodeArtifactAsync(
         expected: PendingRequest,
         artifact: DerivedRendererPresentationArtifact,
     ) {
+        val decodeGeneration = planDecodeGeneration
         val mermaidGeneration = mermaidDecodeGeneration.takeIf {
             expected.projection.kind == NativeDerivedProjectionKind.MERMAID
         }
-        executeArtifactDecode {
+        // Only this exact captured task may acknowledge its own stale EDT delivery.
+        // Other pending decodes cannot satisfy the diagnostic observation.
+        var heldWitness: NativeArtifactDecodeHold? = null
+        val decodeTask: () -> Unit = {
             val decodedArtifact = decodeArtifact(artifact)
             ApplicationManager.getApplication().invokeLater {
                 if (disposed || editor.isDisposed) return@invokeLater
-                if (!isCurrent(expected.planIdentity) ||
+                if (decodeGeneration != planDecodeGeneration ||
+                    !isCurrent(expected.planIdentity) ||
                     (mermaidGeneration != null && mermaidGeneration != mermaidDecodeGeneration)
                 ) {
                     staleResultsRejected += 1
+                    // A failed decode is still stale, but cannot prove that a valid
+                    // decoded artifact was prevented from installing rich presentation.
+                    if (decodedArtifact != null) heldWitness?.acknowledgeStaleRejection()
                     return@invokeLater
                 }
                 if (decodedArtifact == null) {
@@ -624,6 +713,14 @@ internal class NativeDerivedPresentationController(
                     installIfCurrent(expected.planIdentity, expected.projection, decodedArtifact)
                 }
             }
+        }
+        // A real accepted backend artifact has already arrived at this point. No
+        // synthetic result is injected. Default production scheduling is unchanged.
+        val hold = nextArtifactDecodeHoldForDiagnostics
+        if (hold?.capture(expected.projection.kind.name, artifact, decodeTask) == true) {
+            heldWitness = hold
+        } else {
+            executeArtifactDecode(decodeTask)
         }
     }
 
@@ -738,7 +835,8 @@ internal class NativeDerivedPresentationController(
     }
 
     private fun isCurrent(identity: ProjectionSourceIdentity): Boolean =
-        currentPlanIdentity == identity && matchesCurrentIdentity(identity)
+        runCatching(richPresentationEnabled).getOrDefault(false) &&
+            currentPlanIdentity == identity && matchesCurrentIdentity(identity)
 
     private fun matchesCurrentIdentity(identity: ProjectionSourceIdentity): Boolean =
         ProjectionSnapshot.capture(editor.document, identity.configGeneration).identity == identity
@@ -757,36 +855,29 @@ internal class NativeDerivedPresentationController(
     }
 
     private fun cancelPending(
+        selectedRuntime: DerivedRendererRuntime? = runtime,
         predicate: (PendingRequest) -> Boolean = { true },
     ) {
-        val selectedRuntime = runtime
-        val requestIds = pending.entries
-            .filter { (_, request) -> predicate(request) }
-            .map { (requestId, _) -> requestId }
-        requestIds.forEach { requestId ->
-            // Revoke host ownership before backend cancellation. Some runtimes complete
-            // cancellation synchronously; their callback must be ignored as stale instead of
-            // being counted/rendered as an ordinary renderer failure.
-            if (pending.remove(requestId) != null) {
-                runCatching { selectedRuntime?.cancel(requestId) }
-            }
-        }
+        revokeNativeRendererRequests(pending, predicate) { selectedRuntime?.cancel(it) }
     }
 
     private fun clearOwnedPresentation() {
-        ownedInlays.values.forEach { inlay ->
-            if (inlay.isValid) inlay.dispose()
-        }
-        ownedInlays.clear()
-
-        if (reservedFolds.isNotEmpty() && !editor.isDisposed) {
-            editor.foldingModel.runBatchFoldingOperationDoNotCollapseCaret {
-                reservedFolds.values.forEach { fold ->
-                    if (fold.isValid) editor.foldingModel.removeFoldRegion(fold)
+        completeNativePresentationDisposal(
+            { completeNativePresentationCleanup(ownedInlays.keys.toList(), ::removeOwnedInlay) },
+            {
+                if (editor.isDisposed) {
+                    reservedFolds.clear()
+                } else if (reservedFolds.isNotEmpty()) {
+                    editor.foldingModel.runBatchFoldingOperationDoNotCollapseCaret {
+                        completeNativePresentationCleanup(reservedFolds.keys.toList()) { key ->
+                            reservedFolds.retireNativeOwnedEntry(key) { fold ->
+                                if (fold.isValid) editor.foldingModel.removeFoldRegion(fold)
+                            }
+                        }
+                    }
                 }
-            }
-        }
-        reservedFolds.clear()
+            },
+        )
     }
 
     private fun revealOwned(key: ProjectionKey) {
@@ -798,27 +889,28 @@ internal class NativeDerivedPresentationController(
         }
     }
 
-    private fun releaseOwned(key: ProjectionKey) {
-        removeOwnedInlay(key)
-        val fold = reservedFolds.remove(key) ?: return
-        if (fold.isValid && !editor.isDisposed) {
-            editor.foldingModel.runBatchFoldingOperationDoNotCollapseCaret {
-                if (fold.isValid) editor.foldingModel.removeFoldRegion(fold)
+    private fun releaseOwned(key: ProjectionKey) = completeNativePresentationDisposal(
+        { removeOwnedInlay(key) },
+        {
+            reservedFolds.retireNativeOwnedEntry(key) { fold ->
+                if (fold.isValid && !editor.isDisposed) {
+                    editor.foldingModel.runBatchFoldingOperationDoNotCollapseCaret {
+                        if (fold.isValid) editor.foldingModel.removeFoldRegion(fold)
+                    }
+                }
             }
-        }
-    }
+        },
+    )
 
-    private fun removeOwnedInlay(key: ProjectionKey) {
-        val inlay = ownedInlays.remove(key) ?: return
+    private fun removeOwnedInlay(key: ProjectionKey) = ownedInlays.retireNativeOwnedEntry(key) { inlay ->
         if (inlay.isValid) inlay.dispose()
     }
 
     private fun clearErrorPresentation() {
-        errorInlays.keys.toList().forEach(::removeErrorInlay)
+        completeNativePresentationCleanup(errorInlays.keys.toList(), ::removeErrorInlay)
     }
 
-    private fun removeErrorInlay(key: ProjectionKey) {
-        val inlay = errorInlays.remove(key) ?: return
+    private fun removeErrorInlay(key: ProjectionKey) = errorInlays.retireNativeOwnedEntry(key) { inlay ->
         if (inlay.isValid) inlay.dispose()
     }
 
@@ -834,23 +926,32 @@ internal class NativeDerivedPresentationController(
             application.invokeAndWait { dispose() }
             return
         }
+        // Commit terminal ownership before any callbacks, even if cancellation
+        // or runtime disposal throws. Every independent cleanup is attempted once.
+        disposed = true
         viewportRefreshGeneration += 1
-        editor.removeEditorMouseListener(mouseListener)
-        editor.scrollingModel.removeVisibleAreaListener(visibleAreaListener)
-        editor.contentComponent.removePropertyChangeListener("font", fontListener)
-        (editor as? EditorEx)?.removePropertyChangeListener(editorFontListener)
-        cancelPending()
-        clearOwnedPresentation()
-        clearErrorPresentation()
+        planDecodeGeneration++
+        mermaidDecodeGeneration++
+        val hold = nextArtifactDecodeHoldForDiagnostics
+        nextArtifactDecodeHoldForDiagnostics = null
+        val ownedRuntime = runtime
+        runtime = null
         decoded.clear()
         errorMessages.clear()
         currentDerived = emptyList()
         currentPlanIdentity = null
         currentPlan = null
-        disposed = true
-        val ownedRuntime = runtime
-        runtime = null
-        runCatching { ownedRuntime?.dispose() }
+        completeNativePresentationDisposal(
+            { hold?.close() },
+            { editor.removeEditorMouseListener(mouseListener) },
+            { editor.scrollingModel.removeVisibleAreaListener(visibleAreaListener) },
+            { editor.contentComponent.removePropertyChangeListener("font", fontListener) },
+            { (editor as? EditorEx)?.removePropertyChangeListener(editorFontListener) },
+            { cancelPending(selectedRuntime = ownedRuntime) },
+            { clearOwnedPresentation() },
+            { clearErrorPresentation() },
+            { cleanupOptionalRuntime { ownedRuntime?.dispose() } },
+        )
     }
 
     private fun onEdt(action: () -> Unit) {

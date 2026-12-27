@@ -198,9 +198,9 @@ internal class NativeHeadingPresentationController(
     fun clearPresentation() {
         if (disposed) return
         ApplicationManager.getApplication().assertIsDispatchThread()
-        clearOwned()
         currentModels = emptyList()
         currentPlanIdentity = null
+        clearOwned()
     }
 
     fun evidenceSnapshot(): NativeHeadingPresentationEvidence = NativeHeadingPresentationEvidence(
@@ -388,27 +388,33 @@ internal class NativeHeadingPresentationController(
     }
 
     private fun clearOwned() {
-        (owned.keys + customOwned.keys).toSet().forEach(::removeOwned)
+        completeNativePresentationCleanup((owned.keys + customOwned.keys).toSet(), ::removeOwned)
     }
 
-    private fun removeOwned(key: HeadingKey) {
-        owned.remove(key)?.let { presentation ->
-            if (presentation.inlay.isValid) presentation.inlay.dispose()
-            removeFolds(presentation.folds)
-        }
-        customOwned.remove(key)?.let { region ->
-            if (region.isValid && !editor.isDisposed) {
-                editor.foldingModel.runBatchFoldingOperationDoNotCollapseCaret {
-                    if (region.isValid) editor.foldingModel.removeFoldRegion(region)
+    private fun removeOwned(key: HeadingKey) = completeNativePresentationDisposal(
+        {
+            owned.retireNativeOwnedEntry(key) { presentation ->
+                completeNativePresentationDisposal(
+                    { if (presentation.inlay.isValid) presentation.inlay.dispose() },
+                    { removeFolds(presentation.folds) },
+                )
+            }
+        },
+        {
+            customOwned.retireNativeOwnedEntry(key) { region ->
+                if (region.isValid && !editor.isDisposed) {
+                    editor.foldingModel.runBatchFoldingOperationDoNotCollapseCaret {
+                        if (region.isValid) editor.foldingModel.removeFoldRegion(region)
+                    }
                 }
             }
-        }
-    }
+        },
+    )
 
     private fun removeFolds(folds: List<FoldRegion>) {
         if (editor.isDisposed || folds.none(FoldRegion::isValid)) return
         editor.foldingModel.runBatchFoldingOperationDoNotCollapseCaret {
-            folds.asReversed().forEach { fold ->
+            completeNativePresentationCleanup(folds.asReversed()) { fold ->
                 if (fold.isValid) editor.foldingModel.removeFoldRegion(fold)
             }
         }

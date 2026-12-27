@@ -124,14 +124,16 @@ internal class NativeOrdinaryPresentationController(
         ApplicationManager.getApplication().assertIsDispatchThread()
         currentPlan = null
         currentRichPresentationEnabled = false
-        inline.clearHighlighters()
-        block.clearHighlighters()
-        headings.clearPresentation()
-        blockQuotes.clearPresentation()
-        fencedCodes.clearPresentation()
-        indentedCodes.clearPresentation()
-        lists.clearPresentation()
-        clearFolds()
+        completeNativePresentationDisposal(
+            { inline.clearHighlighters() },
+            { block.clearHighlighters() },
+            { headings.clearPresentation() },
+            { blockQuotes.clearPresentation() },
+            { fencedCodes.clearPresentation() },
+            { indentedCodes.clearPresentation() },
+            { lists.clearPresentation() },
+            { clearFolds() },
+        )
     }
 
     fun applyPlan(plan: NativeProjectionPlan, richPresentationEnabled: Boolean) {
@@ -338,8 +340,10 @@ internal class NativeOrdinaryPresentationController(
             return
         }
         editor.foldingModel.runBatchFoldingOperationDoNotCollapseCaret {
-            inline.clearFoldsInBatch()
-            block.clearFoldsInBatch()
+            completeNativePresentationDisposal(
+                { inline.clearFoldsInBatch() },
+                { block.clearFoldsInBatch() },
+            )
         }
     }
 
@@ -351,18 +355,20 @@ internal class NativeOrdinaryPresentationController(
     override fun dispose() {
         if (disposed) return
         ApplicationManager.getApplication().assertIsDispatchThread()
-        editor.scrollingModel.removeVisibleAreaListener(visibleAreaListener)
+        disposed = true
         currentPlan = null
         currentRichPresentationEnabled = false
-        inline.clearHighlighters()
-        block.clearHighlighters()
-        headings.dispose()
-        blockQuotes.dispose()
-        fencedCodes.dispose()
-        indentedCodes.dispose()
-        lists.dispose()
-        clearFolds()
-        disposed = true
+        completeNativePresentationDisposal(
+            { editor.scrollingModel.removeVisibleAreaListener(visibleAreaListener) },
+            { inline.clearHighlighters() },
+            { block.clearHighlighters() },
+            { headings.dispose() },
+            { blockQuotes.dispose() },
+            { fencedCodes.dispose() },
+            { indentedCodes.dispose() },
+            { lists.dispose() },
+            { clearFolds() },
+        )
     }
 }
 
@@ -556,8 +562,10 @@ private class NativeSyntaxPresentationOwner(
 
     fun removeObsoleteFoldsInBatch(desiredKeys: Set<FoldKey>) {
         val obsolete = folds.keys.filter { key -> key !in desiredKeys || folds[key]?.isValid != true }
-        obsolete.forEach { key ->
-            folds.remove(key)?.takeIf(FoldRegion::isValid)?.let(editor.foldingModel::removeFoldRegion)
+        completeNativePresentationCleanup(obsolete) { key ->
+            folds.retireNativeOwnedEntry(key) { fold ->
+                if (fold.isValid) editor.foldingModel.removeFoldRegion(fold)
+            }
         }
     }
 
@@ -590,7 +598,7 @@ private class NativeSyntaxPresentationOwner(
 
     fun clearHighlighters() {
         if (!editor.isDisposed) {
-            highlighters.forEach { highlighter ->
+            completeNativePresentationCleanup(highlighters.toList()) { highlighter ->
                 if (highlighter.isValid) editor.markupModel.removeHighlighter(highlighter)
             }
         }
@@ -598,10 +606,11 @@ private class NativeSyntaxPresentationOwner(
     }
 
     fun clearFoldsInBatch() {
-        folds.values.forEach { fold ->
-            if (fold.isValid) editor.foldingModel.removeFoldRegion(fold)
+        completeNativePresentationCleanup(folds.keys.toList()) { key ->
+            folds.retireNativeOwnedEntry(key) { fold ->
+                if (fold.isValid) editor.foldingModel.removeFoldRegion(fold)
+            }
         }
-        folds.clear()
     }
 
     fun dropFoldOwnership() {

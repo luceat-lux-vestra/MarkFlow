@@ -55,6 +55,24 @@ if [[ "$GITHUB_EVENT_NAME" = workflow_dispatch ]]; then
   if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e '"derived-runtime-completion-recovery"' "$SOURCE_SHA" -- "$probe_source_path"; then
     fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires derived-runtime-completion-recovery evidence; the historical producer is missing that case or could not be inspected"
   fi
+  if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e '"screen-reader-transition-two-editors"' "$SOURCE_SHA" -- "$probe_source_path"; then
+    fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires screen-reader-transition-two-editors evidence; the historical producer is missing that case or could not be inspected"
+  fi
+  if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e 'foldingLeaseSourceSafety=true foldingLeaseBundledControl=true foldingLeasePriorStateRestored=true' "$SOURCE_SHA" -- "$probe_source_path"; then
+    fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires owned folding lease source safety evidence; the historical producer is missing that evidence or could not be inspected"
+  fi
+  if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e 'foldingLeaseCaretGeometry=true foldingLeaseFormerFoldKeyboardEditUndo=true formerFoldNavigationReflow=true' "$SOURCE_SHA" -- "$probe_source_path"; then
+    fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires scoped former-fold navigation, edit and Undo evidence"
+  fi
+  if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e 'foldingLeaseConflictDeferred=true foldingLeaseSafeActivityRestored=true foldingLeaseTerminalConflictDisposed=true' "$SOURCE_SHA" -- "$probe_source_path"; then
+    fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires conflicting-fold deferred restoration and owner disposal evidence"
+  fi
+  if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e 'deferredRichOwnerIsolation=true deferredLiveDetachSafety=true' "$SOURCE_SHA" -- "$probe_source_path"; then
+    fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires deferred rich-owner isolation and live-detach evidence"
+  fi
+  if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e 'realBackendDecodeHeldBoth=true lateDecodedBothRejected=true lateDecodeOffRich=true' "$SOURCE_SHA" -- "$probe_source_path"; then
+    fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires actual held backend artifact evidence"
+  fi
 fi
 
 root="$RUNNER_TEMP/markflow-owned-native"
@@ -233,6 +251,7 @@ required = {
     'provider-selection-persistence-finding',
     'lazy-derived-runtime-boundary',
     'derived-runtime-completion-recovery',
+    'screen-reader-transition-two-editors',
     'resource-sweep-1-5-20',
     'final-lifecycle',
 }

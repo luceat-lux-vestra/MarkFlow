@@ -11,7 +11,8 @@ from pathlib import Path
 
 # Resolve the exact repository sibling even when Python uses isolated mode.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from owned_native_evidence_markers import validate_marker_case, validate_report
+from owned_native_evidence_markers import (validate_marker_case, validate_report,
+                                           SCOPED_SCREEN_READER_STAGES, IMMEDIATE_WRAP_STAGE, JCEF_LATE_STAGES)
 
 DIRECT = {
     "derived_renderer": "primary",
@@ -265,6 +266,19 @@ def validate(workflow, helper):
         'if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e \'"derived-runtime-completion-recovery"\' "$SOURCE_SHA" -- "$probe_source_path"; then',
         'fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires derived-runtime-completion-recovery evidence; the historical producer is missing that case or could not be inspected"',
         "    'derived-runtime-completion-recovery',\n",
+        'if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e \'"screen-reader-transition-two-editors"\' "$SOURCE_SHA" -- "$probe_source_path"; then',
+        'fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires screen-reader-transition-two-editors evidence; the historical producer is missing that case or could not be inspected"',
+        "    'screen-reader-transition-two-editors',\n",
+        'if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e \'foldingLeaseSourceSafety=true foldingLeaseBundledControl=true foldingLeasePriorStateRestored=true\' "$SOURCE_SHA" -- "$probe_source_path"; then',
+        'fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires owned folding lease source safety evidence; the historical producer is missing that evidence or could not be inspected"',
+        'if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e \'foldingLeaseCaretGeometry=true foldingLeaseFormerFoldKeyboardEditUndo=true formerFoldNavigationReflow=true\' "$SOURCE_SHA" -- "$probe_source_path"; then',
+        'fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires scoped former-fold navigation, edit and Undo evidence"',
+        'if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e \'foldingLeaseConflictDeferred=true foldingLeaseSafeActivityRestored=true foldingLeaseTerminalConflictDisposed=true\' "$SOURCE_SHA" -- "$probe_source_path"; then',
+        'fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires conflicting-fold deferred restoration and owner disposal evidence"',
+        'if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e \'deferredRichOwnerIsolation=true deferredLiveDetachSafety=true\' "$SOURCE_SHA" -- "$probe_source_path"; then',
+        'fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires deferred rich-owner isolation and live-detach evidence"',
+        'if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e \'realBackendDecodeHeldBoth=true lateDecodedBothRejected=true lateDecodeOffRich=true\' "$SOURCE_SHA" -- "$probe_source_path"; then',
+        'fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires actual held backend artifact evidence"',
         '[[ "${PROBE_MARKER_VALIDATOR_SHA256:?}" =~ ^[0-9a-f]{64}$ ]] || fail',
         '[[ -f "${PROBE_MARKER_VALIDATOR:?}" && ! -L "$PROBE_MARKER_VALIDATOR" ]] || fail',
         '[[ "$(sha256sum "$PROBE_MARKER_VALIDATOR" | cut -d \' \' -f1)" = "$PROBE_MARKER_VALIDATOR_SHA256" ]] || fail',
@@ -527,7 +541,57 @@ def validate_derived_completion_evidence():
     return common
 
 
-def validate_marker_report_cli(table, literal, common):
+def validate_screen_reader_evidence():
+    common = (
+        'twoOwnedEditors=true', 'sameDocument=true', 'ordinaryHeadingFoldControl=true',
+        'idleOnFallback=true', 'idleOffRich=true', 'idleSourceStampCaretStable=true',
+        'keyboardSelectionEditUndo=true', 'screenReaderStateRestored=true', 'ownersReleased=true',
+        'foldingLeaseSourceSafety=true', 'foldingLeaseBundledControl=true', 'foldingLeasePriorStateRestored=true',
+        'foldingLeaseCaretGeometry=true', 'foldingLeaseFormerFoldKeyboardEditUndo=true', 'formerFoldNavigationReflow=true',
+        'foldingLeaseConflictDeferred=true', 'foldingLeaseSafeActivityRestored=true', 'foldingLeaseTerminalConflictDisposed=true',
+        'deferredRichOwnerIsolation=true', 'deferredLiveDetachSafety=true',
+    )
+    initial = ('initialFormerFoldSoftWrapComplete=false',)
+    initial_true = ('initialFormerFoldSoftWrapComplete=true',)
+    jcef = ('pendingOnFallback=true', 'noLateRich=true', 'pendingOffRich=true', 'freshRequests=true',
+            'realBackendDecodeHeldBoth=true', 'lateDecodedBothRejected=true', 'lateDecodeOffRich=true')
+    absent = ('pendingNotApplicableNoJcef=true',)
+
+    def accepts(tokens, mode):
+        try:
+            validate_marker_case('screen-reader-transition-two-editors', ' '.join(tokens), mode)
+            return True
+        except ValueError:
+            return False
+
+    rejected = 0
+    for mode, required_mode, wrong_mode in ((True, jcef, absent), (False, absent, jcef)):
+        markers = common + required_mode
+        require(accepts(markers + initial, mode), 'complete scoped screen reader transition rejected')
+        require(accepts(markers + initial_true, mode), 'future initial wrap success rejected')
+        require(not accepts(markers, mode), 'missing initial observation accepted')
+        require(not accepts(markers + initial + initial_true, mode), 'contradictory initial observation accepted')
+        require(not accepts(markers + ('initialFormerFoldSoftWrapComplete=unknown',), mode), 'malformed initial observation accepted')
+        rejected += 3
+        for i, marker in enumerate(markers):
+            for bad in (None, 'prefix' + marker, marker + 'suffix', marker.replace('=true', '=false')):
+                tokens = list(markers)
+                if bad is None:
+                    tokens.pop(i)
+                else:
+                    tokens[i] = bad
+                require(not accepts(tuple(tokens) + initial, mode), f'corrupt screen reader marker accepted: {marker}: {bad}')
+                rejected += 1
+        require(not accepts(common + wrong_mode + initial, mode), 'wrong screen reader mode accepted')
+        require(not accepts(markers + wrong_mode + initial, mode), 'contradictory screen reader mode accepted')
+        require(not accepts(markers + initial + ('pendingNotApplicableNoJcef=false',), mode),
+                'false no-JCEF mode marker accepted alongside otherwise-complete evidence')
+        rejected += 3
+    print(f'Owned screen reader evidence: both modes PASS plus {rejected} rejecting controls PASS')
+    return common + initial, jcef, absent
+
+
+def validate_marker_report_cli(table, literal, common, screen_reader):
     # The actual pinned runtime entry point must consume a complete report and
     # fail closed as a process. Fixtures use data only, never executable text.
     validator = Path(__file__).resolve().with_name('owned_native_evidence_markers.py')
@@ -566,10 +630,74 @@ def validate_marker_report_cli(table, literal, common):
             report = {'expectJcef': expect_jcef, 'cases': [
                 {'id': 'empty-ragged-table-editor-lifecycle', 'outcome': 'PASS', 'detail': ' '.join(table)},
                 {'id': 'literal-code-editor-lifecycle', 'outcome': 'PASS', 'detail': ' '.join(literal)},
+                {'id': 'screen-reader-transition-two-editors', 'outcome': 'PASS',
+                 'detail': ' '.join(screen_reader[0] + (screen_reader[1] if expect_jcef else screen_reader[2]))},
                 {'id': 'derived-runtime-completion-recovery', 'outcome': 'PASS', 'detail': ' '.join(common + (marker,))},
             ]}
+            rows = [{'stage': name, 'reached': True} for name in SCOPED_SCREEN_READER_STAGES]
+            next(row for row in rows if row['stage'] == 'lease soft wrap ON scoped caret and source geometry')['detail'] = (
+                'initialFormerFoldSoftWrapComplete=false hiddenWrapLines=0')
+            rows.append({'stage': IMMEDIATE_WRAP_STAGE, 'reached': False})
+            if expect_jcef:
+                rows += [{'stage': name, 'reached': True} for name in JCEF_LATE_STAGES]
+                by_stage = {row['stage']: row for row in rows}
+                before = [{'caret': index, 'staleRejected': 0, 'requests': 2} for index in (1, 2)]
+                after = [{'caret': index, 'staleRejected': 1, 'foldingEnabled': False,
+                          'sourceStatus': {'textExact': True, 'noCollapsedOffsets': True},
+                          'pending': 0, 'decoded': 0, 'derivedFolds': 0, 'derivedInlays': 0} for index in (1, 2)]
+                off = [{'caret': index, 'foldingEnabled': True, 'decoded': 2, 'derivedFolds': 2,
+                        'derivedInlays': 2, 'requests': 4} for index in (1, 2)]
+                by_stage['late decode ON before release']['observations'] = before
+                by_stage['actual late decode rejected while ON']['observations'] = after
+                by_stage['actual held decode exact rejection acknowledgments']['observations'] = copy.deepcopy(after)
+                by_stage['actual held decode exact rejection acknowledgments']['detail'] = (
+                    'released=true staleRejected=true, released=true staleRejected=true')
+                by_stage['late decode OFF rich']['observations'] = off
+            report['screenReaderCheckpoints'] = rows
             validate_report(report, expect_jcef)
             run(report, mode, should_pass=True)
+            broken = copy.deepcopy(report)
+            screen_case = next(row for row in broken['cases'] if row['id'] == 'screen-reader-transition-two-editors')
+            screen_case['detail'] += ' pendingNotApplicableNoJcef=false'
+            run(broken, mode, should_pass=False)
+            rejected += 1
+            # Test actual checkpoint gate rather than only optimistic summary tokens.
+            for name in SCOPED_SCREEN_READER_STAGES + (JCEF_LATE_STAGES if expect_jcef else ()):
+                for mutation in ('missing', 'duplicate', 'false'):
+                    broken = copy.deepcopy(report)
+                    checkpoints = broken['screenReaderCheckpoints']
+                    witness = next(row for row in checkpoints if row['stage'] == name)
+                    if mutation == 'missing':
+                        checkpoints.remove(witness)
+                    elif mutation == 'duplicate':
+                        checkpoints.append(copy.deepcopy(witness))
+                    else:
+                        witness['reached'] = False
+                    run(broken, mode, should_pass=False)
+                    rejected += 1
+            broken = copy.deepcopy(report)
+            next(row for row in broken['screenReaderCheckpoints'] if row['stage'] == IMMEDIATE_WRAP_STAGE)['reached'] = True
+            run(broken, mode, should_pass=False)
+            rejected += 1
+            screen_case = next(row for row in broken['cases'] if row['id'] == 'screen-reader-transition-two-editors')
+            screen_case['detail'] = screen_case['detail'].replace('initialFormerFoldSoftWrapComplete=false',
+                                                                 'initialFormerFoldSoftWrapComplete=true')
+            # Strict observation cannot claim improvement unless its scoped detail agrees.
+            run(broken, mode, should_pass=False)
+            rejected += 1
+            next(row for row in broken['screenReaderCheckpoints'] if row['stage'] ==
+                 'lease soft wrap ON scoped caret and source geometry')['detail'] = 'initialFormerFoldSoftWrapComplete=true hiddenWrapLines=16'
+            run(broken, mode, should_pass=True)
+            if expect_jcef:
+                for name, field, value in (
+                    ('actual held decode exact rejection acknowledgments', 'detail', 'released=true staleRejected=false, released=true staleRejected=true'),
+                    ('actual late decode rejected while ON', 'observations', after[:1]),
+                    ('late decode OFF rich', 'observations', [dict(row, requests=2) for row in off]),
+                ):
+                    broken = copy.deepcopy(report)
+                    next(row for row in broken['screenReaderCheckpoints'] if row['stage'] == name)[field] = value
+                    run(broken, mode, should_pass=False)
+                    rejected += 1
             run(report, 'false' if expect_jcef else 'true', should_pass=False)
             run(report, 'invalid', should_pass=False)
             rejected += 2
@@ -617,7 +745,8 @@ def main():
     table = validate_table_evidence()
     literal = validate_literal_code_evidence()
     common = validate_derived_completion_evidence()
-    validate_marker_report_cli(table, literal, common)
+    screen_reader = validate_screen_reader_evidence()
+    validate_marker_report_cli(table, literal, common, screen_reader)
 
     mutations = [
         (workflow.replace("  NATIVE_FLOOR_PLATFORM: '2026.3'", "  NATIVE_FLOOR_PLATFORM: '2026.2.3'", 1), helper),
@@ -639,6 +768,13 @@ def main():
         (workflow, helper.replace("    'literal-code-editor-lifecycle',\n", '', 1)),
         (workflow, helper.replace('grep -Fq -e \'"derived-runtime-completion-recovery"\'', 'grep -Fq -e \'"other-case"\'', 1)),
         (workflow, helper.replace("    'derived-runtime-completion-recovery',\n", '', 1)),
+        (workflow, helper.replace('grep -Fq -e \'"screen-reader-transition-two-editors"\'', 'grep -Fq -e \'"other-case"\'', 1)),
+        (workflow, helper.replace("    'screen-reader-transition-two-editors',\n", '', 1)),
+        (workflow, helper.replace("foldingLeaseSourceSafety=true foldingLeaseBundledControl=true foldingLeasePriorStateRestored=true", "other-marker=true", 1)),
+        (workflow, helper.replace("foldingLeaseCaretGeometry=true foldingLeaseFormerFoldKeyboardEditUndo=true formerFoldNavigationReflow=true", "other-marker=true", 1)),
+        (workflow, helper.replace("foldingLeaseConflictDeferred=true foldingLeaseSafeActivityRestored=true foldingLeaseTerminalConflictDisposed=true", "other-marker=true", 1)),
+        (workflow, helper.replace("deferredRichOwnerIsolation=true deferredLiveDetachSafety=true", "other-marker=true", 1)),
+        (workflow, helper.replace("realBackendDecodeHeldBoth=true lateDecodedBothRejected=true lateDecodeOffRich=true", "other-marker=true", 1)),
         (workflow, helper.replace('python3 -I "$PROBE_MARKER_VALIDATOR" "$evidence" "$expect_jcef"', 'true', 1)),
         (workflow, helper.replace('\nset -Eeuo pipefail\n', '\nset -Euo pipefail\n', 1)),
         (workflow, helper.replace('[[ "$(sha256sum "$PROBE_MARKER_VALIDATOR" | cut -d \' \' -f1)" = "$PROBE_MARKER_VALIDATOR_SHA256" ]] || fail', 'true #', 1)),
