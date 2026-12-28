@@ -1,0 +1,238 @@
+name: Research only - bundled Mermaid without MarkFlow (#750)
+
+on:
+  push:
+    branches: [research/750-bundled-only-b438ea83]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: research-750-bundled-only-${{ github.run_id }}
+  cancel-in-progress: false
+
+env:
+  BASE_SHA: b438ea83fbe145834e4b5fece68840e75bc559c8
+  WORKER_PACKAGE_RUN: '52196949835'
+  WORKER_PACKAGE_ARTIFACT: '18009144914'
+  WORKER_PACKAGE_ARCHIVE_SHA: 0c0ea32ac1b0ab8d0bc6ecd52ae1c21effb0a49b548ee2cd7928b4c06ddee6a0
+  WORKER_PLUGIN_SHA: cc048ffa0c0deb1905ea19f5a7fa9c198bb337f1f722c0459b297a17ab3a34d2
+  STARTER_PLATFORM_VERSION: '2026.3'
+
+jobs:
+  java-lts:
+    uses: $/.github/workflows/java-lts.yml
+    permissions: {}
+
+  bundled-only:
+    name: Standalone bundled preview observation (not product acceptance)
+    needs: java-lts
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Exact isolated research-only source
+        shell: bash
+        run: |
+          set -euo pipefail
+          [ "$(git rev-parse HEAD)" = "$GITHUB_SHA" ]
+          [ "$(git show -s --format=%P HEAD)" = "$BASE_SHA" ]
+          expected=$'A\t.github/workflows/research-750-bundled-only.yml\nA\tsrc/integrationTest/kotlin/com/algorist/markflow/e2e/BundledOnlyMermaid750ResearchTest.kt'
+          [ "$(git diff --name-status --no-renames "$BASE_SHA" HEAD)" = "$expected" ]
+          [ "$GITHUB_REF_NAME" = research/750-bundled-only-b438ea83 ]
+          printf 'research_source=%s\nresearch_tree=%s\nbase=%s\nscope=RESEARCH_NOT_PRODUCT_GATE\n' "$GITHUB_SHA" "$(git rev-parse 'HEAD^{tree}')" "$BASE_SHA"
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: zulu
+          java-version: ${{ needs.java-lts.outputs.major }}
+          check-latest: true
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          cache-read-only: true
+      - name: Existing ARM64 Skiko EGL dependency
+        shell: bash
+        run: |
+          set -euo pipefail
+          [ "$(uname -m)" = aarch64 ] && [ "$RUNNER_ARCH" = ARM64 ]
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libegl1
+          ldconfig -p | grep -F libEGL.so.1
+      - name: Verify prior exact protected-main package for the test worker classpath only
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$WORKER_PACKAGE_RUN" > "$RUNNER_TEMP/research750-worker-run.json"
+          jq -e --arg sha "$BASE_SHA" '.head_sha==$sha and .head_branch=="main" and .event=="push" and .status=="completed" and .conclusion=="success" and .run_attempt==1' "$RUNNER_TEMP/research750-worker-run.json"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$WORKER_PACKAGE_ARTIFACT" > "$RUNNER_TEMP/research750-worker-artifact.json"
+          jq -e --arg sha "$BASE_SHA" --arg run "$WORKER_PACKAGE_RUN" --arg digest "sha256:$WORKER_PACKAGE_ARCHIVE_SHA" '.expired==false and .digest==$digest and .workflow_run.head_sha==$sha and (.workflow_run.id|tostring)==$run and .name==("runtime-primary-"+$run+"-1")' "$RUNNER_TEMP/research750-worker-artifact.json"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$WORKER_PACKAGE_ARTIFACT/zip" > "$RUNNER_TEMP/research750-worker.zip"
+          [ "$(sha256sum "$RUNNER_TEMP/research750-worker.zip" | awk '{print $1}')" = "$WORKER_PACKAGE_ARCHIVE_SHA" ]
+          [ "$(unzip -Z1 "$RUNNER_TEMP/research750-worker.zip" | LC_ALL=C sort)" = $'manifest.json\nplugin.zip' ]
+          mkdir -p build/e2e-package build/distributions
+          unzip -p "$RUNNER_TEMP/research750-worker.zip" manifest.json > build/e2e-package/research-worker-manifest.json
+          unzip -p "$RUNNER_TEMP/research750-worker.zip" plugin.zip > build/e2e-package/plugin.zip
+          jq -e --arg sha "$BASE_SHA" --arg run "$WORKER_PACKAGE_RUN" --arg digest "$WORKER_PLUGIN_SHA" '.schema=="markflow-runtime-package/v1" and .source_sha==$sha and .run_id==$run and .run_attempt=="1" and .platform_version=="2026.3" and .plugin_archive=="MarkFlow-0.0.0-dev.zip" and .plugin_sha256==$digest' build/e2e-package/research-worker-manifest.json
+          [ "$(sha256sum build/e2e-package/plugin.zip | awk '{print $1}')" = "$WORKER_PLUGIN_SHA" ]
+          cp build/e2e-package/plugin.zip build/distributions/MarkFlow-0.0.0-dev.zip
+          printf 'E2E_PLUGIN_PATH=build/distributions/MarkFlow-0.0.0-dev.zip\nE2E_PLUGIN_SHA256=%s\n' "$WORKER_PLUGIN_SHA" >> "$GITHUB_ENV"
+          # This archive is a compile-time/runtime test-worker classpath input only.
+          # The dedicated test never invokes PluginConfigurator and proves the actual IDE inventory excludes MarkFlow.
+      - name: Provision exact Starter IDE and existing JCEF AppArmor policy
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew provisionStarterIde -x buildPlugin -PplatformVersion="$STARTER_PLATFORM_VERSION" -PstarterPackagedPlugin=true --stacktrace
+          bash .github/scripts/install-starter-jcef-apparmor.sh --self-test
+          bash .github/scripts/install-starter-jcef-apparmor.sh build/starter-ide/installed-ide.properties
+      - name: Start the existing exact virtual display
+        shell: bash
+        run: |
+          set -euo pipefail
+          Xvfb :99 -screen 0 1920x1080x24 > "$RUNNER_TEMP/research750-xvfb.log" 2>&1 &
+          printf 'DISPLAY=:99\n' >> "$GITHUB_ENV"
+      - name: One isolated diagnostic on two fresh IDEs (no plugin, no retry or product gate)
+        shell: bash
+        env:
+          MARKFLOW_RESEARCH_750_BUNDLED_ONLY: '1'
+        run: |
+          set -euo pipefail
+          [ ! -e build/e2e-evidence/research-750-bundled-only ]
+          timeout --signal=TERM --kill-after=30s 24m ./gradlew integrationTest -x buildPlugin \
+            -PplatformVersion="$STARTER_PLATFORM_VERSION" -PstarterPackagedPlugin=true \
+            --tests com.algorist.markflow.e2e.BundledOnlyMermaid750ResearchTest --stacktrace
+          [ "$(sha256sum build/e2e-package/plugin.zip | awk '{print $1}')" = "$WORKER_PLUGIN_SHA" ]
+          [ "$(sha256sum "$E2E_PLUGIN_PATH" | awk '{print $1}')" = "$WORKER_PLUGIN_SHA" ]
+      - name: Validate complete research observations (a real original failure is retained, not greenwashed)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          from pathlib import Path
+          import json
+          import xml.etree.ElementTree as ET
+
+          def fields(text):
+              result = {}
+              for line in text.splitlines():
+                  key, value = line.split('=', 1)
+                  assert key and key not in result
+                  result[key] = value
+              return result
+
+          def original_record(raw, case, timeout, ledger):
+              header, tail = raw.split('\npoll_count=', 1)
+              count, tail = tail.split('\nelapsed_ns=', 1)
+              elapsed, tail = tail.split('\nfirst=', 1)
+              first, last = tail.split('\nlast=', 1)
+              assert last.endswith('\n'); last = last[:-1]
+              assert int(count) > 0 and int(elapsed) > 0
+              assert first != 'NOT_OBSERVED' and last != 'NOT_OBSERVED'
+              ready = 'schema=markflow-reference-mermaid-svg-dom-geometry/v1\n' if case == 'mermaid-flowchart-minimal' else 'MERMAID_SVG_READY:'
+              if timeout:
+                  assert int(elapsed) >= 25_000_000_000 and not last.startswith(ready)
+                  assert header == 'original_wait=FAIL\nFailed: Bundled Preview Mermaid SVG rendered for: '+case+'. Actual: '+last
+                  status = 'FAIL_OUTER_TIMEOUT'
+              else:
+                  assert header == 'original_wait=PASS' and last.startswith(ready)
+                  status = 'PASS'
+              prefix = 'case='+case+' original_wait='
+              assert [s for s in ledger if s.startswith(prefix)] == [prefix+'STARTED', prefix+status+' poll_count='+count]
+
+          source = Path('build/e2e-evidence/research-750-bundled-only')
+          summary = fields((source/'summary.txt').read_text())
+          assert set(summary) == {'schema', 'scope', 'arm_a', 'arm_b'}
+          assert summary['schema'] == 'reference750-bundled-only/v1' and summary['scope'] == 'RESEARCH_NOT_PRODUCT_GATE'
+          root = ET.parse('build/test-results/integrationTest/TEST-com.algorist.markflow.e2e.BundledOnlyMermaid750ResearchTest.xml').getroot()
+          assert root.get('tests') == '1' and all(root.get(k) == '0' for k in ('failures','errors','skipped'))
+          tests = root.findall('testcase')
+          assert len(tests) == 1 and tests[0].get('name').rstrip('()') == 'observesBundledOnlyFirstAttachAndReuse'
+          assert tests[0].get('classname') == 'com.algorist.markflow.e2e.BundledOnlyMermaid750ResearchTest'
+          cases_by_arm = {
+              'fresh-minimal': ('arm_a', ['mermaid-flowchart-minimal']),
+              'fresh-sequence-class-state': ('arm_b', ['mermaid-sequence','mermaid-class','mermaid-state']),
+          }
+          contracts = {
+              'mermaid-flowchart-minimal': ('d0fec9d1d915bc1b11909a764f31cc3ed1085c099ae49d87bee7141fc471837b','Mermaid Minimal Example','minimal_labels_exact',['Rendered correctly?','Mermaid is working']),
+              'mermaid-sequence': ('f0872639cae554fa8f5ec4a43d43caac9a56ec85de332c4885711ccb7bcd8390','Mermaid Sequence Diagram Example','sequence_labels_exact',['User','Editor','Parser','IntelliJ Backend']),
+              'mermaid-class': ('0188a24765505a12c043806f106f3c561469bb9c0bd0f38f39f56b24864d3c3d','Mermaid Class Diagram Example','class_labels_exact',['MarkFlowEditor','WebviewBridge','MarkdownParser']),
+              'mermaid-state': ('55c3c88a9f979f932c521893b2f510fd07e7febad1c61352babfede6afc4665f','Mermaid State Diagram Example','state_labels_exact',['Booting','Ready','Editing','Syncing','Disposed']),
+          }
+          assert {p.name for p in source.iterdir() if p.is_dir()} == set(cases_by_arm)
+          pids = set()
+          for arm, (key, cases) in cases_by_arm.items():
+              folder = source/arm
+              ledger = (folder/'ledger.txt').read_text().splitlines()
+              setup = [s for s in ledger if s.startswith('setup=QUALIFIED ')]
+              browser = [s for s in ledger if s.startswith('browser=QUALIFIED ')]
+              opened = [s for s in ledger if s.startswith('initial_open=ACTUAL_BUNDLED_FILEEDITOR ')]
+              assert len(setup) == len(browser) == len(opened) == 1
+              setup_fields = fields(setup[0].replace(' ', '\n'))
+              assert all(setup_fields[k] == v for k,v in {'markflow_installed':'false','markflow_loaded':'false','markdown_mermaid_jcef_bundled':'true','apparmor_exact':'true'}.items())
+              assert setup_fields['build'] in ('IU-263.7307.200','263.7307.200')
+              pid = int(setup_fields['pid']); assert pid > 0 and pid not in pids; pids.add(pid)
+              browser_fields = fields(browser[0].replace(' ', '\n'))
+              assert browser_fields['remote'] == browser_fields['osr'] == 'true' and int(browser_fields['native_id']) > 0
+              opened_fields = fields(opened[0].replace(' ', '\n'))
+              assert opened_fields['editor'].startswith('org.intellij.plugins.markdown.ui.preview.MarkdownEditorWithPreview:')
+              assert opened_fields['source_sha'] == contracts[cases[0]][0]
+              assert ledger[-1] == 'ide_close=RETURNED'
+              outcome = summary[key]
+              assert outcome == 'ALL_OBSERVED_PASS' or any(outcome == kind+':'+case for kind in ('OUTER_TIMEOUT','SOURCE_PROOF_DISAGREEMENT') for case in cases)
+              terminal = outcome.split(':',1)[1] if outcome != 'ALL_OBSERVED_PASS' else None
+              reached = cases[:cases.index(terminal)+1] if terminal else cases
+              assert {p.name for p in folder.iterdir() if p.is_dir()} == set(reached)
+              assert [s.split(' ',1)[0].removeprefix('case=') for s in ledger if s.endswith(' original_wait=STARTED')] == reached
+              stamps = []
+              for case in reached:
+                  case_dir = folder/case
+                  expected_sha, heading, label_key, required_labels = contracts[case]
+                  preflight = fields((case_dir/'preflight.txt').read_text())
+                  assert all(preflight[k] == 'true' for k in ('source_exact','saved_exact','same_bundled_editor','same_browser'))
+                  assert preflight['source_sha'] == expected_sha
+                  assert all(preflight[k] == opened_fields[k] for k in ('editor','document'))
+                  assert all(preflight[k] == browser_fields[k] for k in ('panel','jbcef','cef','native_id'))
+                  stamps.append(int(preflight['stamp']))
+                  if outcome == 'OUTER_TIMEOUT:'+case:
+                      raw = (case_dir/'original-timeout.txt').read_text()
+                      original_record(raw, case, True, ledger)
+                      assert not (case_dir/'original-pass.txt').exists() and not (case_dir/'post-pass-dom.txt').exists()
+                  else:
+                      raw = (case_dir/'original-pass.txt').read_text()
+                      original_record(raw, case, False, ledger)
+                      assert not (case_dir/'original-timeout.txt').exists()
+                      dom = fields((case_dir/'post-pass-dom.txt').read_text())
+                      assert dom['schema'] == 'markflow-reference-750-dom/v1'
+                      labels = json.loads(dom['svg_labels']); bounds = json.loads(dom['svg_bounds'])
+                      assert len(labels) == len(bounds) == int(dom['sized_svg_count'])
+                      assert all(isinstance(v,list) and len(v)==2 and all(isinstance(n,(int,float)) and n>40 for n in v) for v in bounds)
+                      actual_labels = any(set(required_labels).issubset(group) for group in labels)
+                      assert dom[label_key] == str(actual_labels).lower()
+                      matches = dom['document_ready_state']=='complete' and dom['heading_count']=='1' and dom['heading']==heading and dom['sized_svg_count']=='1' and dom['error_count']=='0' and actual_labels
+                      disagreement = outcome == 'SOURCE_PROOF_DISAGREEMENT:'+case
+                      assert matches != disagreement
+                      expected = 'DISAGREEMENT original_wait=PASS' if disagreement else 'PASS same_browser=true same_document=true'
+                      assert 'case='+case+' supplemental_source_proof='+expected in ledger
+              assert stamps[0] == int(opened_fields['stamp']) and len(set(stamps)) == len(stamps)
+              finished = len(reached) - (1 if terminal else 0)
+              assert [s for s in ledger if s.startswith('arm_observation=')] == [f'arm_observation={outcome} finished_cases={finished} expected_cases={len(cases)}']
+          print('RESEARCH750_BUNDLED_ONLY_VALIDATED', summary, 'not a product acceptance gate')
+          PY
+      - name: Preserve actual diagnostic evidence even when setup or original wait fails
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: research-750-bundled-only-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+          path: |
+            build/e2e-evidence/research-750-bundled-only
+            build/test-results/integrationTest
+            build/starter-ide/installed-ide.properties
+            build/e2e-package/research-worker-manifest.json
+            out/ide-tests
+            ${{ runner.temp }}/research750-xvfb.log
+          if-no-files-found: warn
