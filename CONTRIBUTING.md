@@ -31,7 +31,7 @@ Research, experiment, migration, and other temporary workflows should stay off p
 
 Historical Actions runs/artifacts are not automatically evidence. Preserve them when a concrete issue, PR, R2A campaign, security/release decision, benchmark, or migration record consumes them as immutable proof. Orphaned temporary/research/one-off history with no such consumer may be deleted after exact workflow-ID/path/run-count validation; never delete evidence-bearing history solely for sidebar cosmetics. Old run history is not a reason to keep or recreate obsolete workflow source.
 
-Do not replay earlier PR results or force redundant reviews on every unaffected base change. Review and validate material changes; native checks and current final-review freshness remain binding for the authorized maintainer.
+Do not replay earlier PR results or force redundant reviews on every unaffected base change. Follow the [repository review-evidence rules](AGENTS.md#repository-governance) for current scope and material changes. Native checks and current final-review freshness remain binding for the authorized maintainer.
 
 Recommended branch names:
 

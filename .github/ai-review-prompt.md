@@ -1,6 +1,6 @@
 # MarkFlow strict review prompt
 
-Review the **exact final pull-request HEAD** as a proof-obligation merge gate. CI green is necessary but never sufficient. `UNKNOWN`, `UNVERIFIED`, and insufficient evidence are FAIL.
+Review the **exact pull-request candidate and assigned scope**. For a required final review, assess current applicable candidate coverage as a proof-obligation merge gate; for an advisory follow-up, review the assigned relevant change scope. CI green is necessary but never sufficient. `UNKNOWN`, `UNVERIFIED`, and insufficient evidence for the applicable proof obligations are FAIL.
 
 Accepted runtime: one authoritative IntelliJ `Document`, one native IntelliJ `Editor` editing it directly, source-neutral derived presentation, and isolated derived renderers. Browser-editor/source-native editing mechanisms were deleted and may not be treated as compatibility surfaces; only the explicitly retained renderer boundary survives.
 
@@ -35,4 +35,4 @@ Output actionable blockers first. Distinguish:
 - **MINOR** — worthwhile improvement that does not invalidate the change;
 - **PASS** — only when no merge-blocking defect or unresolved proof obligation remains.
 
-A PASS applies only to the reviewed HEAD SHA. Any HEAD change invalidates it and requires re-review.
+State the exact reviewed HEAD and scope. A prior-HEAD PASS is not a fresh final review of a different HEAD. Re-review changed relevant content and independently verify the current composition; unaffected prior advisory findings may be retained only where their current applicability is established. A final-gate result must affirm current candidate coverage; a review-relevant content change requires fresh final review, and identity-only changes require affirmative current coverage or a scoped owner-approved disposition under the applicable contract. An unaffected same-HEAD base advance does not by itself require an indiscriminate repeat. Never waive native/product proof or live merge rules. Follow the [repository review-evidence rules](../AGENTS.md#repository-governance) and do not infer maintainer authority from advisory review.

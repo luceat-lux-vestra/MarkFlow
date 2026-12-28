@@ -41,7 +41,7 @@ Agent completion, a green CI icon, or a successful happy-path demo is not defini
 
 ## Review and merge
 
-Review relevant changes and unresolved defects, check current native mergeability and required checks, and squash with a guarded current HEAD. No mandatory history rewrite, composition certificate or indiscriminate review repeat on an unaffected base change. Revalidate material changes or conflicts, qualify the current candidate and required final-review freshness under the adopted shared policy, and never bypass live rules. Prior results describe their actual execution, not fresh proof of a materially changed candidate; retain release-source and artifact identity.
+Review relevant changes and unresolved defects according to the [repository review-evidence rules](../../AGENTS.md#repository-governance), check current native mergeability and required checks, and squash with a guarded current HEAD. No mandatory history rewrite, composition certificate or indiscriminate review repeat on an unaffected base change. Revalidate material changes or conflicts, qualify the current candidate and required final-review freshness under the adopted shared policy, and never bypass live rules. Prior results describe their actual execution, not fresh proof of a materially changed candidate; retain release-source and artifact identity.
 
 After merge verify:
 

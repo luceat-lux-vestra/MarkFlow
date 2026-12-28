@@ -13,7 +13,7 @@ Key constraints:
 - TypeScript/Vite/Node are retained only for the isolated renderer build; JCEF is an optional renderer backend. None may gate source editing.
 - Local images/resources and external navigation are host-owned capabilities. Treat Markdown, raw HTML, links/resources and renderer inputs as untrusted.
 - Already-merged Leap code gets no preservation credit. Use #141 responsibility classifications and explicit TEMPORARY deletion criteria.
-- CI green is necessary but insufficient. Review the exact final HEAD; any HEAD movement invalidates prior PASS/evidence.
+- CI green is necessary but insufficient. Identify the current candidate and review scope. Re-review changed relevant content; unaffected advisory findings may be retained only with verified current applicability and composition. A prior-HEAD PASS is not a fresh current-HEAD final review. Required native/product evidence and current final-review coverage remain binding under the [repository review-evidence rules](../AGENTS.md#repository-governance). Review-only tools do not acquire maintainer execution or merge authority.
 - Release/publication is a separate explicit gate.
 
 Historical `plans/*`, old browser-editor tests, and current file/package structure are evidence only, not architecture authority.
