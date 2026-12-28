@@ -14,6 +14,8 @@ concurrency:
 
 env:
   BASE_SHA: b438ea83fbe145834e4b5fece68840e75bc559c8
+  PREVIOUS_RESEARCH_SHA: 0356d907c2982f733c82d4d945e0bc7114224ff7
+  PREVIOUS_RESEARCH_TREE: 7d842822e1fcd7dde14bbee731046bbf5dd8ed7b
   WORKER_PACKAGE_RUN: '52196949835'
   WORKER_PACKAGE_ARTIFACT: '18009144914'
   WORKER_PACKAGE_ARCHIVE_SHA: 0c0ea32ac1b0ab8d0bc6ecd52ae1c21effb0a49b548ee2cd7928b4c06ddee6a0
@@ -40,7 +42,10 @@ jobs:
         run: |
           set -euo pipefail
           [ "$(git rev-parse HEAD)" = "$GITHUB_SHA" ]
-          [ "$(git show -s --format=%P HEAD)" = "$BASE_SHA" ]
+          [ "$(git show -s --format=%P HEAD)" = "$PREVIOUS_RESEARCH_SHA" ]
+          [ "$(git show -s --format=%P "$PREVIOUS_RESEARCH_SHA")" = "$BASE_SHA" ]
+          [ "$(git show -s --format=%T "$PREVIOUS_RESEARCH_SHA")" = "$PREVIOUS_RESEARCH_TREE" ]
+          [ "$(git diff --name-status --no-renames "$PREVIOUS_RESEARCH_SHA" HEAD)" = $'M\t.github/workflows/research-750-bundled-only.yml' ]
           expected=$'A\t.github/workflows/research-750-bundled-only.yml\nA\tsrc/integrationTest/kotlin/com/algorist/markflow/e2e/BundledOnlyMermaid750ResearchTest.kt'
           [ "$(git diff --name-status --no-renames "$BASE_SHA" HEAD)" = "$expected" ]
           [ "$GITHUB_REF_NAME" = research/750-bundled-only-b438ea83 ]
@@ -85,6 +90,9 @@ jobs:
           # The dedicated test never invokes PluginConfigurator and proves the actual IDE inventory excludes MarkFlow.
       - name: Provision exact Starter IDE and existing JCEF AppArmor policy
         shell: bash
+        env:
+          # Existing installer guard, same authorized derived-content path as ordinary Starter.
+          STARTER_SHARD: derived-content
         run: |
           set -euo pipefail
           ./gradlew provisionStarterIde -x buildPlugin -PplatformVersion="$STARTER_PLATFORM_VERSION" -PstarterPackagedPlugin=true --stacktrace
@@ -223,6 +231,52 @@ jobs:
               assert [s for s in ledger if s.startswith('arm_observation=')] == [f'arm_observation={outcome} finished_cases={finished} expected_cases={len(cases)}']
           print('RESEARCH750_BUNDLED_ONLY_VALIDATED', summary, 'not a product acceptance gate')
           PY
+      - name: Collect bounded logs from the actual two research IDEs only
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          root = Path('out/ide-tests/tests/IU-263.7307.200')
+          output = Path(os.environ['RUNNER_TEMP'])/'research750-ide-logs'
+          output.mkdir(exist_ok=False)
+          # Explicitly exclude installers, cache, binaries, configs, and unrelated test sessions.
+          # Keep at most 16 files / 4 MiB each / 32 MiB total, with honest truncation receipts.
+          per_file, remaining, count = 4*1024*1024, 32*1024*1024, 0
+          receipt = []
+          omitted = 0
+          for arm in sorted(root.glob('reference750-bundled-only-*')):
+              if not arm.is_dir() or arm.is_symlink() or not arm.resolve().is_relative_to(root.resolve()): continue
+              for folder in sorted(arm.rglob('log')):
+                  if not folder.is_dir() or folder.is_symlink(): continue
+                  for item in sorted(folder.rglob('*')):
+                      if item.is_symlink() or not item.is_file() or not item.resolve().is_relative_to(arm.resolve()): continue
+                      if not re.fullmatch(r'(?:idea|jcef[A-Za-z0-9_.-]*|stdout|stderr)\.log(?:\.\d+)?', item.name, re.I): continue
+                      relative = str(item.relative_to(root))
+                      size = item.stat().st_size
+                      limit = min(remaining, per_file)
+                      if count >= 16 or limit <= 0:
+                          omitted += 1
+                          continue
+                      with item.open('rb') as source:
+                          if size <= limit:
+                              body = source.read(limit); mode = 'FULL'
+                          else:
+                              source.seek(size-limit); body = source.read(limit); mode = 'TAIL_ONLY'
+                          if len(body) != min(size,limit) or os.fstat(source.fileno()).st_size != size:
+                              mode = 'CHANGED_DURING_COLLECT'
+                      target = output/f'{count:02d}-{item.name}'
+                      target.write_bytes(body)
+                      receipt.append({'path':relative,'source_bytes':size,'collected_bytes':len(body),'status':mode,'file':target.name,'sha256':hashlib.sha256(body).hexdigest()})
+                      remaining -= len(body); count += 1
+          (output/'receipt.json').write_text(json.dumps({'scope':'RESEARCH_IDE_LOGS_ONLY','files':receipt,'omitted_budget_count':omitted,'max_log_bytes':32*1024*1024,'actual_log_bytes':32*1024*1024-remaining},indent=2)+'\n')
+          PY
       - name: Preserve actual diagnostic evidence even when setup or original wait fails
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -230,9 +284,9 @@ jobs:
           name: research-750-bundled-only-${{ github.run_id }}-attempt-${{ github.run_attempt }}
           path: |
             build/e2e-evidence/research-750-bundled-only
-            build/test-results/integrationTest
+            build/test-results/integrationTest/TEST-com.algorist.markflow.e2e.BundledOnlyMermaid750ResearchTest.xml
             build/starter-ide/installed-ide.properties
             build/e2e-package/research-worker-manifest.json
-            out/ide-tests
+            ${{ runner.temp }}/research750-ide-logs
             ${{ runner.temp }}/research750-xvfb.log
           if-no-files-found: warn
