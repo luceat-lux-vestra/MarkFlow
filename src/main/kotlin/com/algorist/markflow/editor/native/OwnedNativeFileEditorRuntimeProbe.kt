@@ -154,6 +154,8 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                     "expectJcef=$expectJcef classPresent=${state.classPresent} supported=${state.supported} rendererFactories=$factories"
                 }
 
+                Research737ComposedPaint.run(project, output.resolveSibling("research737"), expectJcef)
+
                 val plain = createFixture("owned-runtime-plain.md", plainSource())
                 resourceSnapshots += resourceSnapshot("baseline", openFiles = 0)
 
