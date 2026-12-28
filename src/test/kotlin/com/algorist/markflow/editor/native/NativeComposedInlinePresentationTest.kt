@@ -237,10 +237,27 @@ class NativeComposedInlinePresentationTest : BasePlatformTestCase() {
         assertEquals(HighlighterTargetArea.EXACT_RANGE, highlighter.targetArea)
         val start = source.indexOf(LINKED_TOKEN)
         val attrs = layoutAttributes(editor, start, start + LINKED_TOKEN.length)
-        assertTrue("composed font must retain native link foreground", attrs.all { it.foregroundColor == expected.foregroundColor })
+        assertMergedLinkAppearance(attrs, expected)
         assertEquals(expected.effectColor, highlighter.getTextAttributes(editor.colorsScheme)?.effectColor)
         assertEquals(expected.effectType, highlighter.getTextAttributes(editor.colorsScheme)?.effectType)
         return expected
+    }
+
+    private fun assertMergedLinkAppearance(
+        attributes: List<TextAttributes>,
+        expected: TextAttributes,
+    ) {
+        assertTrue("actual native link layout must have attributes", attributes.isNotEmpty())
+        assertTrue("composed font must retain native link foreground", attributes.all { it.foregroundColor == expected.foregroundColor })
+        // When the scheme defines a link effect, the composed overlay must preserve that
+        // effective effect as well. If no effect is declared, independently owned platform
+        // effects need not be absent; the prior raw link-key assertion still applies.
+        if (expected.effectColor != null) {
+            assertTrue(
+                "composed font must retain the actual merged native link effect",
+                attributes.all { it.effectColor == expected.effectColor && it.effectType == expected.effectType },
+            )
+        }
     }
 
     private fun enclosingInlineSyntaxRanges(
@@ -287,7 +304,7 @@ class NativeComposedInlinePresentationTest : BasePlatformTestCase() {
         assertTrue("all inactive syntax offsets reconcealed", offsets.all(editor.foldingModel::isOffsetCollapsed))
         val restored = layoutAttributes(editor, start, end)
         assertTrue(restored.all { it.fontType == COMBINED })
-        if (expectedLink != null) assertTrue(restored.all { it.foregroundColor == expectedLink.foregroundColor })
+        if (expectedLink != null) assertMergedLinkAppearance(restored, expectedLink)
         observedOverlays += overlays(editor, start, end).single()
     }
 
