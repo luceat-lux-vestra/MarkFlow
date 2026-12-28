@@ -107,14 +107,13 @@ class NativeComposedInlinePresentationTest : BasePlatformTestCase() {
             val plan = requireNotNull(controller.currentPlan)
             val start = source.indexOf(LINKED_TOKEN)
             val end = start + LINKED_TOKEN.length
-            val syntaxRanges =
-                plan.projections
-                    .filter {
-                        it.kind in setOf(NativeProjectionKind.EMPHASIS, NativeProjectionKind.STRONG, NativeProjectionKind.LINK) &&
-                            it.sourceRange.contains(start) && it.sourceRange.contains(end - 1)
-                    }.flatMap { it.syntaxRanges }
-                    .distinct()
-            val offsets = syntaxRanges.flatMap { (it.startOffset until it.endOffset).toList() }.distinct().sorted()
+            val syntaxRanges = enclosingInlineSyntaxRanges(plan, start, end)
+            val offsets = syntaxOffsets(syntaxRanges).sorted()
+            // LINK syntax includes the destination, not only the visible label's nested delimiters.
+            assertTrue(
+                "parser-proven link syntax includes the URL destination",
+                offsets.containsAll((foreignStart until foreignEnd).toList()),
+            )
             val ownedHandles =
                 syntaxRanges.map { range ->
                     requireNotNull(editor.foldingModel.getFoldRegion(range.startOffset, range.endOffset))
@@ -162,8 +161,9 @@ class NativeComposedInlinePresentationTest : BasePlatformTestCase() {
     ) {
         assertTrue(foreign.isValid && !foreign.isExpanded)
         assertSame(foreign, editor.foldingModel.getFoldRegion(start, end))
-        assertEquals((start until end).toList(), offsets.filter(editor.foldingModel::isOffsetCollapsed))
-        for (offset in offsets.filter(editor.foldingModel::isOffsetCollapsed)) {
+        val residual = offsets.filter(editor.foldingModel::isOffsetCollapsed)
+        assertEquals((start until end).toList(), residual)
+        for (offset in residual) {
             assertSame(
                 "only the preexisting foreign fold may conceal syntax",
                 foreign,
@@ -243,6 +243,21 @@ class NativeComposedInlinePresentationTest : BasePlatformTestCase() {
         return expected
     }
 
+    private fun enclosingInlineSyntaxRanges(
+        plan: NativeProjectionPlan,
+        start: Int,
+        end: Int,
+    ): List<ProjectionRange> =
+        plan.projections
+            .filter {
+                it.kind in setOf(NativeProjectionKind.EMPHASIS, NativeProjectionKind.STRONG, NativeProjectionKind.LINK) &&
+                    it.sourceRange.contains(start) && it.sourceRange.contains(end - 1)
+            }.flatMap { it.syntaxRanges }
+            .distinct()
+
+    private fun syntaxOffsets(ranges: List<ProjectionRange>): List<Int> =
+        ranges.flatMap { (it.startOffset until it.endOffset).toList() }.distinct()
+
     private fun assertRevealCycle(
         editor: Editor,
         source: String,
@@ -254,14 +269,7 @@ class NativeComposedInlinePresentationTest : BasePlatformTestCase() {
     ) {
         val start = source.indexOf(token)
         val end = start + token.length
-        val offsets =
-            plan.projections
-                .filter {
-                    it.kind in setOf(NativeProjectionKind.EMPHASIS, NativeProjectionKind.STRONG, NativeProjectionKind.LINK) &&
-                        it.sourceRange.contains(start) && it.sourceRange.contains(end - 1)
-                }.flatMap { it.syntaxRanges }
-                .flatMap { range -> (range.startOffset until range.endOffset).toList() }
-                .distinct()
+        val offsets = syntaxOffsets(enclosingInlineSyntaxRanges(plan, start, end))
         assertTrue(offsets.isNotEmpty())
         assertTrue("every inactive syntax offset must be concealed", offsets.all(editor.foldingModel::isOffsetCollapsed))
         val before = overlays(editor, start, end).single()
@@ -324,8 +332,8 @@ class NativeComposedInlinePresentationTest : BasePlatformTestCase() {
         observedOverlays += overlays(editor, inner, end).single()
     }
 
-    // Research/test-only use of the pinned 2026.3 LineChunk.layout constructor.
-    // Inspect actual merged attributes, not the existence of two independent highlighters.
+    // Research/test-only use of the pinned 2026.3 IterationState constructor with the flags used by LineChunk.layout.
+    // Inspect actual merged attributes, rather than merely the existence of independent highlighters.
     private fun layoutAttributes(
         editor: Editor,
         start: Int,
