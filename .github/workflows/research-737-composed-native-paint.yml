@@ -1,0 +1,287 @@
+# Research only. Observe native composed inline glyphs in an installed MarkFlow-owned
+# editor using displayed paint and pinned layout controls, against the exact product candidate.
+name: Research 737 composed native style fixed V1
+on:
+  push:
+    branches: [research/737-composed-native-paint-fixed-v1]
+permissions:
+  contents: read
+  actions: read
+cache-mode: read
+jobs:
+  java-lts:
+    uses: $/.github/workflows/java-lts.yml
+    permissions: {}
+  package:
+    needs: java-lts
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 18
+    env:
+      JAVA_LTS_MAJOR: ${{ needs.java-lts.outputs.major }}
+      MARKFLOW_EXPECTED_CANONICAL_PLATFORM: '2026.3'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        with:
+          distribution: zulu
+          java-version: ${{ needs.java-lts.outputs.major }}
+          check-latest: true
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb
+        with:
+          cache-read-only: true
+      - name: Verify exact research-only scope and package
+        shell: bash
+        run: |
+          set -euo pipefail
+          parent=a26822dab61f888221236168a3452d232068cb19
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          [[ "$(git show -s --format=%P HEAD)" == "$parent" ]]
+          [[ "$(git show -s --format=%T "$parent")" == 651c8dbc1a65f18e160d85e448f600394502ffdc ]]
+          expected=$'.github/workflows/research-737-composed-native-paint.yml\nsrc/main/kotlin/com/algorist/markflow/editor/native/OwnedNativeFileEditorRuntimeProbe.kt\nsrc/main/kotlin/com/algorist/markflow/editor/native/Research737ComposedPaint.kt'
+          [[ "$(git diff --name-only "$parent" HEAD)" == "$expected" ]]
+          [[ "$(python3 .github/scripts/runtime-package.py platform)" == 2026.3 ]]
+          ./gradlew buildPlugin
+          python3 .github/scripts/runtime-package.py produce --source "$GITHUB_SHA" --platform 2026.3
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: research-737-exact-package
+          path: build/runtime-package
+          if-no-files-found: error
+  observe:
+    needs: [java-lts, package]
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 28
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mode: jcef-enabled
+            expect: 'true'
+            evidence: evidence-jcef.json
+          - mode: jcef-plugin-absent
+            expect: 'false'
+            evidence: evidence-no-jcef.json
+    env:
+      JAVA_LTS_MAJOR: ${{ needs.java-lts.outputs.major }}
+      SOURCE_SHA: ${{ github.sha }}
+      NATIVE_FLOOR_PLATFORM: '2026.3'
+      NATIVE_EXPECTED_IDE_BUILD: IU-263.7307.200
+      MODE: ${{ matrix.mode }}
+      EXPECT_JCEF: ${{ matrix.expect }}
+      EVIDENCE_FILE: ${{ matrix.evidence }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        with:
+          distribution: zulu
+          java-version: ${{ needs.java-lts.outputs.major }}
+          check-latest: true
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb
+        with:
+          cache-read-only: true
+      - name: Install existing pinned ARM64 probe dependency
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(uname -m)" == aarch64 && "$RUNNER_ARCH" == ARM64 ]]
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libegl1
+          ldconfig -p | grep -F libEGL.so.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: research-737-exact-package
+          path: build/runtime-package
+      - name: Actual composed glyph observation with unchanged canonical probe helper
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]]
+          EXPECTED_PACKAGE_SHA256="$(sha256sum build/runtime-package/plugin.zip | cut -d ' ' -f1)"
+          EXPECTED_MANIFEST_SHA256="$(sha256sum build/runtime-package/manifest.json | cut -d ' ' -f1)"
+          PROBE_MARKER_VALIDATOR="$GITHUB_WORKSPACE/.github/scripts/owned_native_evidence_markers.py"
+          PROBE_MARKER_VALIDATOR_SHA256="$(sha256sum "$PROBE_MARKER_VALIDATOR" | cut -d ' ' -f1)"
+          export EXPECTED_PACKAGE_SHA256 EXPECTED_MANIFEST_SHA256 PROBE_MARKER_VALIDATOR PROBE_MARKER_VALIDATOR_SHA256
+          bash .github/scripts/run-owned-native-file-editor-probe.sh "$MODE"
+      - name: Validate exact product candidate native composition evidence
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, struct, math
+          from pathlib import Path
+          root = Path(os.environ['RUNNER_TEMP']) / 'markflow-owned-native' / os.environ['MODE']
+          manifest = json.loads((root/'build/runtime-package/manifest.json').read_text())
+          native = json.loads((root/'build/owned-native-file-editor-runtime'/os.environ['EVIDENCE_FILE']).read_text())
+          folder = root/'build/owned-native-file-editor-runtime/research737'
+          observed = json.loads((folder/'observation.json').read_text())
+          print(json.dumps(observed, indent=2))
+          assert manifest['source_sha'] == os.environ['SOURCE_SHA']
+          assert manifest['run_id'] == os.environ['GITHUB_RUN_ID'] and manifest['run_attempt'] == os.environ['GITHUB_RUN_ATTEMPT']
+          assert manifest['platform_version'] == '2026.3'
+          assert native['ideBuild'] == observed['ideBuild'] == 'IU-263.7307.200'
+          assert native['expectJcef'] is observed['expectJcef'] is (os.environ['EXPECT_JCEF'] == 'true')
+          assert native['selectedShell'] == 'MARKFLOW_OWNED_NATIVE_FILE_EDITOR_PRODUCTION'
+          assert native['verdict'] == 'PASS'
+          assert observed['schema'] == 'markflow-research-737/fixed-v1' and observed['terminal'] == 'OBSERVED' and observed['stage'] == 'complete'
+          assert 'currentRow' not in observed
+          assert all(observed[k] is True for k in ('sourceIdentity', 'ownerIsolation', 'exactCaretRevealRestore', 'cleanup'))
+          assert type(observed['sourceStampBefore']) is int and observed['sourceStampBefore'] == observed['sourceStampAfter']
+          assert observed['ownersBefore'] == observed['ownersAfter']
+          assert len(observed['ownersBefore']) == len(observed['ownersOpened']) == 2
+          assert all(type(a) is type(b) is int and a >= 0 and b == a+1
+                     for a,b in zip(observed['ownersBefore'], observed['ownersOpened']))
+          source_rows = [
+              ('plain', 'Plain WavyGlyph end', 'PLAIN', []),
+              ('italic', 'Italic *WavyGlyph* end', 'ITALIC', ['EMPHASIS']),
+              ('bold', 'Bold **WavyGlyph** end', 'BOLD', ['STRONG']),
+              ('triple', 'Combined ***WavyGlyph*** end', 'BOTH', ['EMPHASIS','STRONG']),
+              ('strong-outer', 'Outer **outer *WavyGlyph* outer** end', 'BOTH', ['EMPHASIS','STRONG']),
+              ('emphasis-outer', 'Outer *outer **WavyGlyph** outer* end', 'BOTH', ['EMPHASIS','STRONG']),
+              ('link', 'Link [***WavyGlyph***](https://example.invalid/737) end', 'BOTH', ['EMPHASIS','LINK','STRONG']),
+          ]
+          source = '\n\n'.join([row[1] for row in source_rows]+['Tail caret here.'])+'\n'
+          assert observed['sourceLength'] == len(source)
+          assert observed['sourceSha256'] == hashlib.sha256(source.encode()).hexdigest()
+          planned = [(row[0],row[2],row[3]) for row in source_rows]
+          for cycle in (1,2):
+              for case in ('triple','link'):
+                  row = next(row for row in source_rows if row[0]==case)
+                  planned.append((f'{case}-restored-{cycle}',row[2],row[3]))
+          evidence = observed['observations']
+          assert [row['id'] for row in evidence] == [row[0] for row in planned]
+          filenames = set()
+          styles = {'PLAIN','BOLD','ITALIC','BOTH'}
+          forced_styles = {'BOLD','ITALIC','BOTH'}
+
+          def verify_png(name, sha, bounds):
+              assert len(bounds) == 4 and all(type(v) is int and v >= 0 for v in bounds)
+              assert 1 <= bounds[2] <= 1200 and 1 <= bounds[3] <= 96
+              path = folder/(name+'.png')
+              assert path.is_file() and not path.is_symlink()
+              data = path.read_bytes()
+              assert 24 < len(data) <= 1024*1024 and data.startswith(b'\x89PNG\r\n\x1a\n')
+              assert data[12:16] == b'IHDR' and struct.unpack('>II',data[16:24]) == tuple(bounds[2:])
+              assert hashlib.sha256(data).hexdigest() == sha
+              assert path.name not in filenames
+              filenames.add(path.name)
+
+          def effective(item):
+              assert type(item) is dict and set(item)=={'font','segments'}
+              cursor=0; fonts=set(); colors=set()
+              assert type(item['segments']) is list and item['segments']
+              for segment in item['segments']:
+                  assert set(segment)=={'start','end','font','foreground','effectType','effectColor'}
+                  assert type(segment['effectType']) is str and segment['effectType']
+                  assert segment['effectColor']=='NONE' or type(segment['effectColor']) is int and -2**31<=segment['effectColor']<2**31
+                  assert type(segment['start']) is type(segment['end']) is int and segment['start']==cursor < segment['end']<=len('WavyGlyph')
+                  assert segment['font'] in styles and type(segment['foreground']) is int and -2**31<=segment['foreground']<2**31
+                  cursor=segment['end']; fonts.add(segment['font']); colors.add(segment['foreground'])
+              assert cursor==len('WavyGlyph')
+              style=next(iter(fonts)) if len(fonts)==1 else 'MIXED'
+              assert item['font']==style
+              return style,colors
+
+          awt=observed['schemeFontControls']
+          assert set(awt)==styles
+          for style,item in awt.items():
+              assert item['fontName'] and item['family'] and type(item['javaStyle']) is int and type(item['canDisplay']) is bool
+              assert type(item['size']) in (int,float) and math.isfinite(item['size']) and item['size']>0
+              verify_png('awt-'+style,item['sha256'],[0,0,320,80])
+          awt_distinct=len({item['sha256'] for item in awt.values()})
+          actual={}; offscreen_distinct={}
+          for (case,expected,semantics), row in zip(planned,evidence):
+              assert row['classifier']=='EXACT_DISPLAYED_NATIVE_PAINT_AND_LAYOUT'
+              assert row['expected']==expected and row['semantic']==semantics
+              assert len(row['screenBounds'])==4 and all(type(x) is int for x in row['screenBounds']) and row['screenBounds'][2:]==row['bounds'][2:]
+              assert row['natural']==row['restored'], f'{case}: unstable displayed paint'
+              natural_font,natural_colors=effective(row['naturalEffective'])
+              assert row['naturalEffective']==row['restoredEffective']
+              controls=row['controls']; offscreen=row['controlsOffscreen']; layout=row['controlsEffective']
+              assert set(controls)==set(offscreen)==set(layout)==forced_styles and len(set(controls.values()))==3
+              assert row['controlsHighlighter']=={'BOLD':1,'ITALIC':2,'BOTH':3}
+              assert all(effective(layout[style])[0]==style for style in forced_styles)
+              matches=[style for style,sha in controls.items() if sha==row['natural']]
+              classification=matches[0] if len(matches)==1 else ('PLAIN' if case=='plain' and not matches else 'UNCLASSIFIED')
+              assert row['actual']==classification==natural_font
+              if 'LINK' in semantics:
+                  authority=row['linkAuthority']
+                  assert set(authority)=={'referenceHyperlinkKey','layer','exactRange','range','foreground','effectType','effectColor'}
+                  assert authority['referenceHyperlinkKey'] is True and authority['exactRange'] is True and authority['layer']==3001
+                  opening=source.index('[***WavyGlyph***]')
+                  assert authority['range']==[opening+1,source.index(']',opening)]
+                  assert natural_colors=={authority['foreground']}
+                  assert type(authority['effectType']) is str
+                  if authority['effectColor']!='NONE':
+                      assert all(segment['effectType']==authority['effectType'] and segment['effectColor']==authority['effectColor']
+                                 for segment in row['naturalEffective']['segments'])
+              else:
+                  assert 'linkAuthority' not in row
+              for name,sha in [('natural',row['natural']),('restored',row['restored']),('natural-offscreen',row['naturalOffscreen']),('restored-offscreen',row['restoredOffscreen'])]:
+                  verify_png(case+'-'+name,sha,row['bounds'])
+              for style,sha in controls.items():
+                  verify_png(case+'-'+style,sha,row['bounds'])
+                  verify_png(case+'-'+style+'-offscreen',offscreen[style],row['bounds'])
+              if case=='plain':
+                  color=row['colorControl']; color_restored=row['colorRestored']
+                  assert effective(row['colorEffective'])[1]=={color['rgb']} and color['rgb'] not in natural_colors
+                  assert color['screen']!=row['natural'] and color_restored['screen']==row['natural']
+                  verify_png('plain-color-control',color['screen'],row['bounds'])
+                  verify_png('plain-color-control-offscreen',color['offscreen'],row['bounds'])
+                  verify_png('plain-color-restored',color_restored['screen'],row['bounds'])
+                  verify_png('plain-color-restored-offscreen',color_restored['offscreen'],row['bounds'])
+              actual[case]=classification
+              offscreen_distinct[case]=len(set(offscreen.values()))
+          active_reveals=observed['activeReveals']
+          active_ids=[f'{case}-active-{cycle}' for cycle in (1,2) for case in ('triple','link')]
+          assert [active['id'] for active in active_reveals]==active_ids
+          triple=source.index('***WavyGlyph***')
+          link_opening=source.index('[***WavyGlyph***]')
+          link_end=source.index(')',link_opening)+1
+          for active in active_reveals:
+              assert len(active['screenBounds'])==4 and all(type(x) is int for x in active['screenBounds']) and active['screenBounds'][2:]==active['bounds'][2:]
+              verify_png(active['id'],active['sha256'],active['bounds'])
+              verify_png(active['id']+'-offscreen',active['offscreen'],active['bounds'])
+              effective(active['effective'])
+              if active['id'].startswith('triple-'):
+                  expected_delimiters=list(range(triple,triple+3))+list(range(triple+3+len('WavyGlyph'),triple+6+len('WavyGlyph')))
+              else:
+                  token=link_opening+4
+                  expected_delimiters=list(range(link_opening,token))+list(range(token+len('WavyGlyph'),link_end))
+              assert active['visibleDelimiterOffsets']==expected_delimiters
+          assert filenames=={p.name for p in folder.glob('*.png')}
+          indexed={row['id']:row for row in evidence}
+          for cycle in (1,2):
+              for case in ('triple','link'):
+                  first=indexed[case]
+                  restored=indexed[f'{case}-restored-{cycle}']
+                  assert first['natural']==restored['natural'] and first['controls']==restored['controls']
+                  assert first['naturalEffective']==restored['naturalEffective']
+                  assert first['actual']==restored['actual']
+                  if case=='link': assert first['linkAuthority']==restored['linkAuthority']
+          mismatches=[case for case,expected,_ in planned if actual[case]!=expected]
+          assert not mismatches,f'candidate still fails exact composed font contract: {mismatches}'
+          print('RESEARCH737_FIXED_CANDIDATE_DISPLAYED_AND_LAYOUT_PASS',os.environ['MODE'],
+                'actual='+json.dumps(actual),'scheme_font_raster_distinct='+str(awt_distinct),'offscreen_distinct='+json.dumps(offscreen_distinct))
+          # Scheme-font rasters and offscreen paint are independent diagnostics, not evidence
+          # of actual editor paint. The stable positive onscreen color/font controls and
+          # actual pinned layout agreement above are the required discriminators. This
+          # observation remains scoped to the pinned runtime, fixture and current theme.
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: research-737-native-paint-${{ matrix.mode }}
+          if-no-files-found: warn
+          path: |
+            ${{ runner.temp }}/markflow-owned-native/${{ matrix.mode }}/build/runtime-package/manifest.json
+            ${{ runner.temp }}/markflow-owned-native/${{ matrix.mode }}/build/runtime-package/installed-manifest.txt
+            ${{ runner.temp }}/markflow-owned-native/${{ matrix.mode }}/build/owned-native-file-editor-runtime/*.json
+            ${{ runner.temp }}/markflow-owned-native/${{ matrix.mode }}/build/owned-native-file-editor-runtime/research737/*.json
+            ${{ runner.temp }}/markflow-owned-native/${{ matrix.mode }}/build/owned-native-file-editor-runtime/research737/*.png
+            ${{ runner.temp }}/markflow-owned-native/${{ matrix.mode }}/.intellijPlatform/sandbox/MarkFlow/IU-2026.3/log*/idea.log
