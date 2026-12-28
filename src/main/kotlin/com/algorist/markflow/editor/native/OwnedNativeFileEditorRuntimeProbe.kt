@@ -154,6 +154,16 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                     "expectJcef=$expectJcef classPresent=${state.classPresent} supported=${state.supported} rendererFactories=$factories"
                 }
 
+                if (System.getenv("MARKFLOW_737_THEME_EDIT_ONLY") == "1") {
+                    check(historyPhase == null)
+                    case("research-737-theme-edit") {
+                        Research737ThemeEdit.run(project, output.resolveSibling("research737-theme-edit"), expectJcef)
+                        "actual focused theme/edit displayed glyph and layout evidence; not canonical runtime qualification"
+                    }
+                    finish("RESEARCH_ONLY_PASS")
+                    return
+                }
+
                 val plain = createFixture("owned-runtime-plain.md", plainSource())
                 resourceSnapshots += resourceSnapshot("baseline", openFiles = 0)
 
