@@ -42,6 +42,246 @@ class MarkFlowStarterDifferentialManifestTest {
             if (split <= 0) null else line.substring(0, split) to line.substring(split + 1)
         }.toMap()
 
+    // #750: evidence only, never another readiness attempt or an acceptance rule.
+    // Keep the original wait's returned strings in memory. On success no new
+    // driver calls or diagnostic files are produced.
+    private class MermaidReferenceWaitObservation {
+        private val startedNanos = System.nanoTime()
+        private var pollCount = 0
+        private var first: String? = null
+        private var last: String? = null
+
+        fun observe(value: String): String {
+            if (pollCount == 0) first = value
+            last = value
+            pollCount++
+            return value
+        }
+
+        fun timeoutLedger(
+            failure: Throwable,
+            context: String,
+        ): String =
+            "schema=markflow-reference-mermaid-timeout/v1\n" +
+                "original_outcome=FAIL\noriginal_deadline_seconds=25\n" +
+                "poll_count=$pollCount\nwait_elapsed_ns=" + (System.nanoTime() - startedNanos) + "\n" +
+                context + "\noriginal_exception=" + failure.toString() + "\n" +
+                "first_original_result_begin\n" + (first ?: "NOT_OBSERVED").take(4096) +
+                "\nfirst_original_result_end\nlast_original_result_begin\n" +
+                (last ?: "NOT_OBSERVED").take(4096) + "\nlast_original_result_end\n"
+    }
+
+    private fun isMermaidReadinessTimeout(
+        failure: WaitForException,
+        caseId: String,
+    ): Boolean =
+        failure.timeout == 25.seconds &&
+            failure.errorMessage.startsWith(
+                "Failed: Bundled Preview Mermaid SVG rendered for: $caseId. Actual: ",
+            )
+
+    private fun waitForMermaidReferenceSvg(
+        caseId: String,
+        readJs: (String) -> String,
+        onReadinessTimeout: (WaitForException, MermaidReferenceWaitObservation) -> Unit,
+    ) {
+        val waitObservation = MermaidReferenceWaitObservation()
+        try {
+            if (caseId == "mermaid-flowchart-minimal" || caseId == "mermaid-gantt") {
+                val requiredLabel =
+                    if (caseId == "mermaid-gantt") {
+                        "MarkFlow Example Schedule"
+                    } else {
+                        "Rendered correctly?"
+                    }
+                waitFor(
+                    message = "Bundled Preview Mermaid SVG rendered for: " + caseId,
+                    timeout = 25.seconds,
+                    getter = {
+                        readJs(mermaidReferenceSvgProbe(requiredLabel)).let(waitObservation::observe)
+                    },
+                    checker = {
+                        it.startsWith("schema=markflow-reference-mermaid-svg-dom-geometry/v1\n")
+                    },
+                )
+            } else {
+                waitFor(
+                    message = "Bundled Preview Mermaid SVG rendered for: " + caseId,
+                    timeout = 25.seconds,
+                    getter = {
+                        readJs(
+                            """
+                            (() => {
+                              const svgs = Array.from(document.querySelectorAll('svg'));
+                              const sized = svgs.filter(svg => {
+                                const r = svg.getBoundingClientRect();
+                                return r.width > 40 && r.height > 40;
+                              });
+                              return sized.length > 0 ? 'MERMAID_SVG_READY:' + sized.length : 'WAITING:' + svgs.length;
+                            })()
+                            """.trimIndent(),
+                        ).let(waitObservation::observe)
+                    },
+                    checker = { it.startsWith("MERMAID_SVG_READY:") },
+                )
+            }
+        } catch (failure: WaitForException) {
+            // A nested driver/component "document loaded" wait may also
+            // throw WaitForException; preserve it as-is.
+            if (!isMermaidReadinessTimeout(failure, caseId)) throw failure
+            // This is the SAME original timeout, not a new check. The
+            // snapshots happen after failure and cannot reclassify the wait.
+            onReadinessTimeout(failure, waitObservation)
+            throw failure
+        }
+    }
+
+    // Exact files owned by this diagnostic (including local runs of its earlier
+    // candidate). Clear only these names in each selected Mermaid case directory.
+    private fun clearMermaidTimeoutEvidence(destination: Path) {
+        for (name in listOf("original", "host", "dom", "persisted-source", "viewport")) {
+            Files.deleteIfExists(destination.resolve("reference-mermaid-timeout-$name.txt"))
+            Files.deleteIfExists(destination.resolve("reference-mermaid-timeout-$name-unavailable.txt"))
+        }
+        Files.deleteIfExists(destination.resolve("reference-mermaid-timeout-viewport.png"))
+        Files.deleteIfExists(destination.resolve("reference-mermaid-timeout-viewport.pending.png"))
+    }
+
+    private class MermaidTimeoutEvidence(
+        private val destination: Path,
+        private val original: Throwable,
+    ) {
+        private val diagnosticStartedNanos = System.nanoTime()
+
+        private fun retainFailure(secondary: Exception) {
+            // An actual interruption or cancellation is NOT an ordinary failed
+            // snapshot. Do not synthesize or clear the interrupt flag, or hide
+            // control flow. The already-recorded original timeout stays in the
+            // ledger and as a suppressed cause of the control-flow exception.
+            if (
+                secondary is InterruptedException || secondary is java.util.concurrent.CancellationException ||
+                secondary is java.nio.channels.ClosedByInterruptException || Thread.currentThread().isInterrupted
+            ) {
+                if (secondary !== original) secondary.addSuppressed(original)
+                throw secondary
+            }
+            if (secondary !== original) original.addSuppressed(secondary)
+        }
+
+        private fun recordUnavailable(
+            name: String,
+            secondary: Exception,
+        ) {
+            retainFailure(secondary)
+            try {
+                Files.writeString(
+                    destination.resolve("reference-mermaid-timeout-$name-unavailable.txt"),
+                    "sample_status=UNAVAILABLE\n" + secondary.toString() + "\n",
+                    StandardCharsets.UTF_8,
+                )
+            } catch (writeFailure: java.io.IOException) {
+                retainFailure(writeFailure)
+            } catch (writeFailure: RuntimeException) {
+                retainFailure(writeFailure)
+            }
+        }
+
+        fun sample(
+            name: String,
+            capture: () -> String,
+        ): Boolean {
+            val started = System.nanoTime()
+            return try {
+                val evidence = capture()
+                Files.writeString(
+                    destination.resolve("reference-mermaid-timeout-$name.txt"),
+                    evidence + "\nsample_status=RECORDED_NOT_ACCEPTANCE\n" +
+                        "sample_started_after_timeout_capture_ns=" + (started - diagnosticStartedNanos) + "\n" +
+                        "sample_elapsed_ns=" + (System.nanoTime() - started) + "\n",
+                    StandardCharsets.UTF_8,
+                )
+                true
+            } catch (secondary: java.io.IOException) {
+                recordUnavailable(name, secondary)
+                false
+            } catch (secondary: RuntimeException) {
+                recordUnavailable(name, secondary)
+                false
+            } catch (secondary: InterruptedException) {
+                retainFailure(secondary)
+                false
+            }
+        }
+    }
+
+    private fun captureMermaidReferenceTimeout(
+        destination: Path,
+        original: Throwable,
+        ledger: String,
+        readPersistedSource: () -> String,
+        captureViewport: () -> String,
+    ) {
+        val evidence = MermaidTimeoutEvidence(destination, original)
+        // Store the original timeout before independent local observations.
+        // Skip optional work if interrupted or if the primary ledger could not
+        // be written. No Driver/EDT/JMX calls, new thread, retry, or wait here.
+        if (Thread.currentThread().isInterrupted || !evidence.sample("original") { ledger }) return
+        if (Thread.currentThread().isInterrupted) return
+        // Prefer the time-sensitive pixel sample before the bounded file read.
+        evidence.sample("viewport", captureViewport)
+        if (Thread.currentThread().isInterrupted) return
+        evidence.sample("persisted-source", readPersistedSource)
+    }
+
+    private fun readMermaidTimeoutPersistedSource(
+        fixture: Path,
+        expectedSource: String,
+    ): String {
+        // Public, pre-created Starter sandbox fixture only. Persisted bytes do
+        // not establish the live Document, browser identity, or DOM at timeout.
+        val limit = 1024 * 1024
+        val bytes = Files.newInputStream(fixture).use { it.readNBytes(limit + 1) }
+        check(bytes.size <= limit) { "Timeout fixture exceeds bounded read" }
+        val normalized = String(bytes, StandardCharsets.UTF_8).replace("\r\n", "\n").replace('\r', '\n')
+        return "schema=markflow-reference-mermaid-timeout-persisted-source/v1\n" +
+            "scope=PERSISTED_SANDBOX_FIXTURE_NOT_LIVE_DOCUMENT\n" +
+            "byte_count=" + bytes.size + "\npersisted_source_sha256=" + sha(bytes) + "\n" +
+            "persisted_normalized_matches=" + (normalized == expectedSource) + "\n"
+    }
+
+    private fun captureMermaidTimeoutViewport(
+        destination: Path,
+        lastKnownBounds: Rectangle?,
+        capture: (Rectangle) -> BufferedImage,
+    ): String {
+        val bounds = requireNotNull(lastKnownBounds) { "No previously observed reference viewport" }
+        require(
+            bounds.width in 1..4096 && bounds.height in 1..4096 &&
+                bounds.width.toLong() * bounds.height <= 4_194_304L,
+        ) { "Timeout capture viewport exceeds bounded area" }
+        // Same local Robot screenshot path as the original test, but no driver
+        // access or wait-for-idle. This is a later pixel snapshot of the last
+        // known viewport, not an assertion about the actual current DOM.
+        val image = capture(bounds)
+        check(image.width == bounds.width && image.height == bounds.height) { "Timeout viewport geometry mismatch" }
+        // A failed encoding/write cannot make a partial image appear to be
+        // the completed capture. The selected-case initialization owns both
+        // paths; any leftover pending file is not qualified evidence.
+        val pending = destination.resolve("reference-mermaid-timeout-viewport.pending.png")
+        check(ImageIO.write(image, "png", pending.toFile())) {
+            "Unable to encode timeout viewport image"
+        }
+        Files.move(
+            pending,
+            destination.resolve("reference-mermaid-timeout-viewport.png"),
+            java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+        )
+        return "schema=markflow-reference-mermaid-timeout-viewport/v1\n" +
+            "scope=LAST_KNOWN_REFERENCE_BOUNDS_NOT_ATOMIC_LIVE_DOM_PROOF\n" +
+            "bounds=" + bounds.x + "," + bounds.y + "," + bounds.width + "," + bounds.height + "\n" +
+            "image=reference-mermaid-timeout-viewport.png\n"
+    }
+
     private fun referenceDomSwapFingerprintProbe(): String =
         """
         (() => {
@@ -654,6 +894,7 @@ class MarkFlowStarterDifferentialManifestTest {
                 // first-paint DOM proof from an earlier execution.
                 Files.deleteIfExists(dest.resolve("reference-first-paint-dom.txt"))
                 Files.deleteIfExists(dest.resolve("reference-first-paint-dom-before-recovery.txt"))
+                if (entry.id.startsWith("mermaid-")) clearMermaidTimeoutEvidence(dest)
                 Files.write(dest.resolve("source.md"), entry.bytes)
                 Files.writeString(dest.resolve("identity.txt"),
                     "case_id=" + entry.id + "\nmanifest_id=" + entry.parent +
@@ -2484,50 +2725,36 @@ class MarkFlowStarterDifferentialManifestTest {
                                         )
                                     }
                                     if (entry.id.startsWith("mermaid-")) {
-                                        if (entry.id == "mermaid-flowchart-minimal" ||
-                                            entry.id == "mermaid-gantt"
-                                        ) {
-                                            val requiredLabel = if (entry.id == "mermaid-gantt") {
-                                                "MarkFlow Example Schedule"
-                                            } else {
-                                                "Rendered correctly?"
-                                            }
-                                            waitFor(
-                                                message = "Bundled Preview Mermaid SVG rendered for: " + entry.id,
-                                                timeout = 25.seconds,
-                                                getter = {
-                                                    driver.ui.jcef().callJs(
-                                                        mermaidReferenceSvgProbe(requiredLabel)
-                                                    )
+                                        waitForMermaidReferenceSvg(
+                                            caseId = entry.id,
+                                            readJs = { js -> driver.ui.jcef().callJs(js) },
+                                        ) { failure, waitObservation ->
+                                            captureMermaidReferenceTimeout(
+                                                dest,
+                                                failure,
+                                                waitObservation.timeoutLedger(
+                                                    failure,
+                                                    "source_head=$sourceHead\ncase_id=" + entry.id +
+                                                        "\nreused=$reusedFromPreviousCase\n" +
+                                                        "expected_panel_identity=" + (baselinePanelIdentity ?: "NOT_AVAILABLE") + "\n" +
+                                                        "expected_cef_identity=" + (baselineCefIdentity ?: "NOT_AVAILABLE") + "\n" +
+                                                        "expected_stamp=" + (lastRefStamp?.toString() ?: "NOT_AVAILABLE") + "\n" +
+                                                        "expected_source_sha256=" + sha(normalizedSource.toByteArray(StandardCharsets.UTF_8)) + "\n" +
+                                                        "snapshot_phase=AFTER_ORIGINAL_TIMEOUT\n" +
+                                                        "live_host_and_dom_snapshot=NOT_QUERIED_NO_BOUNDED_DRIVER_TRANSPORT",
+                                                ),
+                                                readPersistedSource = {
+                                                    readMermaidTimeoutPersistedSource(sharedRefPath, normalizedSource)
                                                 },
-                                                checker = {
-                                                    it.startsWith(
-                                                        "schema=markflow-reference-mermaid-svg-dom-geometry/v1\n"
-                                                    )
+                                                captureViewport = {
+                                                    captureMermaidTimeoutViewport(dest, reference) { bounds ->
+                                                        robot.createScreenCapture(bounds)
+                                                    }
                                                 },
-                                            )
-                                        } else {
-                                            waitFor(
-                                                message = "Bundled Preview Mermaid SVG rendered for: " + entry.id,
-                                                timeout = 25.seconds,
-                                                getter = {
-                                                    driver.ui.jcef().callJs(
-                                                        """
-                                                            (() => {
-                                                              const svgs = Array.from(document.querySelectorAll('svg'));
-                                                              const sized = svgs.filter(svg => {
-                                                                const r = svg.getBoundingClientRect();
-                                                                return r.width > 40 && r.height > 40;
-                                                              });
-                                                              return sized.length > 0 ? 'MERMAID_SVG_READY:' + sized.length : 'WAITING:' + svgs.length;
-                                                            })()
-                                                        """.trimIndent()
-                                                    )
-                                                },
-                                                checker = { it.startsWith("MERMAID_SVG_READY:") },
                                             )
                                         }
                                     }
+
                                     fun captureReferencePaint(): Boolean {
                                         referencePaintAttempts++
                                         val idleStart = System.nanoTime()
