@@ -8,13 +8,18 @@ The accepted Leap architecture is **IntelliJ-native authoritative editing with i
 
 ## Required reading
 
-For non-trivial work, first read and apply the local [EG-AI-001 (v2) execution policy](docs/engineering/agent-execution-policy.md) (3-layer governance model with no repository-local Layer 2 contract currently adopted, authorization, 4 coarse-grained bounded work units, 3-tier review isolation and single-writer integrity, replacement-first design, native CI observation, and anti-hardcoding) and [agent recovery](docs/engineering/agent-recovery.md). They own the shared authorization, bounded work-unit, review-isolation, checkpoint and CI-observation lifecycle; this file owns MarkFlow domain obligations. Then read in this order:
+The common policy authority is EG-AI-001. For owner-authorized agent work governed by that policy, the approved runtime must resolve and load the verified shared policy revision and applicable shared contracts before consequential work, preserving the selected revision for that work unit. Re-resolve the current authority for a new authorized work unit. If required loading or provenance cannot be verified, stop the governed work rather than infer a policy.
+
+This stable reference is not a copy of the shared policy. Public contributors prepare contributions under [CONTRIBUTING.md](CONTRIBUTING.md) and the local project contracts; review-only tools assess those target rules. Neither is the owner-authorized execution runtime or gains authority over its checkpoints, managed branch mutations, final merge or release decisions. No private access is required or granted to contribute or review; governed maintainer actions require the approved shared-policy load.
+
+Read the local MarkFlow authorities in this order:
 
 1. `README.md` for current shipped/runtime behavior and project status;
 2. `docs/architecture/README.md` for architecture authority and accepted target invariants;
 3. ADR 0001 and ADR 0002 for native source authority and Mermaid/KaTeX continuity;
 4. GitHub issues #52 and #141 as historical Leap execution/inventory records when a migration decision needs provenance;
-5. the focused current issue/Task and relevant tests/evidence.
+5. the focused current issue/Task and relevant tests/evidence;
+6. [repository governance](GOVERNANCE.md), [product fidelity](docs/product/leap-capability-fidelity-contract.md), [development process](docs/engineering/development-process.md), [testing strategy](docs/engineering/testing-strategy.md), [dependency and toolchain lifecycle](docs/engineering/dependency-toolchain-lifecycle.md), [dependency policy](.github/dependency-update-policy.json), and [release process](docs/release/process.md) as applicable.
 
 The historical `plans/*` documents and superseded implementation-specific tests are context/evidence only. They never override #78, accepted ADRs, reconciled Tracks, or the focused target Task.
 
@@ -24,9 +29,9 @@ Repository/delivery hardening is separate from runtime Leap work. The repository
 
 Trusted CodeQL `init` / `analyze` pin changes are pre-merge exercised inside the existing Merge-Gate-required read-only trusted-workflow validation lane using the representative Actions language, `build-mode: none`, local SARIF, and `upload: never`. That PR runtime output is untrusted compatibility evidence only and can never replace protected-main scheduled/manual CodeQL or release evidence; routine full PR CodeQL remains disabled.
 
-Use GitHub native required checks and mergeability. Review substantive changes and unresolved defects; incremental review is sufficient for small follow-ups. Do not force history rewrites, whole-suite reruns, full reviews or composition certificates merely because a SHA or base changed. Squash with the current guarded head and verify the result; never bypass live rules. Material unknowns affecting correctness or security block the dependent decision.
+Use GitHub native required checks and mergeability. Review substantive changes and unresolved defects; targeted incremental advisory follow-ups may be appropriate, but do not replace required final-gate freshness under the shared policy. Verify current exact candidate and applicable native/product/final evidence; changed review-relevant content cannot rely on an old result. Do not force history rewrites, whole-suite reruns, indiscriminate repeats or composition certificates merely because an unaffected base changed. Squash with the current guarded head and verify the result; never bypass live rules. Material unknowns affecting correctness or security block the dependent decision.
 
-Optimize PR feedback and aggregate runner work with native cache/concurrency, simpler checks and real bottleneck reduction. Ordinary PRs run the fast route (plugin + renderer build, headless unit and webview source tests without Kover, workflow checks, and dependency/security checks); full qualification (Kover coverage, Plugin Verifier, Native Runtime Evidence, and Starter Driver E2E) runs on protected `main` pushes, manual dispatch, and PRs labeled `run-full-e2e`, while missing scope classification fails closed to full qualification. Keep required product/host proof where applicable; full Qodana runs through the existing scheduled/manual/release workflow. Do not replay earlier PR CI or poll for prior results.
+Optimize PR feedback and aggregate runner work with native cache/concurrency, simpler checks and real bottleneck reduction. Ordinary PRs run the fast route (plugin + renderer build, headless unit and webview source tests without Kover, workflow checks, and dependency/security checks); full qualification (Kover coverage, Plugin Verifier, Native Runtime Evidence, and Starter Driver E2E) runs on protected `main` pushes, manual dispatch, and PRs labeled `run-full-e2e`, while missing scope classification fails closed to full qualification. Keep required product/host proof where applicable; full Qodana runs through the existing scheduled/manual/release workflow. Keep independently applicable native IntelliJ Document authority, source fidelity, supported IDE compatibility, Plugin Verifier and actual product/runtime evidence distinct; one passing check does not establish another. Verify actual release-source/artifact identity. Keep credentials, private prompts, personal/confidential data and sensitive evidence out of public artifacts and checkpoints. Do not replay earlier PR CI or poll for prior results.
 
 ## Accepted architecture contracts
 

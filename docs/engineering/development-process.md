@@ -15,7 +15,7 @@ If the architecture contract is unknown, create a spike or ADR issue instead of 
 
 ## Implementation
 
-- Follow the repository-local [EG-AI-001 execution policy](agent-execution-policy.md) and [agent recovery](agent-recovery.md) for authorization, bounded phases, checkpoints and CI observation; this document owns domain-specific readiness and review criteria, not a competing generic lifecycle.
+- [Agent instructions](../../AGENTS.md) identify the shared execution and recovery reference for governed maintainer work; this document owns domain-specific readiness and review criteria, not a competing generic lifecycle.
 - Branch from current `main`.
 - One independently reviewable purpose per PR.
 - Do not preserve bootstrap implementation solely to reduce diff size.
@@ -41,7 +41,7 @@ Agent completion, a green CI icon, or a successful happy-path demo is not defini
 
 ## Review and merge
 
-Review relevant changes and unresolved defects, check current native mergeability and required checks, and squash with a guarded current HEAD. No mandatory history rewrite, composition certificate or full-review repeat. Revalidate material changes or conflicts and never bypass live rules.
+Review relevant changes and unresolved defects, check current native mergeability and required checks, and squash with a guarded current HEAD. No mandatory history rewrite, composition certificate or indiscriminate review repeat on an unaffected base change. Revalidate material changes or conflicts, qualify the current candidate and required final-review freshness under the adopted shared policy, and never bypass live rules. Prior results describe their actual execution, not fresh proof of a materially changed candidate; retain release-source and artifact identity.
 
 After merge verify:
 
