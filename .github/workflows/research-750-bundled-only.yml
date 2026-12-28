@@ -14,8 +14,10 @@ concurrency:
 
 env:
   BASE_SHA: b438ea83fbe145834e4b5fece68840e75bc559c8
-  PREVIOUS_RESEARCH_SHA: 0356d907c2982f733c82d4d945e0bc7114224ff7
-  PREVIOUS_RESEARCH_TREE: 7d842822e1fcd7dde14bbee731046bbf5dd8ed7b
+  FIRST_RESEARCH_SHA: 0356d907c2982f733c82d4d945e0bc7114224ff7
+  FIRST_RESEARCH_TREE: 7d842822e1fcd7dde14bbee731046bbf5dd8ed7b
+  PREVIOUS_RESEARCH_SHA: 188f8294fb903b0a9c7e7367687add006c5572ad
+  PREVIOUS_RESEARCH_TREE: 50499e8481c21c7a7b153cdc2a08bc9a459fa014
   WORKER_PACKAGE_RUN: '52196949835'
   WORKER_PACKAGE_ARTIFACT: '18009144914'
   WORKER_PACKAGE_ARCHIVE_SHA: 0c0ea32ac1b0ab8d0bc6ecd52ae1c21effb0a49b548ee2cd7928b4c06ddee6a0
@@ -43,9 +45,12 @@ jobs:
           set -euo pipefail
           [ "$(git rev-parse HEAD)" = "$GITHUB_SHA" ]
           [ "$(git show -s --format=%P HEAD)" = "$PREVIOUS_RESEARCH_SHA" ]
-          [ "$(git show -s --format=%P "$PREVIOUS_RESEARCH_SHA")" = "$BASE_SHA" ]
+          [ "$(git show -s --format=%P "$PREVIOUS_RESEARCH_SHA")" = "$FIRST_RESEARCH_SHA" ]
+          [ "$(git show -s --format=%P "$FIRST_RESEARCH_SHA")" = "$BASE_SHA" ]
+          [ "$(git show -s --format=%T "$FIRST_RESEARCH_SHA")" = "$FIRST_RESEARCH_TREE" ]
           [ "$(git show -s --format=%T "$PREVIOUS_RESEARCH_SHA")" = "$PREVIOUS_RESEARCH_TREE" ]
-          [ "$(git diff --name-status --no-renames "$PREVIOUS_RESEARCH_SHA" HEAD)" = $'M\t.github/workflows/research-750-bundled-only.yml' ]
+          [ "$(git diff --name-status --no-renames "$FIRST_RESEARCH_SHA" "$PREVIOUS_RESEARCH_SHA")" = $'M\t.github/workflows/research-750-bundled-only.yml' ]
+          [ "$(git diff --name-status --no-renames "$PREVIOUS_RESEARCH_SHA" HEAD)" = $'M\t.github/workflows/research-750-bundled-only.yml\nM\tsrc/integrationTest/kotlin/com/algorist/markflow/e2e/BundledOnlyMermaid750ResearchTest.kt' ]
           expected=$'A\t.github/workflows/research-750-bundled-only.yml\nA\tsrc/integrationTest/kotlin/com/algorist/markflow/e2e/BundledOnlyMermaid750ResearchTest.kt'
           [ "$(git diff --name-status --no-renames "$BASE_SHA" HEAD)" = "$expected" ]
           [ "$GITHUB_REF_NAME" = research/750-bundled-only-b438ea83 ]
@@ -186,6 +191,8 @@ jobs:
               pid = int(setup_fields['pid']); assert pid > 0 and pid not in pids; pids.add(pid)
               browser_fields = fields(browser[0].replace(' ', '\n'))
               assert browser_fields['remote'] == browser_fields['osr'] == 'true' and int(browser_fields['native_id']) > 0
+              assert browser_fields['jbcef_module'] == 'com.intellij.modules.jcef/intellij.platform.ui.jcef'
+              assert browser_fields['cef_module'] == 'com.intellij.modules.jcef/intellij.libraries.jcef'
               opened_fields = fields(opened[0].replace(' ', '\n'))
               assert opened_fields['editor'].startswith('org.intellij.plugins.markdown.ui.preview.MarkdownEditorWithPreview:')
               assert opened_fields['source_sha'] == contracts[cases[0]][0]

@@ -41,6 +41,9 @@ import javax.imageio.ImageIO
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 
+private const val JCEF_UI_MODULE = "com.intellij.modules.jcef/intellij.platform.ui.jcef"
+private const val JCEF_LIBRARIES_MODULE = "com.intellij.modules.jcef/intellij.libraries.jcef"
+
 /** #750 research only. A successful diagnostic is not a product/CI acceptance result. */
 class BundledOnlyMermaid750ResearchTest {
     private data class Case(val id: String, val example: String, val sha: String, val heading: String, val labels: String)
@@ -173,7 +176,7 @@ class BundledOnlyMermaid750ResearchTest {
                     getter = { browserIdentity(this, browserUi) },
                     checker = { it != null },
                 ) ?: error("Missing exact browser identity")
-                event("browser=QUALIFIED remote=true osr=true panel=${browserId.panel} jbcef=${browserId.jbcef} cef=${browserId.cef} native_id=${browserId.nativeId}")
+                event("browser=QUALIFIED remote=true osr=true panel=${browserId.panel} jbcef=${browserId.jbcef} cef=${browserId.cef} native_id=${browserId.nativeId} jbcef_module=$JCEF_UI_MODULE cef_module=$JCEF_LIBRARIES_MODULE")
                 var finished = 0
                 for ((index, case) in cases.withIndex()) {
                     if (index > 0) {
@@ -254,9 +257,15 @@ class BundledOnlyMermaid750ResearchTest {
         val panel = ui.component
         if (!panel.isShowing()) return@withContext null
         check(ref(panel).startsWith("$panelClass:"))
-        val browser = cast(panel, ResearchJComponent::class).getClientProperty("JBCefBrowser.instance") ?: return@withContext null
+        val rawBrowser = cast(panel, ResearchJComponent::class).getClientProperty("JBCefBrowser.instance") ?: return@withContext null
+        // Pinned DriverImpl propagates the calling Ref's pluginId to returned proxies.
+        // Rebind the same Ref through public Driver.cast at each real module boundary.
+        val browser = cast(rawBrowser, ResearchJbcefBrowser::class)
+        check((browser as RefWrapper).getRefPluginId() == JCEF_UI_MODULE && browser.getRef() == (rawBrowser as RefWrapper).getRef())
         if (!browser.isCefBrowserCreated() || browser.isDisposed()) return@withContext null
-        val cef = browser.getCefBrowser()
+        val rawCef = browser.getCefBrowser()
+        val cef = cast(rawCef, ResearchCefBrowser::class)
+        check((cef as RefWrapper).getRefPluginId() == JCEF_LIBRARIES_MODULE && cef.getRef() == (rawCef as RefWrapper).getRef())
         if (cef.isClosed() || cef.isClosing() || cef.getIdentifier() <= 0) return@withContext null
         check(browser.isOffScreenRendering() && utility(ResearchCefApp::class).isRemoteEnabled())
         BrowserIdentity(ref(panel), ref(browser), ref(cef), cef.getIdentifier())
@@ -448,18 +457,18 @@ private interface ResearchProcessHandle {
 }
 @Remote("javax.swing.JComponent")
 private interface ResearchJComponent { fun getClientProperty(key: String): ResearchJbcefBrowser? }
-@Remote(value = "com.intellij.ui.jcef.JBCefBrowserBase", plugin = "com.intellij.modules.jcef/intellij.platform.ui.jcef")
+@Remote(value = "com.intellij.ui.jcef.JBCefBrowserBase", plugin = JCEF_UI_MODULE)
 private interface ResearchJbcefBrowser {
     fun getCefBrowser(): ResearchCefBrowser
     fun isCefBrowserCreated(): Boolean
     fun isDisposed(): Boolean
     fun isOffScreenRendering(): Boolean
 }
-@Remote(value = "org.cef.browser.CefBrowser", plugin = "com.intellij.modules.jcef/intellij.libraries.jcef")
+@Remote(value = "org.cef.browser.CefBrowser", plugin = JCEF_LIBRARIES_MODULE)
 private interface ResearchCefBrowser {
     fun getIdentifier(): Int
     fun isClosed(): Boolean
     fun isClosing(): Boolean
 }
-@Remote(value = "org.cef.CefApp", plugin = "com.intellij.modules.jcef/intellij.libraries.jcef")
+@Remote(value = "org.cef.CefApp", plugin = JCEF_LIBRARIES_MODULE)
 private interface ResearchCefApp { fun isRemoteEnabled(): Boolean }
