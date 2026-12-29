@@ -1695,6 +1695,28 @@ internal object OwnedNativeFileEditorRuntimeProbe {
             val isDeferred: (String, Int, Int) -> Boolean = { expected, start, end ->
                 isDeferredFormerFoldSourceSafe(editor, controller, model, foreign, doc, expected, start, end)
             }
+            verifyFormerFoldSingleCaretDeferral(
+                editor, controller, model, foreign, doc, source, rangeStart, rangeEnd, isDeferred,
+            )
+            verifyFormerFoldMulticaretAndSelectionDeferral(
+                editor, controller, doc, source, rangeStart, rangeEnd, offset, isDeferred,
+            )
+            verifyFormerFoldLiveShiftedDeferral(
+                editor, controller, model, foreign, doc, source, rangeStart, rangeEnd, isDeferred,
+            )
+        }
+
+        private fun verifyFormerFoldSingleCaretDeferral(
+            editor: EditorEx,
+            controller: NativePresentationController,
+            model: FoldingModelEx,
+            foreign: FoldRegion,
+            doc: Document,
+            source: String,
+            rangeStart: Int,
+            rangeEnd: Int,
+            isDeferred: (String, Int, Int) -> Boolean,
+        ) {
             // Exact V8 failure state: Undo has restored source; caret is still
             // inside the previously collapsed foreign range when OFF arrives.
             onEdt {
@@ -1725,7 +1747,18 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                 "former fold keyboard safe exit restored", editor, controller, model,
                 foreign, doc, source, rangeStart, rangeEnd, doc.textLength,
             )
+        }
 
+        private fun verifyFormerFoldMulticaretAndSelectionDeferral(
+            editor: EditorEx,
+            controller: NativePresentationController,
+            doc: Document,
+            source: String,
+            rangeStart: Int,
+            rangeEnd: Int,
+            offset: Int,
+            isDeferred: (String, Int, Int) -> Boolean,
+        ) {
             // A second independent caret and an overlapping selection protect
             // source even when the primary caret itself is already outside.
             val extra = onEdt {
@@ -1752,7 +1785,7 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                 check(safe) { "OFF with multiple carets/overlapping selection did not safely defer" }
                 added
             }
-            var refreshBefore = onEdt {
+            val refreshBefore = onEdt {
                 val before = controller.evidenceSnapshot().refreshesApplied
                 editor.caretModel.removeCaret(extra)
                 before
@@ -1770,11 +1803,23 @@ internal object OwnedNativeFileEditorRuntimeProbe {
                 )
                 check(selectedOnly) { "overlapping selection lost deferred source protection" }
             }
+        }
 
+        private fun verifyFormerFoldLiveShiftedDeferral(
+            editor: EditorEx,
+            controller: NativePresentationController,
+            model: FoldingModelEx,
+            foreign: FoldRegion,
+            doc: Document,
+            source: String,
+            rangeStart: Int,
+            rangeEnd: Int,
+            isDeferred: (String, Int, Int) -> Boolean,
+        ) {
             // The captured foreign object is live, not a stale offset copy. Two
             // synthetic authoritative edits shift its range and the selection;
             // the ordinary document listener must preserve deferred visibility.
-            refreshBefore = onEdt {
+            var refreshBefore = onEdt {
                 val before = controller.evidenceSnapshot().refreshesApplied
                 WriteCommandAction.runWriteCommandAction(project) { doc.insertString(0, "X") }
                 before
