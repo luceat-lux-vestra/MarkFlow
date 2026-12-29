@@ -24,6 +24,16 @@ DIRECT = {
     "no_jcef_native_editing": "primary",
 }
 
+DIRECT_VALIDATORS = {
+    "derived_renderer": ("Validate evidence completeness", "derived-renderer"),
+    "native_derived_presentation": ("Validate native derived presentation evidence completeness", "native-derived-presentation"),
+    "native_editing": ("Validate native editing evidence completeness", "native-editing"),
+    "native_host_resources": ("Validate native host resources evidence completeness", "native-host-resources"),
+    "native_image_import": ("Validate native image import evidence completeness", "native-image-import"),
+    "native_projection": ("Validate native projection evidence completeness", "native-projection"),
+    "no_jcef_native_editing": ("Validate no-JCEF evidence completeness", "no-jcef-native-editing"),
+}
+
 CONSUME = 'python3 .github/scripts/runtime-package.py consume --consumer native'
 HELPER_CONSUME = 'python3 .github/scripts/runtime-package.py consume'
 GATE = '[ "$JCEF_OUTCOME" = success ] && [ "$NO_JCEF_OUTCOME" = success ] || {'
@@ -81,8 +91,6 @@ def validate(workflow, helper):
             'retired compatibility SDK package route')
     one(workflow, "  NATIVE_FLOOR_PLATFORM: '2026.3'")
     one(workflow, "  NATIVE_EXPECTED_IDE_BUILD: 'IU-263.7307.200'")
-    one(workflow, "navigation_tokens = set(navigation.split())")
-    one(workflow, "if marker not in navigation_tokens:")
     target = step_blocks(jobs['target'])
     one(target['Require the maintained IDE runtime at the exact source'],
         '[ "$platform" = "$NATIVE_FLOOR_PLATFORM" ] || {')
@@ -96,18 +104,17 @@ def validate(workflow, helper):
     ):
         one(routing, token)
     one(routing, '".github/scripts/owned_native_evidence_markers.py"')
+    one(routing, '".github/scripts/check-native-probe-evidence.py"')
     local_condition = ("if: ${{ github.event_name == 'pull_request' && inputs.allow_local_primary && "
                        "inputs.primary_artifact_id == '' && steps.route.outputs.run_any_native == 'true' }}")
     for name in ('Setup Java for local primary package', 'Setup Gradle for local primary package',
                  'Build local primary package for native-only docs route', 'Upload local primary SDK package'):
         one(target[name], local_condition)
-    for name, validation_step in (
-        ('derived_renderer', 'Validate evidence completeness'),
-        ('no_jcef_native_editing', 'Validate no-JCEF evidence completeness'),
-    ):
-        one(jobs[name], 'platform_version: 2026.3')
+    for name, (validation_step, probe_name) in DIRECT_VALIDATORS.items():
         one(step_blocks(jobs[name])[validation_step],
-            "if evidence.get('ideBuild') != os.environ['NATIVE_EXPECTED_IDE_BUILD']:")
+            f'python3 -I .github/scripts/check-native-probe-evidence.py --probe {probe_name} --expected-ide-build "$NATIVE_EXPECTED_IDE_BUILD"')
+    for name in ('derived_renderer', 'no_jcef_native_editing'):
+        one(jobs[name], 'platform_version: 2026.3')
 
     for name, sdk in DIRECT.items():
         steps = step_blocks(jobs[name])
@@ -753,7 +760,7 @@ def main():
         (workflow.replace("platform_version: 2026.3", "platform_version: 2026.2.3", 1), helper),
         (workflow.replace("artifact-ids: ${{ needs.target.outputs.primary_package_id }}",
                           "artifact-ids: ${{ needs.target.outputs.floor_package_id }}", 1), helper),
-        (workflow.replace("if evidence.get('ideBuild') != os.environ['NATIVE_EXPECTED_IDE_BUILD']:", "if False:", 1), helper),
+        (workflow.replace('--probe derived-renderer --expected-ide-build "$NATIVE_EXPECTED_IDE_BUILD"', '--probe derived-renderer', 1), helper),
         (workflow, helper.replace("if evidence.get('ideBuild') != os.environ['NATIVE_EXPECTED_IDE_BUILD']:", "if False:", 1)),
         (workflow, helper.replace('grep -Fq -e \'"history-state-reopen"\'', 'grep -Fq -e \'"other-case"\'', 1)),
         (workflow, helper.replace('fail "Unsupported manual recovery source $SOURCE_SHA:', ': "Unsupported manual recovery source $SOURCE_SHA:', 1)),
@@ -788,7 +795,8 @@ def main():
         (workflow.replace('PROBE_MARKER_VALIDATOR_SHA256: ${{ steps.owned_inputs.outputs.marker_validator_sha256 }}', 'PROBE_MARKER_VALIDATOR_SHA256: missing', 1), helper),
         (workflow.replace('[ "$(sha256sum "$PROBE_MARKER_VALIDATOR" | cut -d \' \' -f1)" = "$PROBE_MARKER_VALIDATOR_SHA256" ]', 'true', 1), helper),
         (workflow.replace('".github/scripts/owned_native_evidence_markers.py",', '"other.py",', 1), helper),
-        (workflow.replace("navigation_tokens = set(navigation.split())", "navigation_tokens = navigation", 1), helper),
+        (workflow.replace('".github/scripts/check-native-probe-evidence.py",', '"other.py",', 1), helper),
+        (workflow.replace('--probe native-host-resources --expected-ide-build "$NATIVE_EXPECTED_IDE_BUILD"', '--probe native-host-resources', 1), helper),
         (workflow, helper.replace("'automaticRefresh=true', 'saveReopen=true', 'sourceStable=true',", "'sourceStable=true',", 1)),
         (workflow, helper.replace("'outOfRangeCaretSelectionClamped=true', 'outOfRangeScrollClamped=true',", "'outOfRangeCaretSelectionClamped=true',", 1)),
         (
