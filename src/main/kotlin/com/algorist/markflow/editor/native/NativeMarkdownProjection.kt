@@ -7,8 +7,10 @@ import org.intellij.markdown.IElementType
 import org.intellij.markdown.MarkdownElementTypes
 import org.intellij.markdown.MarkdownTokenTypes
 import org.intellij.markdown.ast.ASTNode
+import org.intellij.markdown.ast.getTextInNode
 import org.intellij.markdown.flavours.gfm.GFMElementTypes
 import org.intellij.markdown.flavours.gfm.GFMTokenTypes
+import org.intellij.markdown.parser.LinkMap
 import org.intellij.plugins.markdown.lang.parser.MarkdownParserManager
 
 /** Immutable identity for one projection input generation. */
@@ -100,6 +102,18 @@ internal data class NativeFootnoteProjectionMetadata(
     val bodyRange: ProjectionRange? = null,
 )
 
+/** A table cell ordinal has either an exact nonempty range or a parser-proven empty anchor. */
+internal data class NativeTableCellSlot(
+    val sourceRange: ProjectionRange?,
+    val sourceAnchorOffset: Int,
+)
+
+/** Parser-owned table structure, separate from ordinary nonempty projection ranges. */
+internal sealed interface NativeTableProjectionMetadata {
+    data class Table(val rowRanges: List<ProjectionRange>) : NativeTableProjectionMetadata
+    data class Row(val cells: List<NativeTableCellSlot>) : NativeTableProjectionMetadata
+}
+
 internal data class NativeProjection(
     val kind: NativeProjectionKind,
     val sourceRange: ProjectionRange,
@@ -109,6 +123,10 @@ internal data class NativeProjection(
     val headingLevel: Int? = null,
     val referenceDefinitionRanges: NativeReferenceDefinitionRanges? = null,
     val footnote: NativeFootnoteProjectionMetadata? = null,
+    // For an ordinary reference LINK, the parser-selected definition's exact destination range.
+    // Unlike presentation ranges, this may reside outside sourceRange in the same snapshot.
+    val resolvedReferenceDestination: ProjectionRange? = null,
+    val tableMetadata: NativeTableProjectionMetadata? = null,
 )
 
 internal enum class ProjectionPlanStatus {
@@ -127,6 +145,16 @@ internal data class NativeProjectionPlan(
     val projections: List<NativeProjection>,
     val status: ProjectionPlanStatus,
     val failureClass: String? = null,
+    // Exact parser-owned IMAGE source ranges and selected reference destination ranges.
+    // Never insert image children into ordinary LINK presentation.
+    val imageReferenceDestinations: Map<ProjectionRange, ProjectionRange> = emptyMap(),
+    // Validated AST authority, independent of ordinary presentation traversal. Image descriptions
+    // can contain code spans even though their children have no ordinary projection.
+    val parserLiteralCodeRanges: List<ProjectionRange> = projections.literalProjectionRanges(),
+    val parserOwnedImageRanges: Set<ProjectionRange> = emptySet(),
+    // Exact parser-selected inline destination for an IMAGE or LINK source range. This is
+    // comparison evidence for existing host intents, never a new resource-intent producer.
+    val parserInlineDestinationRanges: Map<ProjectionRange, ProjectionRange> = emptyMap(),
 )
 
 /**
@@ -167,14 +195,19 @@ internal object NativeMarkdownProjectionPlanner {
                 parserSource,
                 parseInlines = true,
             )
-            validateTree(root, source.length)
+            val rangeAuthority = validateTree(root, source)
 
+            // Recognition of a reference-shaped node is not proof of a resolved reference.
+            // Use the same definition/label authority as the bundled Markdown renderer, at most
+            // once per plan and only if a supported ordinary/image reference needs resolution.
+            val linkMap = lazy(LazyThreadSafetyMode.NONE) { LinkMap.buildLinkMap(root, parserSource) }
             val footnotes = NativeFootnoteSemanticParser.parse(root, source)
             val footnoteDefinitionRanges = footnotes.definitions
                 .map(NativeFootnoteSemanticParser.Definition::sourceRange)
                 .toSet()
+            val imageReferenceDestinations = linkedMapOf<ProjectionRange, ProjectionRange>()
             val ordinaryProjections = buildList {
-                collect(root, source, this)
+                collect(root, source, linkMap, this, imageReferenceDestinations)
             }.filterNot { projection ->
                 projection.kind == NativeProjectionKind.REFERENCE_DEFINITION &&
                     projection.sourceRange in footnoteDefinitionRanges
@@ -190,6 +223,10 @@ internal object NativeMarkdownProjectionPlanner {
                 identity = snapshot.identity,
                 projections = projections,
                 status = ProjectionPlanStatus.READY,
+                imageReferenceDestinations = imageReferenceDestinations.toMap(),
+                parserLiteralCodeRanges = rangeAuthority.literalCode,
+                parserOwnedImageRanges = rangeAuthority.images,
+                parserInlineDestinationRanges = rangeAuthority.inlineDestinations,
             )
         } catch (failure: Exception) {
             if (failure is ProcessCanceledException) throw failure
@@ -241,18 +278,36 @@ internal object NativeMarkdownProjectionPlanner {
     private fun collect(
         node: ASTNode,
         source: String,
+        linkMap: Lazy<LinkMap>,
         output: MutableList<NativeProjection>,
+        imageReferenceDestinations: MutableMap<ProjectionRange, ProjectionRange>,
     ) {
-        // #147 owns image/resource presentation. An IMAGE contains an INLINE_LINK subtree, but that
-        // is image syntax rather than an ordinary clickable link. Do not let the ordinary #152
-        // projection fold the image's source out from under the dedicated resource owner.
-        if (node.type == MarkdownElementTypes.IMAGE) return
+        // #147 owns image/resource presentation. An IMAGE contains a link-shaped subtree, but that
+        // is image syntax rather than an ordinary clickable link. Keep the parser's reference
+        // definition authority separately and never project or traverse image children as links.
+        if (node.type == MarkdownElementTypes.IMAGE) {
+            val range = projectionRangeOrNull(node.startOffset, node.endOffset, source) ?: return
+            val reference = node.children.singleOrNull { child ->
+                child.type == MarkdownElementTypes.FULL_REFERENCE_LINK ||
+                    child.type == MarkdownElementTypes.SHORT_REFERENCE_LINK
+            }
+            if (reference != null) {
+                val referenceRange = projectionRangeOrNull(reference.startOffset, reference.endOffset, source)
+                // Image labels beginning with a caret are still image syntax; only ordinary
+                // link/footnote presentation reserves those labels.
+                if (referenceRange != null) {
+                    resolvedReferenceDestinationRange(resolvedReferenceLinkInfo(reference, source, linkMap), source)
+                        ?.let { destination -> imageReferenceDestinations[range] = destination }
+                }
+            }
+            return
+        }
 
-        projectionFor(node, source)?.let(output::add)
+        projectionFor(node, source, linkMap)?.let(output::add)
         if (node.type == MarkdownElementTypes.PARAGRAPH) {
             hardLineBreakProjections(node, source).forEach(output::add)
         }
-        node.children.forEach { child -> collect(child, source, output) }
+        node.children.forEach { child -> collect(child, source, linkMap, output, imageReferenceDestinations) }
     }
 
     /**
@@ -298,7 +353,7 @@ internal object NativeMarkdownProjectionPlanner {
         }
     }
 
-    private fun projectionFor(node: ASTNode, source: String): NativeProjection? {
+    private fun projectionFor(node: ASTNode, source: String, linkMap: Lazy<LinkMap>): NativeProjection? {
         if (node.endOffset <= node.startOffset) return null
 
         val kind = when (node.type) {
@@ -327,7 +382,16 @@ internal object NativeMarkdownProjectionPlanner {
         check(sourceRange.isInside(source)) {
             "parser produced an out-of-bounds projection range"
         }
-        if (kind == NativeProjectionKind.LINK && !isSupportedLinkProjection(node, source, sourceRange)) {
+        val referenceLink = kind == NativeProjectionKind.LINK &&
+            (node.type == MarkdownElementTypes.FULL_REFERENCE_LINK || node.type == MarkdownElementTypes.SHORT_REFERENCE_LINK)
+        val resolvedReference = if (referenceLink && !hasFootnoteLikeReferenceLabel(node, source, sourceRange)) {
+            resolvedReferenceLinkInfo(node, source, linkMap)
+        } else {
+            null
+        }
+        if (kind == NativeProjectionKind.LINK &&
+            !isSupportedLinkProjection(node, source, sourceRange, resolvedReference != null)
+        ) {
             return null
         }
         val definitionRanges = if (kind == NativeProjectionKind.REFERENCE_DEFINITION) {
@@ -344,6 +408,8 @@ internal object NativeMarkdownProjectionPlanner {
             block = kind in BLOCK_KINDS,
             headingLevel = if (kind == NativeProjectionKind.HEADING) headingLevelFor(node.type) else null,
             referenceDefinitionRanges = definitionRanges,
+            resolvedReferenceDestination = resolvedReferenceDestinationRange(resolvedReference, source),
+            tableMetadata = tableMetadataFor(kind, node, source, sourceRange),
         )
     }
 
@@ -453,6 +519,73 @@ internal object NativeMarkdownProjectionPlanner {
         else -> emptyList()
     }
 
+    private fun tableMetadataFor(
+        kind: NativeProjectionKind,
+        node: ASTNode,
+        source: String,
+        sourceRange: ProjectionRange,
+    ): NativeTableProjectionMetadata? = when (kind) {
+        NativeProjectionKind.TABLE -> {
+            val rows = node.children.filter { it.type == GFMElementTypes.HEADER || it.type == GFMElementTypes.ROW }
+            val ranges = rows.mapNotNull { row -> projectionRangeOrNull(row.startOffset, row.endOffset, source) }
+            if (ranges.size != rows.size || ranges.isEmpty() || ranges.any {
+                    it.startOffset < sourceRange.startOffset || it.endOffset > sourceRange.endOffset
+                }) {
+                null
+            } else {
+                NativeTableProjectionMetadata.Table(ranges)
+            }
+        }
+        NativeProjectionKind.TABLE_HEADER,
+        NativeProjectionKind.TABLE_ROW,
+        -> tableCellSlotsFor(node, source, sourceRange)?.let { NativeTableProjectionMetadata.Row(it) }
+        else -> null
+    }
+
+    private fun tableCellSlotsFor(
+        row: ASTNode,
+        source: String,
+        rowRange: ProjectionRange,
+    ): List<NativeTableCellSlot>? {
+        // Keep parser child order. A 0:0 CELL is an ordinal, not a source range.
+        return row.children.mapIndexedNotNull { index, child ->
+            if (child.type != GFMTokenTypes.CELL) return@mapIndexedNotNull null
+            if (child.startOffset == child.endOffset) {
+                val anchor = emptyTableCellAnchor(row, index, source) ?: return null
+                NativeTableCellSlot(null, anchor)
+            } else {
+                val range = projectionRangeOrNull(child.startOffset, child.endOffset, source) ?: return null
+                if (range.startOffset < rowRange.startOffset || range.endOffset > rowRange.endOffset) return null
+                NativeTableCellSlot(range, range.startOffset)
+            }
+        }
+    }
+
+    /**
+     * Markdown 0.7.16 uses an empty CompositeASTNode (0:0) for an explicit zero-width CELL.
+     * Accept this exact shape only as a direct table-row cell between two adjacent parser-proven
+     * pipe tokens. The shared offset is a caret anchor, never a fabricated ProjectionRange.
+     */
+    private fun emptyTableCellAnchor(row: ASTNode, index: Int, source: String): Int? {
+        if (row.type != GFMElementTypes.HEADER && row.type != GFMElementTypes.ROW) return null
+        if (row.parent?.type != GFMElementTypes.TABLE) return null
+        val cell = row.children.getOrNull(index) ?: return null
+        if (cell.type != GFMTokenTypes.CELL || cell.children.isNotEmpty() || cell.startOffset != cell.endOffset) {
+            return null
+        }
+        val previous = row.children.getOrNull(index - 1) ?: return null
+        val next = row.children.getOrNull(index + 1) ?: return null
+        fun isExactPipe(separator: ASTNode): Boolean =
+            separator.type == GFMTokenTypes.TABLE_SEPARATOR &&
+                separator.startOffset >= row.startOffset && separator.startOffset >= 0 &&
+                separator.endOffset <= row.endOffset && separator.endOffset <= source.length &&
+                separator.endOffset - separator.startOffset == 1 && source[separator.startOffset] == '|'
+
+        if (!isExactPipe(previous) || !isExactPipe(next) || previous.endOffset != next.startOffset) return null
+        val anchor = next.startOffset
+        return anchor.takeIf { cell.startOffset == 0 || cell.startOffset == anchor }
+    }
+
     private fun headingLevelFor(type: IElementType): Int? = when (type) {
         MarkdownElementTypes.ATX_1,
         MarkdownElementTypes.SETEXT_1,
@@ -501,23 +634,38 @@ internal object NativeMarkdownProjectionPlanner {
     /**
      * Parser recognition is intentionally broader than MarkFlow's maintained link contract.
      * Keep ordinary inline/reference links and CommonMark angle autolinks only when the parser
-     * proves one non-empty visible semantic range. Fail closed for unsupported bare GFM autolink
+     * proves one non-empty visible semantic range, and reference links have a matching definition
+     * under [LinkMap]. Fail closed for unresolved references, unsupported bare GFM autolink
      * literals, footnote-like reference labels, or recognized links without visible content.
      */
     private fun isSupportedLinkProjection(
         node: ASTNode,
         source: String,
         sourceRange: ProjectionRange,
+        referenceResolved: Boolean,
     ): Boolean {
         val supportedShape = when (node.type) {
             MarkdownElementTypes.AUTOLINK -> isWrappedAutolink(node, source, sourceRange)
             MarkdownElementTypes.FULL_REFERENCE_LINK,
             MarkdownElementTypes.SHORT_REFERENCE_LINK,
-            -> !hasFootnoteLikeReferenceLabel(node, source, sourceRange)
+            -> referenceResolved
             else -> true
         }
         return supportedShape && linkVisibleRange(node, source, sourceRange) != null
     }
+
+    private fun resolvedReferenceLinkInfo(node: ASTNode, source: String, linkMap: Lazy<LinkMap>): LinkMap.LinkInfo? {
+        // ReferenceLinksGeneratingProvider uses the bracketed LINK_LABEL for shortcut,
+        // collapsed and full references. Delegate normalization and first-definition precedence
+        // to LinkMap rather than interpreting the visible label or rescanning Markdown text.
+        val label = node.children.firstOrNull { it.type == MarkdownElementTypes.LINK_LABEL } ?: return null
+        return linkMap.value.getLinkInfo(label.getTextInNode(source))
+    }
+
+    private fun resolvedReferenceDestinationRange(info: LinkMap.LinkInfo?, source: String): ProjectionRange? =
+        info?.node?.children
+            ?.singleOrNull { child -> child.type == MarkdownElementTypes.LINK_DESTINATION }
+            ?.let { child -> projectionRangeOrNull(child.startOffset, child.endOffset, source) }
 
     private fun isWrappedAutolink(
         node: ASTNode,
@@ -683,18 +831,56 @@ internal object NativeMarkdownProjectionPlanner {
         return ranges.distinct().sortedBy(ProjectionRange::startOffset)
     }
 
-    private fun validateTree(root: ASTNode, sourceLength: Int) {
-        fun validate(node: ASTNode, parent: ASTNode?) {
+    private data class ParserRangeAuthority(
+        val literalCode: List<ProjectionRange>,
+        val images: Set<ProjectionRange>,
+        val inlineDestinations: Map<ProjectionRange, ProjectionRange>,
+    )
+
+    private fun validateTree(root: ASTNode, source: String): ParserRangeAuthority {
+        val literalCode = mutableListOf<ProjectionRange>()
+        val images = linkedSetOf<ProjectionRange>()
+        val inlineDestinations = linkedMapOf<ProjectionRange, ProjectionRange>()
+        fun inlineDestination(node: ASTNode): ProjectionRange? {
+            if (node.type != MarkdownElementTypes.INLINE_LINK) return null
+            val destination = node.children.singleOrNull { it.type == MarkdownElementTypes.LINK_DESTINATION }
+                ?: return null
+            return projectionRangeOrNull(destination.startOffset, destination.endOffset, source)
+        }
+        fun validate(node: ASTNode, parent: ASTNode?, index: Int) {
             check(node.startOffset >= 0)
             check(node.endOffset >= node.startOffset)
-            check(node.endOffset <= sourceLength)
+            check(node.endOffset <= source.length)
             if (parent != null) {
+                // This is the only known out-of-parent sentinel. All other AST ranges, including
+                // nonempty table cells and unproven empty nodes, retain the original strict checks.
+                if (node.startOffset == 0 && node.endOffset == 0 &&
+                    emptyTableCellAnchor(parent, index, source) != null
+                ) {
+                    return
+                }
                 check(node.startOffset >= parent.startOffset)
                 check(node.endOffset <= parent.endOffset)
             }
-            node.children.forEach { child -> validate(child, node) }
+            if (node.endOffset > node.startOffset) {
+                when (node.type) {
+                    MarkdownElementTypes.CODE_SPAN, MarkdownElementTypes.CODE_FENCE, MarkdownElementTypes.CODE_BLOCK ->
+                        literalCode += ProjectionRange(node.startOffset, node.endOffset)
+                    MarkdownElementTypes.IMAGE -> {
+                        val range = ProjectionRange(node.startOffset, node.endOffset)
+                        images += range
+                        node.children.singleOrNull { it.type == MarkdownElementTypes.INLINE_LINK }
+                            ?.let(::inlineDestination)?.let { inlineDestinations[range] = it }
+                    }
+                    MarkdownElementTypes.INLINE_LINK -> inlineDestination(node)?.let {
+                        inlineDestinations[ProjectionRange(node.startOffset, node.endOffset)] = it
+                    }
+                }
+            }
+            node.children.forEachIndexed { childIndex, child -> validate(child, node, childIndex) }
         }
-        validate(root, null)
+        validate(root, null, -1)
+        return ParserRangeAuthority(literalCode.toList(), images.toSet(), inlineDestinations.toMap())
     }
 
     private val BLOCK_KINDS = setOf(

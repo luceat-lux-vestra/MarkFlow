@@ -10,8 +10,35 @@ import com.intellij.openapi.extensions.ExtensionPointName
  * Implementations live behind optional dependency descriptors.
  */
 interface DerivedRendererRuntime : Disposable {
+    /** False only after a runtime terminally retires; owning editor may select a fresh realm. */
+    val acceptsRequests: Boolean
+        get() = true
+
+    /** A terminal owner may decline replacement until its resource cleanup is complete. */
+    val canReplaceAfterRetirement: Boolean
+        get() = true
+
     fun render(request: DerivedRendererRuntimeRequest, callback: (DerivedRendererRuntimeResult) -> Unit)
     fun cancel(requestId: String)
+}
+
+/**
+ * Retain a live owner; retire an unusable one before asking its existing provider for a replacement.
+ * If disposal is in progress or cleanup is uncertain, retain the quarantined owner; this
+ * selector cannot infer that repeating a partially completed JCEF disposal is safe or proof
+ * that the native realm closed. Callers must check [DerivedRendererRuntime.acceptsRequests]
+ * before dispatch.
+ */
+internal fun retainOrReplaceRendererRuntime(
+    current: DerivedRendererRuntime?,
+    provider: (() -> DerivedRendererRuntime?)?,
+): DerivedRendererRuntime? {
+    if (current?.acceptsRequests == true) return current
+    if (current != null) {
+        if (!current.canReplaceAfterRetirement) return current
+        if (runCatching { current.dispose() }.isFailure || !current.canReplaceAfterRetirement) return current
+    }
+    return provider?.invoke()
 }
 
 data class DerivedRendererRuntimeRequest(

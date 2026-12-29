@@ -124,14 +124,16 @@ internal class NativeOrdinaryPresentationController(
         ApplicationManager.getApplication().assertIsDispatchThread()
         currentPlan = null
         currentRichPresentationEnabled = false
-        inline.clearHighlighters()
-        block.clearHighlighters()
-        headings.clearPresentation()
-        blockQuotes.clearPresentation()
-        fencedCodes.clearPresentation()
-        indentedCodes.clearPresentation()
-        lists.clearPresentation()
-        clearFolds()
+        completeNativePresentationDisposal(
+            { inline.clearHighlighters() },
+            { block.clearHighlighters() },
+            { headings.clearPresentation() },
+            { blockQuotes.clearPresentation() },
+            { fencedCodes.clearPresentation() },
+            { indentedCodes.clearPresentation() },
+            { lists.clearPresentation() },
+            { clearFolds() },
+        )
     }
 
     fun applyPlan(plan: NativeProjectionPlan, richPresentationEnabled: Boolean) {
@@ -261,12 +263,13 @@ internal class NativeOrdinaryPresentationController(
         plan: NativeProjectionPlan,
         exactSourceHeadingRanges: List<ProjectionRange>,
     ) {
-        plan.projections
-            .filterNot { projection -> projection.isInsideAny(exactSourceHeadingRanges) }
-            .forEach { projection ->
-                inline.installHighlighterIfSupported(projection)
-                block.installHighlighterIfSupported(projection)
-            }
+        val ordinaryProjections =
+            plan.projections.filterNot { projection -> projection.isInsideAny(exactSourceHeadingRanges) }
+        ordinaryProjections.forEach { projection ->
+            inline.installHighlighterIfSupported(projection)
+            block.installHighlighterIfSupported(projection)
+        }
+        inline.installComposedFontHighlighters(ordinaryProjections)
     }
 
     /**
@@ -338,8 +341,10 @@ internal class NativeOrdinaryPresentationController(
             return
         }
         editor.foldingModel.runBatchFoldingOperationDoNotCollapseCaret {
-            inline.clearFoldsInBatch()
-            block.clearFoldsInBatch()
+            completeNativePresentationDisposal(
+                { inline.clearFoldsInBatch() },
+                { block.clearFoldsInBatch() },
+            )
         }
     }
 
@@ -351,18 +356,20 @@ internal class NativeOrdinaryPresentationController(
     override fun dispose() {
         if (disposed) return
         ApplicationManager.getApplication().assertIsDispatchThread()
-        editor.scrollingModel.removeVisibleAreaListener(visibleAreaListener)
+        disposed = true
         currentPlan = null
         currentRichPresentationEnabled = false
-        inline.clearHighlighters()
-        block.clearHighlighters()
-        headings.dispose()
-        blockQuotes.dispose()
-        fencedCodes.dispose()
-        indentedCodes.dispose()
-        lists.dispose()
-        clearFolds()
-        disposed = true
+        completeNativePresentationDisposal(
+            { editor.scrollingModel.removeVisibleAreaListener(visibleAreaListener) },
+            { inline.clearHighlighters() },
+            { block.clearHighlighters() },
+            { headings.dispose() },
+            { blockQuotes.dispose() },
+            { fencedCodes.dispose() },
+            { indentedCodes.dispose() },
+            { lists.dispose() },
+            { clearFolds() },
+        )
     }
 }
 
@@ -417,6 +424,10 @@ private class NativeInlinePresentationController(
 
     override fun installHighlighterIfSupported(projection: NativeProjection) =
         owner.installHighlighterIfSupported(projection)
+
+    fun installComposedFontHighlighters(projections: List<NativeProjection>) {
+        owner.installComposedFontHighlighters(projections)
+    }
 
     override fun removeObsoleteFoldsInBatch(desiredKeys: Set<FoldKey>) =
         owner.removeObsoleteFoldsInBatch(desiredKeys)
@@ -554,10 +565,36 @@ private class NativeSyntaxPresentationOwner(
         }
     }
 
+    fun installComposedFontHighlighters(projections: List<NativeProjection>) {
+        val inactiveFontProjections =
+            projections.filter {
+                it.kind in highlightKinds &&
+                    (it.kind == NativeProjectionKind.EMPHASIS || it.kind == NativeProjectionKind.STRONG) &&
+                    !isActive(it)
+            }
+        // The pinned native layout selects the first non-plain font type, rather than combining
+        // the bold and italic bits from independent markup ranges. Only their intersections need
+        // a composed overlay; all ordinary semantic and link highlighters remain unchanged.
+        // This layer supplies fontType only, above the maintained link layer (+1), so hyperlink
+        // foreground/effects still come from their existing independent attributes.
+        for (range in composedInlineFontRanges(inactiveFontProjections)) {
+            highlighters +=
+                editor.markupModel.addRangeHighlighter(
+                    range.startOffset,
+                    range.endOffset,
+                    HighlighterLayer.ADDITIONAL_SYNTAX + 2,
+                    TextAttributes().apply { fontType = Font.BOLD or Font.ITALIC },
+                    HighlighterTargetArea.EXACT_RANGE,
+                )
+        }
+    }
+
     fun removeObsoleteFoldsInBatch(desiredKeys: Set<FoldKey>) {
         val obsolete = folds.keys.filter { key -> key !in desiredKeys || folds[key]?.isValid != true }
-        obsolete.forEach { key ->
-            folds.remove(key)?.takeIf(FoldRegion::isValid)?.let(editor.foldingModel::removeFoldRegion)
+        completeNativePresentationCleanup(obsolete) { key ->
+            folds.retireNativeOwnedEntry(key) { fold ->
+                if (fold.isValid) editor.foldingModel.removeFoldRegion(fold)
+            }
         }
     }
 
@@ -590,7 +627,7 @@ private class NativeSyntaxPresentationOwner(
 
     fun clearHighlighters() {
         if (!editor.isDisposed) {
-            highlighters.forEach { highlighter ->
+            completeNativePresentationCleanup(highlighters.toList()) { highlighter ->
                 if (highlighter.isValid) editor.markupModel.removeHighlighter(highlighter)
             }
         }
@@ -598,10 +635,11 @@ private class NativeSyntaxPresentationOwner(
     }
 
     fun clearFoldsInBatch() {
-        folds.values.forEach { fold ->
-            if (fold.isValid) editor.foldingModel.removeFoldRegion(fold)
+        completeNativePresentationCleanup(folds.keys.toList()) { key ->
+            folds.retireNativeOwnedEntry(key) { fold ->
+                if (fold.isValid) editor.foldingModel.removeFoldRegion(fold)
+            }
         }
-        folds.clear()
     }
 
     fun dropFoldOwnership() {
@@ -622,6 +660,42 @@ private class NativeSyntaxPresentationOwner(
                     (caret.hasSelection() && range.intersects(caret.selectionStart, caret.selectionEnd))
             }
         }
+}
+
+/**
+ * Disjoint half-open intervals covered by both parser-proven, inactive inline font semantics.
+ * Merge each semantic's ranges first so duplicate or nested same-style projections do not
+ * create overlapping composed overlays. The two-pointer intersection is linear after sorting.
+ */
+internal fun composedInlineFontRanges(projections: List<NativeProjection>): List<ProjectionRange> {
+    fun merged(kind: NativeProjectionKind): List<ProjectionRange> {
+        val result = mutableListOf<ProjectionRange>()
+        for (range in projections.filter { it.kind == kind }.map { it.sourceRange }.sortedBy { it.startOffset }) {
+            val previous = result.lastOrNull()
+            if (previous == null || previous.endOffset < range.startOffset) {
+                result += range
+            } else if (previous.endOffset < range.endOffset) {
+                result[result.lastIndex] = ProjectionRange(previous.startOffset, range.endOffset)
+            }
+        }
+        return result
+    }
+
+    val emphasis = merged(NativeProjectionKind.EMPHASIS)
+    val strong = merged(NativeProjectionKind.STRONG)
+    val composed = mutableListOf<ProjectionRange>()
+    var e = 0
+    var s = 0
+    while (e < emphasis.size && s < strong.size) {
+        val italic = emphasis[e]
+        val bold = strong[s]
+        val start = maxOf(italic.startOffset, bold.startOffset)
+        val end = minOf(italic.endOffset, bold.endOffset)
+        if (start < end) composed += ProjectionRange(start, end)
+        if (italic.endOffset <= bold.endOffset) e++
+        if (bold.endOffset <= italic.endOffset) s++
+    }
+    return composed
 }
 
 internal fun NativeProjectionPlan.withoutBlockQuotePresentationProjections(): NativeProjectionPlan =

@@ -5,7 +5,7 @@ MarkFlow is maintained under a proof-obligation review discipline. Public visibi
 ## Before changing code
 
 - Search existing issues and pull requests first.
-- Read `AGENTS.md`, the local [EG-AI-001 execution policy](docs/engineering/agent-execution-policy.md), [agent recovery](docs/engineering/agent-recovery.md), `docs/architecture/README.md`, and the focused subsystem/Task documentation.
+- Read [AGENTS.md](AGENTS.md), its local project contracts, `docs/architecture/README.md`, and the focused subsystem/Task documentation. The shared policy reference governs owner-authorized execution and merge decisions; public contributors use the local product and evidence rules.
 - Treat the #78 product contract and accepted ADR 0001/0002 as architectural/product authority. Completed #79–#84 Tracks, #141, and #143–#156 are acceptance/migration provenance; they do not represent an active Leap backlog.
 - Production editing is native IntelliJ `Document`/`Editor` authority with source-neutral derived presentation. The deleted browser editor, host↔web sync, source revisions, browser pool, editor loopback realm and editor JCEF lifecycle must not be restored as compatibility machinery.
 - Mermaid/KaTeX are retained product renderer capabilities. Do not delete/rewrite them merely because their current editor adapter is superseded.
@@ -31,7 +31,7 @@ Research, experiment, migration, and other temporary workflows should stay off p
 
 Historical Actions runs/artifacts are not automatically evidence. Preserve them when a concrete issue, PR, R2A campaign, security/release decision, benchmark, or migration record consumes them as immutable proof. Orphaned temporary/research/one-off history with no such consumer may be deleted after exact workflow-ID/path/run-count validation; never delete evidence-bearing history solely for sidebar cosmetics. Old run history is not a reason to keep or recreate obsolete workflow source.
 
-Do not replay earlier PR results or force full review on every SHA. Review and validate material changes; native checks remain binding.
+Do not replay earlier PR results or force redundant reviews on every unaffected base change. Follow the [repository review-evidence rules](AGENTS.md#repository-governance) for current scope and material changes. Native checks and current final-review freshness remain binding for the authorized maintainer.
 
 Recommended branch names:
 

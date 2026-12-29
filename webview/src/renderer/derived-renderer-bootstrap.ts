@@ -1,12 +1,14 @@
 import "katex/dist/katex.min.css";
+import {boundedDimensions, MAX_CAPTURE_DIMENSION} from "../app/derived-renderer-capture-dimensions";
 import {createBrowserDerivedRendererService} from "../app/browser-derived-renderer-backends";
 import type {DerivedRenderResult, DerivedRendererKind} from "../app/derived-renderer-service";
+import {awaitSharedCaptureReadiness, captureWithinDeadline, throwIfCaptureAborted} from "../app/derived-renderer-capture-deadline";
 
 const rendererService = createBrowserDerivedRendererService();
 const activeControllers = new Map<string, AbortController>();
 
-const MAX_CAPTURE_DIMENSION = 4096;
-const MAX_CAPTURE_PIXELS = 8 * 1024 * 1024;
+const MAX_ACTIVE_RENDER_REQUESTS = 64;
+const CAPTURE_TIMEOUT_MS = 5_000;
 
 type HostWindow = Window & {
     __markflowDerivedRendererHostReady?: () => void;
@@ -55,10 +57,18 @@ const failure = (request: Partial<WireRequest>, code: string, retryable: boolean
 const emitResult = async (
     request: WireRequest,
     config: Readonly<Record<string, unknown>>,
-    result: DerivedRenderResult
+    result: DerivedRenderResult,
+    controller: AbortController
 ) => {
+    const isCurrent = () => !controller.signal.aborted && activeControllers.get(request.requestId) === controller;
+    if (!isCurrent()) return;
     if (result.status === "success") {
-        const presentation = await captureForNativePresentation(request.kind, config, result).catch(() => null);
+        const presentation = await captureWithinDeadline(
+            signal => captureForNativePresentation(request.kind, config, result, signal),
+            controller.signal,
+            CAPTURE_TIMEOUT_MS
+        );
+        if (!isCurrent()) return;
         send({
             type: "result",
             requestId: request.requestId,
@@ -92,18 +102,21 @@ const emitResult = async (
 const captureForNativePresentation = async (
     kind: DerivedRendererKind,
     config: Readonly<Record<string, unknown>>,
-    result: Extract<DerivedRenderResult, {status: "success"}>
+    result: Extract<DerivedRenderResult, {status: "success"}>,
+    signal: AbortSignal
 ): Promise<PresentationCapture> => {
+    throwIfCaptureAborted(signal);
     if (kind === "mermaid" && result.mediaType === "image/svg+xml") {
-        return captureSvg(result.content);
+        return captureSvg(result.content, signal);
     }
     if (kind === "katex" && result.mediaType === "text/html") {
-        return captureKatex(result.content, config);
+        return captureKatex(result.content, config, signal);
     }
     throw new Error("unsupported native presentation artifact");
 };
 
-const captureSvg = async (source: string): Promise<PresentationCapture> => {
+const captureSvg = async (source: string, signal: AbortSignal): Promise<PresentationCapture> => {
+    throwIfCaptureAborted(signal);
     const parsed = new DOMParser().parseFromString(source, "image/svg+xml");
     const svg = parsed.documentElement;
     if (svg.localName !== "svg" || parsed.querySelector("parsererror")) {
@@ -115,16 +128,17 @@ const captureSvg = async (source: string): Promise<PresentationCapture> => {
     const staticHeight = parsePositiveDimension(svg.getAttribute("height")) ?? viewBox?.height;
     const rawDimensions = staticWidth != null && staticHeight != null
         ? {width: staticWidth, height: staticHeight}
-        : await measureSvgDimensions(svg);
+        : await measureSvgDimensions(svg, signal);
     const dimensions = boundedDimensions(rawDimensions.width, rawDimensions.height);
     svg.setAttribute("width", String(dimensions.width));
     svg.setAttribute("height", String(dimensions.height));
 
     const serialized = new XMLSerializer().serializeToString(svg);
-    return rasterizeSvg(serialized, dimensions.width, dimensions.height);
+    return rasterizeSvg(serialized, dimensions.width, dimensions.height, signal);
 };
 
-const measureSvgDimensions = async (svg: Element): Promise<{width: number; height: number}> => {
+const measureSvgDimensions = async (svg: Element, signal: AbortSignal): Promise<{width: number; height: number}> => {
+    throwIfCaptureAborted(signal);
     const wrapper = document.createElement("div");
     wrapper.style.position = "fixed";
     wrapper.style.left = "-100000px";
@@ -138,8 +152,9 @@ const measureSvgDimensions = async (svg: Element): Promise<{width: number; heigh
     wrapper.appendChild(measured);
     document.body.appendChild(wrapper);
     try {
-        await document.fonts.ready;
-        await nextAnimationFrame();
+        await awaitSharedCaptureReadiness(document.fonts.ready, signal);
+        await nextAnimationFrame(signal);
+        throwIfCaptureAborted(signal);
         const rect = measured.getBoundingClientRect();
         if (!Number.isFinite(rect.width) || !Number.isFinite(rect.height) ||
             !(rect.width > 0) || !(rect.height > 0)) {
@@ -153,8 +168,10 @@ const measureSvgDimensions = async (svg: Element): Promise<{width: number; heigh
 
 const captureKatex = async (
     source: string,
-    config: Readonly<Record<string, unknown>>
+    config: Readonly<Record<string, unknown>>,
+    signal: AbortSignal
 ): Promise<PresentationCapture> => {
+    throwIfCaptureAborted(signal);
     const wrapper = document.createElement("div");
     wrapper.style.position = "fixed";
     wrapper.style.left = "-100000px";
@@ -181,8 +198,9 @@ const captureKatex = async (
 
     document.body.appendChild(wrapper);
     try {
-        await document.fonts.ready;
-        await nextAnimationFrame();
+        await awaitSharedCaptureReadiness(document.fonts.ready, signal);
+        await nextAnimationFrame(signal);
+        throwIfCaptureAborted(signal);
         const rect = wrapper.getBoundingClientRect();
         if (!(rect.width > 0) || !(rect.height > 0)) {
             throw new Error("KaTeX capture has no layout bounds");
@@ -202,7 +220,7 @@ const captureKatex = async (
             xhtml,
             "</foreignObject></svg>"
         ].join("");
-        return rasterizeSvg(foreignObjectSvg, dimensions.width, dimensions.height);
+        return rasterizeSvg(foreignObjectSvg, dimensions.width, dimensions.height, signal);
     } finally {
         wrapper.remove();
     }
@@ -230,11 +248,14 @@ const copyComputedStyle = (source: Element, target: HTMLElement) => {
     }
 };
 
-const rasterizeSvg = async (source: string, width: number, height: number): Promise<PresentationCapture> => {
+const rasterizeSvg = async (
+    source: string, width: number, height: number, signal: AbortSignal
+): Promise<PresentationCapture> => {
+    throwIfCaptureAborted(signal);
     const image = new Image();
     image.decoding = "sync";
-    image.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(source)}`;
-    await loadImage(image);
+    await loadImage(image, `data:image/svg+xml;charset=utf-8,${encodeURIComponent(source)}`, signal);
+    throwIfCaptureAborted(signal);
 
     const canvas = document.createElement("canvas");
     canvas.width = width;
@@ -254,14 +275,50 @@ const rasterizeSvg = async (source: string, width: number, height: number): Prom
     };
 };
 
-const loadImage = (image: HTMLImageElement): Promise<void> =>
+const loadImage = (image: HTMLImageElement, source: string, signal: AbortSignal): Promise<void> =>
     new Promise((resolve, reject) => {
-        image.onload = () => resolve();
-        image.onerror = () => reject(new Error("native presentation image load failed"));
+        const cleanup = () => {
+            image.onload = null;
+            image.onerror = null;
+            signal.removeEventListener("abort", onAbort);
+        };
+        const onAbort = () => {
+            cleanup();
+            image.removeAttribute("src");
+            reject(new Error("native presentation image load cancelled"));
+        };
+        image.onload = () => { cleanup(); resolve(); };
+        image.onerror = () => { cleanup(); reject(new Error("native presentation image load failed")); };
+        if (signal.aborted) onAbort();
+        else {
+            signal.addEventListener("abort", onAbort, {once: true});
+            try {
+                image.src = source;
+            } catch (error) {
+                cleanup();
+                reject(error);
+            }
+        }
     });
 
-const nextAnimationFrame = (): Promise<void> =>
-    new Promise((resolve) => requestAnimationFrame(() => resolve()));
+const nextAnimationFrame = (signal: AbortSignal): Promise<void> =>
+    new Promise((resolve, reject) => {
+        if (signal.aborted) {
+            reject(new Error("renderer layout wait cancelled"));
+            return;
+        }
+        const onAbort = () => {
+            cancelAnimationFrame(frameId);
+            signal.removeEventListener("abort", onAbort);
+            reject(new Error("renderer layout wait cancelled"));
+        };
+        const frameId = requestAnimationFrame(() => {
+            signal.removeEventListener("abort", onAbort);
+            resolve();
+        });
+        signal.addEventListener("abort", onAbort, {once: true});
+    });
+
 
 const parsePositiveDimension = (raw: string | null): number | null => {
     if (!raw || raw.trim().endsWith("%")) return null;
@@ -285,21 +342,6 @@ const safeHexColor = (value: unknown): string | null =>
     typeof value === "string" && /^(?:#[0-9a-fA-F]{3}|#[0-9a-fA-F]{6}|#[0-9a-fA-F]{8})$/.test(value)
         ? value
         : null;
-
-const boundedDimensions = (rawWidth: number, rawHeight: number): {width: number; height: number} => {
-    let width = Math.max(1, rawWidth);
-    let height = Math.max(1, rawHeight);
-    const dimensionScale = Math.min(1, MAX_CAPTURE_DIMENSION / width, MAX_CAPTURE_DIMENSION / height);
-    width *= dimensionScale;
-    height *= dimensionScale;
-    const pixelScale = Math.min(1, Math.sqrt(MAX_CAPTURE_PIXELS / (width * height)));
-    width *= pixelScale;
-    height *= pixelScale;
-    return {
-        width: Math.max(1, Math.ceil(width)),
-        height: Math.max(1, Math.ceil(height))
-    };
-};
 
 const decodeWireRequest = (encoded: string): WireRequest => {
     const bytes = Uint8Array.from(atob(encoded), (value) => value.charCodeAt(0));
@@ -339,6 +381,10 @@ host.__markflowDerivedRendererRenderBase64 = (encoded: string) => {
     }
 
     const previous = activeControllers.get(request.requestId);
+    if (!previous && activeControllers.size >= MAX_ACTIVE_RENDER_REQUESTS) {
+        failure(request, "BACKEND_UNAVAILABLE", true, "renderer request admission reached its configured bound");
+        return;
+    }
     previous?.abort();
     const controller = new AbortController();
     activeControllers.set(request.requestId, controller);
@@ -354,7 +400,7 @@ host.__markflowDerivedRendererRenderBase64 = (encoded: string) => {
         signal: controller.signal
     }).then(async (result) => {
         if (activeControllers.get(request.requestId) !== controller) return;
-        await emitResult(request, config, result);
+        await emitResult(request, config, result, controller);
         if (activeControllers.get(request.requestId) !== controller) return;
         activeControllers.delete(request.requestId);
     }).catch(() => {

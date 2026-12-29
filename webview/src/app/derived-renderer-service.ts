@@ -26,6 +26,7 @@ export type DerivedRenderFailureCode =
     | "CANCELLED"
     | "TIMEOUT"
     | "BACKEND_UNAVAILABLE"
+    | "BACKEND_STALLED"
     | "RENDER_FAILED"
     | "DISPOSED";
 
@@ -59,6 +60,8 @@ export type DerivedRendererBackend = Readonly<{
 type DerivedRendererServiceOptions = Readonly<{
     backends: Readonly<Record<DerivedRendererKind, DerivedRendererBackend>>;
     timeoutMs?: Partial<Record<DerivedRendererKind, number>>;
+    queueWaitMs?: Partial<Record<DerivedRendererKind, number>>;
+    maxQueuedPerKind?: number;
     maxRetries?: Partial<Record<DerivedRendererKind, number>>;
     maxCacheEntries?: number;
 }>;
@@ -73,6 +76,8 @@ export class DerivedRendererBackendUnavailableError extends Error {
 export class DerivedRendererService {
     private readonly backends: Readonly<Record<DerivedRendererKind, DerivedRendererBackend>>;
     private readonly timeoutMs: Readonly<Record<DerivedRendererKind, number>>;
+    private readonly queueWaitMs: Readonly<Record<DerivedRendererKind, number>>;
+    private readonly admission: Readonly<Record<DerivedRendererKind, SerialAdmission>>;
     private readonly maxRetries: Readonly<Record<DerivedRendererKind, number>>;
     private readonly maxCacheEntries: number;
     private readonly activeControllers = new Set<AbortController>();
@@ -85,6 +90,12 @@ export class DerivedRendererService {
             mermaid: normalizePositiveInteger(options.timeoutMs?.mermaid, 8_000),
             katex: normalizePositiveInteger(options.timeoutMs?.katex, 3_000)
         };
+        this.queueWaitMs = {
+            mermaid: normalizePositiveInteger(options.queueWaitMs?.mermaid, 16_000),
+            katex: normalizePositiveInteger(options.queueWaitMs?.katex, 6_000)
+        };
+        const capacity = normalizePositiveInteger(options.maxQueuedPerKind, 64);
+        this.admission = {mermaid: new SerialAdmission(capacity), katex: new SerialAdmission(capacity)};
         this.maxRetries = {
             mermaid: normalizeNonNegativeInteger(options.maxRetries?.mermaid, 1),
             katex: normalizeNonNegativeInteger(options.maxRetries?.katex, 0)
@@ -118,16 +129,39 @@ export class DerivedRendererService {
             const unlink = linkAbortSignal(request.signal, controller);
             this.activeControllers.add(controller);
             try {
-                const rendered = await withTimeout(
-                    backend.render({
+                // Waiting for the serialized backend is distinct from running it. Do not start
+                // an execution timer until the request actually owns the backend slot.
+                const lease = await this.admission[request.kind].acquire(
+                    controller.signal, this.queueWaitMs[request.kind]
+                );
+                if (controller.signal.aborted) {
+                    lease.release();
+                    throw abortError();
+                }
+                const executionDeadline = performance.now() + this.timeoutMs[request.kind];
+                const execution = Promise.resolve().then(() => {
+                    if (controller.signal.aborted) throw abortError();
+                    // A delayed microtask cannot begin engine work after the same
+                    // admitted execution deadline used by its result timer.
+                    if (performance.now() >= executionDeadline) throw new DerivedRendererTimeoutError();
+                    return backend.render({
                         source: request.source,
                         config: request.config,
                         identity: request.identity,
                         signal: controller.signal
-                    }),
-                    this.timeoutMs[request.kind],
-                    controller
-                );
+                    });
+                });
+                // A caller-facing timeout is not proof that an engine stopped. In particular,
+                // Mermaid.initialize changes shared configuration. Release only on actual engine
+                // settlement, even after the caller has abandoned the request.
+                void execution.then(lease.release, lease.release);
+                let rendered: DerivedRendererBackendResult;
+                try {
+                    rendered = await withTimeout(execution, executionDeadline, controller);
+                } catch (error) {
+                    lease.abandon();
+                    throw error;
+                }
                 if (controller.signal.aborted || request.signal?.aborted || this.disposed) {
                     return failure(
                         request.kind,
@@ -157,9 +191,18 @@ export class DerivedRendererService {
                 if (error instanceof DerivedRendererBackendUnavailableError) {
                     return failure(request.kind, request.identity, "BACKEND_UNAVAILABLE", true, "renderer backend unavailable");
                 }
+                if (error instanceof DerivedRendererQueueFullError) {
+                    return failure(request.kind, request.identity, "BACKEND_UNAVAILABLE", true, "renderer queue reached its configured bound");
+                }
+                if (error instanceof DerivedRendererBackendStalledError) {
+                    return failure(request.kind, request.identity, "BACKEND_STALLED", true, "renderer engine did not settle after cancellation");
+                }
+                if (error instanceof DerivedRendererQueueTimeoutError) {
+                    return failure(request.kind, request.identity, "TIMEOUT", true, "renderer queue wait timed out");
+                }
                 if (error instanceof DerivedRendererTimeoutError) {
                     if (attempt < this.maxRetries[request.kind]) continue;
-                    return failure(request.kind, request.identity, "TIMEOUT", true, "renderer request timed out");
+                    return failure(request.kind, request.identity, "TIMEOUT", true, "renderer execution timed out");
                 }
                 return failure(request.kind, request.identity, "RENDER_FAILED", true, "renderer failed");
             } finally {
@@ -194,6 +237,96 @@ class DerivedRendererTimeoutError extends Error {
     constructor() {
         super("renderer timeout");
         this.name = "DerivedRendererTimeoutError";
+    }
+}
+
+class DerivedRendererQueueTimeoutError extends Error {}
+class DerivedRendererQueueFullError extends Error {}
+class DerivedRendererBackendStalledError extends Error {}
+
+type AdmissionLease = Readonly<{release: () => void; abandon: () => void}>;
+
+/**
+ * One actually-running engine operation per kind. Waiters have explicit bounded admission,
+ * cancellation and expiry; a timed-out non-cooperative engine quarantines its slot until it really
+ * settles. This does not pretend that aborting a Promise can stop an engine.
+ */
+class SerialAdmission {
+    private active: {abandoned: boolean} | null = null;
+    private readonly waiters: Array<() => boolean> = [];
+    private readonly capacity: number;
+
+    constructor(capacity: number) {
+        this.capacity = capacity;
+    }
+
+    public acquire(signal: AbortSignal, waitMs: number): Promise<AdmissionLease> {
+        if (signal.aborted) return Promise.reject(abortError());
+        if (this.active === null) return Promise.resolve(this.admitLease());
+        if (this.waiters.length >= this.capacity) return Promise.reject(new DerivedRendererQueueFullError());
+
+        const deadline = performance.now() + waitMs;
+        return new Promise((resolve, reject) => {
+            const cleanup = () => {
+                const index = this.waiters.indexOf(admit);
+                if (index >= 0) this.waiters.splice(index, 1);
+                clearTimeout(timeout);
+                signal.removeEventListener("abort", onAbort);
+            };
+            const admit = () => {
+                cleanup();
+                // A backend settlement Promise reaction may beat an overdue timer task.
+                // Admission itself must reject an expired waiter; cancellation wins first.
+                if (signal.aborted) {
+                    reject(abortError());
+                    return false;
+                }
+                if (performance.now() >= deadline) {
+                    reject(new DerivedRendererQueueTimeoutError());
+                    return false;
+                }
+                resolve(this.admitLease());
+                return true;
+            };
+            const onAbort = () => {
+                cleanup();
+                reject(abortError());
+            };
+            const timeout = setTimeout(() => {
+                cleanup();
+                // A normal slow operation is not reason to destroy its realm. If a previously
+                // cancelled/timed-out execution still owns the slot after bounded waiting, a
+                // subsequent caller can explicitly signal the host to retire this stalled realm.
+                reject(this.active?.abandoned
+                    ? new DerivedRendererBackendStalledError()
+                    : new DerivedRendererQueueTimeoutError());
+            }, waitMs);
+            this.waiters.push(admit);
+            signal.addEventListener("abort", onAbort, {once: true});
+        });
+    }
+
+    private admitLease(): AdmissionLease {
+        const state = {abandoned: false};
+        this.active = state;
+        return {
+            release: () => {
+                if (this.active === state) this.next();
+            },
+            abandon: () => {
+                if (this.active === state) state.abandoned = true;
+            }
+        };
+    }
+
+    private next(): void {
+        this.active = null;
+        // Skip expired/cancelled waiters without recursive handoffs. Only actual engine
+        // settlement reaches this path; do not give an abandoned active slot away.
+        let waiter: (() => boolean) | undefined;
+        while ((waiter = this.waiters.shift()) !== undefined) {
+            if (waiter()) return;
+        }
     }
 }
 
@@ -252,25 +385,54 @@ const hashString = (value: string): string => {
     return (hash >>> 0).toString(36);
 };
 
-const withTimeout = async <T>(promise: Promise<T>, timeoutMs: number, controller: AbortController): Promise<T> => {
+const abortError = (): Error => {
+    const error = new Error("renderer request was cancelled");
+    error.name = "AbortError";
+    return error;
+};
+
+const withTimeout = async <T>(promise: Promise<T>, deadline: number, controller: AbortController): Promise<T> => {
     let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    const cancellation = new Promise<never>((_, reject) => {
+        onAbort = () => reject(abortError());
+        if (controller.signal.aborted) onAbort();
+        else controller.signal.addEventListener("abort", onAbort, {once: true});
+    });
     const timeout = new Promise<never>((_, reject) => {
         timeoutId = setTimeout(() => {
             reject(new DerivedRendererTimeoutError());
             controller.abort();
-        }, timeoutMs);
+        }, Math.max(0, Math.ceil(deadline - performance.now())));
     });
     try {
-        return await Promise.race([promise, timeout]);
+        const result = await Promise.race([promise, timeout, cancellation]);
+        // Promise delivery precedes overdue timer tasks on a blocked event loop.
+        // The result cannot be accepted once the execution deadline elapsed.
+        if (performance.now() >= deadline) {
+            controller.abort();
+            throw new DerivedRendererTimeoutError();
+        }
+        return result;
+    } catch (error) {
+        // A real cancellation remains cancellation; late backend errors otherwise
+        // retain the same timeout classification as a delivered timer callback.
+        if (!controller.signal.aborted && performance.now() >= deadline) {
+            controller.abort();
+            throw new DerivedRendererTimeoutError();
+        }
+        throw error;
     } finally {
         if (timeoutId !== undefined) clearTimeout(timeoutId);
+        if (onAbort) controller.signal.removeEventListener("abort", onAbort);
     }
 };
 
 const linkAbortSignal = (signal: AbortSignal | undefined, controller: AbortController): (() => void) => {
     if (!signal) return () => {};
     const abort = () => controller.abort();
-    signal.addEventListener("abort", abort, {once: true});
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, {once: true});
     return () => signal.removeEventListener("abort", abort);
 };
 

@@ -21,18 +21,10 @@ export const katexDerivedRenderConfig = (
 
 class BrowserMermaidBackend implements DerivedRendererBackend {
     private modulePromise: Promise<MermaidModule> | null = null;
-    private queue: Promise<void> = Promise.resolve();
     private renderSequence = 0;
 
-    public render(request: DerivedRendererBackendRequest) {
-        const task = this.queue
-            .catch(() => undefined)
-            .then(() => this.renderNow(request));
-        this.queue = task.then(() => undefined, () => undefined);
-        return task;
-    }
-
-    private async renderNow(request: DerivedRendererBackendRequest) {
+    // DerivedRendererService serializes each backend through actual engine settlement.
+    public async render(request: DerivedRendererBackendRequest) {
         throwIfAborted(request.signal);
         const runtimeSettings = requireRuntimeSettings(request.config);
         let module: MermaidModule;

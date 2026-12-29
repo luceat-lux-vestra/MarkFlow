@@ -43,6 +43,36 @@ if [[ "$GITHUB_EVENT_NAME" = workflow_dispatch ]]; then
   if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e '"history-state-reopen"' "$SOURCE_SHA" -- "$probe_source_path"; then
     fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires history-state-reopen evidence; the historical producer is missing that case or could not be inspected"
   fi
+  if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e '"reference-link-resolution-editor-lifecycle"' "$SOURCE_SHA" -- "$probe_source_path"; then
+    fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires reference-link-resolution-editor-lifecycle evidence; the historical producer is missing that case or could not be inspected"
+  fi
+  if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e '"empty-ragged-table-editor-lifecycle"' "$SOURCE_SHA" -- "$probe_source_path"; then
+    fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires empty-ragged-table-editor-lifecycle evidence; the historical producer is missing that case or could not be inspected"
+  fi
+  if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e '"literal-code-editor-lifecycle"' "$SOURCE_SHA" -- "$probe_source_path"; then
+    fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires literal-code-editor-lifecycle evidence; the historical producer is missing that case or could not be inspected"
+  fi
+  if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e '"derived-runtime-completion-recovery"' "$SOURCE_SHA" -- "$probe_source_path"; then
+    fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires derived-runtime-completion-recovery evidence; the historical producer is missing that case or could not be inspected"
+  fi
+  if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e '"screen-reader-transition-two-editors"' "$SOURCE_SHA" -- "$probe_source_path"; then
+    fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires screen-reader-transition-two-editors evidence; the historical producer is missing that case or could not be inspected"
+  fi
+  if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e 'foldingLeaseSourceSafety=true foldingLeaseBundledControl=true foldingLeasePriorStateRestored=true' "$SOURCE_SHA" -- "$probe_source_path"; then
+    fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires owned folding lease source safety evidence; the historical producer is missing that evidence or could not be inspected"
+  fi
+  if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e 'foldingLeaseCaretGeometry=true foldingLeaseFormerFoldKeyboardEditUndo=true formerFoldNavigationReflow=true' "$SOURCE_SHA" -- "$probe_source_path"; then
+    fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires scoped former-fold navigation, edit and Undo evidence"
+  fi
+  if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e 'foldingLeaseConflictDeferred=true foldingLeaseSafeActivityRestored=true foldingLeaseTerminalConflictDisposed=true' "$SOURCE_SHA" -- "$probe_source_path"; then
+    fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires conflicting-fold deferred restoration and owner disposal evidence"
+  fi
+  if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e 'deferredRichOwnerIsolation=true deferredLiveDetachSafety=true' "$SOURCE_SHA" -- "$probe_source_path"; then
+    fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires deferred rich-owner isolation and live-detach evidence"
+  fi
+  if ! git -C "$GITHUB_WORKSPACE" grep -Fq -e 'realBackendDecodeHeldBoth=true lateDecodedBothRejected=true lateDecodeOffRich=true' "$SOURCE_SHA" -- "$probe_source_path"; then
+    fail "Unsupported manual recovery source $SOURCE_SHA: the current native qualification requires actual held backend artifact evidence"
+  fi
 fi
 
 root="$RUNNER_TEMP/markflow-owned-native"
@@ -171,6 +201,12 @@ else
 fi
 phase=evidence
 export EVIDENCE_PATH="$evidence" EXPECT_JCEF="$expect_jcef" EXPECT_PROCESS_RESTART="$expect_process_restart"
+# Use the same normal, separately pinned marker validator exercised by fixture
+# tests. Never execute strings extracted from the historical worktree here.
+[[ "${PROBE_MARKER_VALIDATOR_SHA256:?}" =~ ^[0-9a-f]{64}$ ]] || fail 'invalid marker validator digest'
+[[ -f "${PROBE_MARKER_VALIDATOR:?}" && ! -L "$PROBE_MARKER_VALIDATOR" ]] || fail 'missing pinned marker validator'
+[[ "$(sha256sum "$PROBE_MARKER_VALIDATOR" | cut -d ' ' -f1)" = "$PROBE_MARKER_VALIDATOR_SHA256" ]] || fail 'marker validator digest mismatch'
+python3 -I "$PROBE_MARKER_VALIDATOR" "$evidence" "$expect_jcef"
 python3 - <<'PY'
 import json
 import os
@@ -183,21 +219,8 @@ evidence = json.loads(path.read_text(encoding='utf-8'))
 expected_jcef = os.environ['EXPECT_JCEF'] == 'true'
 expect_process_restart = os.environ['EXPECT_PROCESS_RESTART'] == 'true'
 
-# Always emit the raw proof ledger before enforcing PASS so an INCOMPLETE/FAIL
-# remains diagnosable from the Actions log without downloading the artifact.
-print(
-    f"owned FileEditor raw evidence: verdict={evidence.get('verdict')} "
-    f"mode={'JCEF' if expected_jcef else 'NO_JCEF'} "
-    f"ideBuild={evidence.get('ideBuild')}"
-)
-for case in evidence.get('cases') or []:
-    print(
-        f"case {case.get('id')}: outcome={case.get('outcome')} "
-        f"detail={case.get('detail')}"
-    )
-for snapshot in evidence.get('resourceSnapshots') or []:
-    print(f"resource: {snapshot}")
-
+# The pinned marker CLI has already printed the raw proof before validating
+# markers. The full ledger, schema and lifecycle gates remain mandatory below.
 if evidence.get('ideBuild') != os.environ['NATIVE_EXPECTED_IDE_BUILD']:
     raise SystemExit(f"unexpected owned FileEditor IDE build: {evidence.get('ideBuild')}")
 if evidence.get('schemaVersion') != 1:
@@ -221,9 +244,14 @@ required = {
     'file-editor-state',
     'ime-undo-redo-save',
     'save-close-reopen',
+    'reference-link-resolution-editor-lifecycle',
+    'empty-ragged-table-editor-lifecycle',
+    'literal-code-editor-lifecycle',
     'history-state-reopen',
     'provider-selection-persistence-finding',
     'lazy-derived-runtime-boundary',
+    'derived-runtime-completion-recovery',
+    'screen-reader-transition-two-editors',
     'resource-sweep-1-5-20',
     'final-lifecycle',
 }
@@ -249,6 +277,14 @@ if 'ownedControllers=1' not in isolation or 'leakedControllers=0' not in isolati
 bidirectional = str(by_id['bidirectional-native-editing'].get('detail', ''))
 if 'customSyncProtocol=false' not in bidirectional:
     raise SystemExit(f'owned FileEditor source-authority evidence incomplete: {bidirectional}')
+references = str(by_id['reference-link-resolution-editor-lifecycle'].get('detail', ''))
+reference_tokens = set(references.split())
+if not all(marker in reference_tokens for marker in (
+    'resolvedControls=4', 'literalControls=6', 'literalCodeContexts=true', 'hostReferenceAuthority=true', 'activeReveal=true',
+    'independentSplit=true', 'editorSchemes=light,dark', 'definitionAddRemove=true', 'undoRedo=true',
+    'automaticRefresh=true', 'saveReopen=true', 'sourceStable=true',
+)):
+    raise SystemExit(f'owned FileEditor reference-resolution evidence incomplete: {references}')
 history = str(by_id['history-state-reopen'].get('detail', ''))
 if not all(marker in history for marker in (
     'platformHistoryXml=true', 'caretSelectionRestored=true', 'persistedScroll=true', 'sourceStable=true',

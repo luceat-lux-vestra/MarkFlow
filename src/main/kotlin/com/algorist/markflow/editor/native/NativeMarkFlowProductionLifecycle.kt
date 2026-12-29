@@ -10,8 +10,8 @@ import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.progress.ProcessCanceledException
-import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.util.Key
+import com.intellij.util.ui.accessibility.ScreenReader
 import java.util.IdentityHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -22,6 +22,7 @@ internal object NativeMarkFlowProductionLifecycle {
     )
     private val ownedControllers = IdentityHashMap<Editor, NativePresentationController>()
     private val liveOwnedControllers = AtomicInteger(0)
+    private var siblingRecoveryInProgress = false
 
     private fun controller(editor: Editor): NativePresentationController? = editor.getUserData(controllerKey)
 
@@ -35,7 +36,10 @@ internal object NativeMarkFlowProductionLifecycle {
     internal val liveOwnedControllerCountForDiagnostics: Int
         get() = liveOwnedControllers.get()
 
-    private fun attachController(editor: Editor): Boolean {
+    private fun attachController(
+        editor: Editor,
+        planner: (ProjectionSnapshot) -> NativeProjectionPlan,
+    ): Boolean {
         ApplicationManager.getApplication().assertIsDispatchThread()
         if (editor.isDisposed || editor.isViewer || controller(editor) != null) return false
         val project = editor.project ?: return false
@@ -46,14 +50,18 @@ internal object NativeMarkFlowProductionLifecycle {
         var hostResources: NativeHostResourcePresentationController? = null
         var derivedPresentation: NativeDerivedPresentationController? = null
         var rawHtmlPresentation: NativeRawHtmlPresentationController? = null
+        val foldingLease = OwnedScreenReaderFoldingLease.forOwnedEditor(editor)
+        val constructionCleanup = NativePresentationConstructionCleanupState()
         return try {
-            hostResources = NativeHostResourcePresentationController(editor)
+            val richEnabled = { !ScreenReader.isActive() && foldingLease?.sourceVisibilityRequired != true }
+            hostResources = NativeHostResourcePresentationController(editor, richPresentationEnabled = richEnabled)
             derivedPresentation = NativeDerivedPresentationController(
                 editor = editor,
                 runtime = null,
                 runtimeProvider = ::createRendererRuntimeOrNull,
+                richPresentationEnabled = richEnabled,
             )
-            rawHtmlPresentation = NativeRawHtmlPresentationController(editor)
+            rawHtmlPresentation = NativeRawHtmlPresentationController(editor, richPresentationEnabled = richEnabled)
             val controller = NativePresentationController(
                 editor = editor,
                 configGeneration = {
@@ -62,14 +70,24 @@ internal object NativeMarkFlowProductionLifecycle {
                 derivedPresentation = derivedPresentation,
                 hostResources = hostResources,
                 rawHtmlPresentation = rawHtmlPresentation,
+                richPresentationEnabled = richEnabled,
+                screenReaderFoldingLease = foldingLease,
+                planner = planner,
+                recoverOwnedSiblingsAfterFailure = ::recoverOwnedSiblingsAfterFailure,
+                constructionCleanupState = constructionCleanup,
             )
             editor.putUserData(controllerKey, controller)
             true
-        } catch (failure: ProcessCanceledException) {
-            cleanupPartial(rawHtmlPresentation, derivedPresentation, hostResources)
-            throw failure
-        } catch (failure: Throwable) {
-            cleanupPartial(rawHtmlPresentation, derivedPresentation, hostResources)
+        } catch (initialFailure: Throwable) {
+            val cleanup = runCatching { cleanupPartial(rawHtmlPresentation, derivedPresentation, hostResources) }.exceptionOrNull()
+            val failure = if (cleanup == null) initialFailure else combineNativePresentationFailures(initialFailure, cleanup)
+            if (failure is Error || failure.isNativePresentationControlFlow()) throw failure
+            // A failed terminal cleanup may leave an exact old fold or source
+            // lease even for an initially OFF editor. Do not claim a safe
+            // ownerless fallback; the FileEditor constructor releases this editor.
+            if (constructionCleanup.failed || cleanup != null || foldingLease?.sourceVisibilityRequired == true) {
+                throw failure
+            }
             LOG.warn(
                 "MarkFlow native production presentation could not attach; exact source editor remains available",
                 failure,
@@ -78,45 +96,80 @@ internal object NativeMarkFlowProductionLifecycle {
         }
     }
 
-    private fun releaseController(editor: Editor): Boolean {
-        ApplicationManager.getApplication().assertIsDispatchThread()
-        val controller = controller(editor) ?: return false
-        editor.putUserData(controllerKey, null)
-        runCatching { Disposer.dispose(controller) }
-            .onFailure { failure -> LOG.warn("MarkFlow native production presentation dispose failed", failure) }
-        return true
-    }
-
     /**
      * Attach presentation under the MarkFlow-owned FileEditor lifecycle.
      *
      * The owned registry is the only production attachment surface, so a bundled IntelliJ editor
      * can never acquire MarkFlow presentation merely by being eligible Markdown.
      */
-    fun attachOwned(editor: Editor): Boolean {
+    fun attachOwned(
+        editor: Editor,
+        planner: (ProjectionSnapshot) -> NativeProjectionPlan = NativeMarkdownProjectionPlanner::plan,
+    ): Boolean {
         if (!ApplicationManager.getApplication().isDispatchThread) {
-            ApplicationManager.getApplication().invokeLater { attachOwned(editor) }
+            ApplicationManager.getApplication().invokeLater { attachOwned(editor, planner) }
             return false
         }
         if (ownedControllers.containsKey(editor)) return false
-        if (!attachController(editor)) return false
+        if (!attachController(editor, planner)) return false
         val controller = controller(editor) ?: return false
         ownedControllers[editor] = controller
         liveOwnedControllers.incrementAndGet()
         return true
     }
 
-    fun releaseOwned(editor: Editor): Boolean {
+    fun releaseOwned(editor: Editor, editorBeingReleased: Boolean = false): Boolean {
         if (!ApplicationManager.getApplication().isDispatchThread) {
+            check(!editorBeingReleased) { "terminal owned editor release must be synchronous on its owner EDT" }
             ApplicationManager.getApplication().invokeLater { releaseOwned(editor) }
             return false
         }
         val owned = ownedControllers[editor] ?: return false
         if (controller(editor) !== owned) return false
-        if (!releaseController(editor)) return false
+        if (!editorBeingReleased) {
+            val prepared = try {
+                owned.prepareLiveRelease()
+            } catch (failure: IllegalStateException) {
+                if (failure.isNativePresentationControlFlow()) throw failure
+                LOG.warn("MarkFlow live editor presentation detach deferred after restoration failure", failure)
+                return false
+            }
+            if (!prepared) return false
+        } else {
+            owned.prepareForOwnedEditorRelease()
+        }
+        editor.putUserData(controllerKey, null)
         ownedControllers.remove(editor)
         liveOwnedControllers.decrementAndGet()
+        // Ownership has committed to terminal detachment; cancellation/fatal
+        // cleanup cannot strand a disposed controller in the registry.
+        try {
+            owned.disposeAndRetireTree()
+        } catch (failure: Exception) {
+            if (failure.isNativePresentationControlFlow()) throw failure
+            LOG.warn("MarkFlow native production presentation dispose failed", failure)
+        }
         return true
+    }
+
+    /**
+     * A failed MarkFlow listener may abort the platform's property dispatch.
+     * Only already registered owned controllers are eligible; there is no
+     * change to platform listener registration, foreign editors or global mode.
+     */
+    private fun recoverOwnedSiblingsAfterFailure(failed: NativePresentationController) {
+        ApplicationManager.getApplication().assertIsDispatchThread()
+        if (siblingRecoveryInProgress) return
+        siblingRecoveryInProgress = true
+        try {
+            val siblings = ownedControllers.values.filter { it !== failed }
+            val operations = siblings.map { sibling ->
+                { sibling.recoverScreenReaderSourceAfterSiblingFailure() }
+            }
+            completeNativePresentationDisposal(*operations.toTypedArray())
+        } finally {
+            siblingRecoveryInProgress = false
+        }
     }
 
     /** Refresh only live MarkFlow-owned presentation controllers. */
@@ -132,7 +185,7 @@ internal object NativeMarkFlowProductionLifecycle {
     private fun refreshController(controller: NativePresentationController) {
         runCatching { controller.refreshNow() }
             .onFailure { failure ->
-                if (failure is ProcessCanceledException) throw failure
+                if (failure is Error || failure.isNativePresentationControlFlow()) throw failure
                 LOG.warn(
                     "MarkFlow native production presentation refresh failed; exact source remains authoritative",
                     failure,
@@ -157,9 +210,11 @@ internal object NativeMarkFlowProductionLifecycle {
         derivedPresentation: NativeDerivedPresentationController?,
         hostResources: NativeHostResourcePresentationController?,
     ) {
-        runCatching { rawHtmlPresentation?.let(Disposer::dispose) }
-        runCatching { derivedPresentation?.let(Disposer::dispose) }
-        runCatching { hostResources?.let(Disposer::dispose) }
+        completeNativePresentationDisposal(
+            { rawHtmlPresentation?.let(::retireNativePresentationTree) },
+            { derivedPresentation?.let(::retireNativePresentationTree) },
+            { hostResources?.let(::retireNativePresentationTree) },
+        )
     }
 
     private val LOG = Logger.getInstance(NativeMarkFlowProductionLifecycle::class.java)

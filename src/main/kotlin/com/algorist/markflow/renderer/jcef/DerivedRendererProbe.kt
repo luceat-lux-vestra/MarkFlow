@@ -7,10 +7,12 @@ import com.algorist.markflow.renderer.DerivedRendererRuntimeFactory
 import com.algorist.markflow.renderer.DerivedRendererRuntimeProvider
 import com.algorist.markflow.renderer.DerivedRendererRuntimeRequest
 import com.algorist.markflow.renderer.DerivedRendererRuntimeResult
+import com.algorist.markflow.renderer.retainOrReplaceRendererRuntime
 import com.google.gson.GsonBuilder
 import com.intellij.openapi.application.ApplicationInfo
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.util.concurrency.AppExecutorUtil
+import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
@@ -136,11 +138,61 @@ internal object DerivedRendererProbe {
                     detail = "retainedAfterFailure=true rootChanged=true liveInstances=${JcefDerivedRendererRuntime.liveInstanceCountForDiagnostics} resourceOwners=0 serverRunning=false extractedRoot=false tempRoot=false",
                 )
 
+                // Hold cold startup on the current EDT turn: its real JCEF ready/load
+                // callbacks are queued later. Inject only the existing terminal disposition
+                // rather than arbitrarily lowering the product's startup timeout.
+                val terminal = DerivedRendererRuntimeProvider.createOrNull()
+                check(terminal is JcefDerivedRendererRuntime)
+                runtime = terminal
+                val terminalResults = mutableListOf<DerivedRendererRuntimeResult>()
+                var replacementCalls = 0
+                var reentryBlocked = false
+                val provider = {
+                    replacementCalls++
+                    DerivedRendererRuntimeProvider.createOrNull()
+                }
+                fun terminalRequest(id: String) = DerivedRendererRuntimeRequest(
+                    id, DerivedRendererKind.MERMAID, "flowchart TD\nA --> B", "{}",
+                    DerivedRendererIdentity(id, "diagnostic-cold"),
+                )
+                val first = terminalRequest("startup-terminal-first")
+                val second = terminalRequest("startup-terminal-second")
+                terminal.render(first) { result ->
+                    terminalResults += result
+                    reentryBlocked = retainOrReplaceRendererRuntime(terminal, provider) === terminal &&
+                        replacementCalls == 0 && !terminal.acceptsRequests && !terminal.canReplaceAfterRetirement
+                }
+                terminal.render(second) { result -> terminalResults += result }
+                check(terminalResults.isEmpty()) { "controlled startup requests must still be queued" }
+                terminal.failPendingStartupForDiagnostics()
+                check(terminalResults.map { it.requestId } == listOf(first.requestId, second.requestId)) {
+                    "terminal startup requests were not completed exactly once"
+                }
+                check(terminalResults.all { it.status == "failure" && it.code == "BACKEND_UNAVAILABLE" &&
+                    !it.retryable && it.message == "diagnostic terminal startup failure" })
+                check(terminalResults.map { it.identity } == listOf(first.identity, second.identity))
+                check(reentryBlocked && !terminal.acceptsRequests && terminal.canReplaceAfterRetirement)
+                val terminalCleanup = MarkFlowWebviewResourceManager.diagnosticsSnapshot()
+                check(terminalCleanup.ownerCount == 0 && !terminalCleanup.serverRunning &&
+                    !terminalCleanup.extractedRootPresent && !terminalCleanup.tempRootPresent)
+                check(JcefDerivedRendererRuntime.liveInstanceCountForDiagnostics == baselineLiveInstances)
+
                 val createStartedAt = System.nanoTime()
-                val created = DerivedRendererRuntimeProvider.createOrNull()
+                val created = retainOrReplaceRendererRuntime(terminal, provider)
                 val createElapsedMs = (System.nanoTime() - createStartedAt) / 1_000_000L
-                check(created is JcefDerivedRendererRuntime) { "isolated JCEF renderer runtime factory unavailable" }
+                check(created is JcefDerivedRendererRuntime && created !== terminal && created.acceptsRequests) {
+                    "isolated JCEF replacement unavailable after terminal startup cleanup"
+                }
                 runtime = created
+                check(replacementCalls == 1 && terminalResults.size == 2)
+                check(JcefDerivedRendererRuntime.liveInstanceCountForDiagnostics == baselineLiveInstances + 1)
+                cases += CaseResult(
+                    id = "terminal-startup-retirement-replacement",
+                    outcome = "PASS",
+                    detail = "callbacks=2 typedStartupFailure=true retryable=false reentryBlocked=true " +
+                        "oldAccepts=false cleanupComplete=true replacementCalls=1 resourceOwners=0 " +
+                        "serverRunning=false extractedRoot=false tempRoot=false newOwner=true",
+                )
                 cases += CaseResult(
                     id = "runtime-create-latency",
                     outcome = "PASS",
@@ -166,6 +218,41 @@ internal object DerivedRendererProbe {
                     check(result.mediaType == "image/svg+xml")
                     check(result.content?.contains("<svg") == true)
                     checkPresentationArtifact(result)
+                },
+                next = ::runMermaidRasterBudget,
+            )
+        }
+
+        private fun runMermaidRasterBudget() {
+            runRenderCase(
+                id = "mermaid-raster-pixel-budget",
+                request = request(
+                    id = "mermaid-raster-pixel-budget",
+                    kind = DerivedRendererKind.MERMAID,
+                    // XYChart's real renderer fixes its viewBox to these supported
+                    // chart dimensions, independent of fonts and viewport size.
+                    source = """
+                        ---
+                        config:
+                          xyChart:
+                            width: 4096
+                            height: 4096
+                        ---
+                        xychart-beta
+                            title "Raster budget"
+                            x-axis [A, B]
+                            y-axis "Units" 0 --> 10
+                            bar [3, 7]
+                    """.trimIndent(),
+                    configJson = MERMAID_CONFIG,
+                ),
+                verify = { result ->
+                    check(result.status == "success" && result.mediaType == "image/svg+xml")
+                    val svg = requireNotNull(result.content)
+                    check(Regex("""\bviewBox=["']0\s+0\s+4096\s+4096["']""").containsMatchIn(svg)) {
+                        "Mermaid boundary fixture did not produce its intended square viewBox"
+                    }
+                    checkRasterBudgetArtifact(result, exactSquare = true)
                 },
                 next = ::runMermaidMathLiteralFallback,
             )
@@ -263,6 +350,30 @@ internal object DerivedRendererProbe {
                     check(result.mediaType == "text/html")
                     check(result.content?.contains("katex-display") == true)
                     checkPresentationArtifact(result)
+                },
+                next = ::runKatexRasterBudget,
+            )
+        }
+
+        private fun runKatexRasterBudget() {
+            runRenderCase(
+                id = "katex-raster-pixel-budget",
+                request = request(
+                    id = "katex-raster-pixel-budget",
+                    kind = DerivedRendererKind.KATEX,
+                    // The pinned KaTeX renderer emits a 256em square rule. At
+                    // the retained 16px base font this hits the raster area cap.
+                    source = "\\rule{256em}{256em}",
+                    configJson = KATEX_DISPLAY_CONFIG,
+                ),
+                verify = { result ->
+                    check(result.status == "success" && result.mediaType == "text/html")
+                    val html = requireNotNull(result.content)
+                    check(!html.contains("katex-error") && html.contains("border-right-width:256em") &&
+                        html.contains("border-top-width:256em")) {
+                        "KaTeX boundary fixture did not produce the intended valid rule"
+                    }
+                    checkRasterBudgetArtifact(result, exactSquare = false)
                 },
                 next = ::runKatexFailure,
             )
@@ -391,6 +502,30 @@ internal object DerivedRendererProbe {
             check(bytes.size >= PNG_SIGNATURE.size)
             check(PNG_SIGNATURE.indices.all { index -> bytes[index] == PNG_SIGNATURE[index] }) {
                 "native presentation artifact is not PNG"
+            }
+        }
+
+        private fun checkRasterBudgetArtifact(result: DerivedRendererRuntimeResult, exactSquare: Boolean) {
+            checkPresentationArtifact(result)
+            val artifact = requireNotNull(result.presentationArtifact)
+            val width = artifact.width
+            val height = artifact.height
+            val area = width.toLong() * height.toLong()
+            // These independent public host limits must remain unchanged. A
+            // boundary test that passed on a small ordinary capture is invalid.
+            check(width in 1..4096 && height in 1..4096 && area in (8388608L - 8192L)..8388608L) {
+                "renderer boundary artifact did not fit near the integer pixel cap: ${width}x$height"
+            }
+            if (exactSquare) {
+                check(width == 2896 && height == 2896) { "square capture did not round inward" }
+            }
+            val bytes = Base64.getDecoder().decode(artifact.contentBase64)
+            // PNG IHDR independently states the actual integer raster size;
+            // don't accept a result merely because its wire metadata fits.
+            check(bytes.size >= 24 && bytes.copyOfRange(12, 16).contentEquals(byteArrayOf(73, 72, 68, 82)))
+            val header = ByteBuffer.wrap(bytes)
+            check(header.getInt(16) == width && header.getInt(20) == height) {
+                "PNG header dimensions differ from host presentation metadata"
             }
         }
 

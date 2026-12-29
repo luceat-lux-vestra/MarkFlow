@@ -94,6 +94,7 @@ class MarkFlowOwnedNativeFileEditorProvider : FileEditorProvider, DumbAware {
 internal class MarkFlowOwnedNativeFileEditor(
     project: Project,
     private val file: VirtualFile,
+    planner: (ProjectionSnapshot) -> NativeProjectionPlan = NativeMarkdownProjectionPlanner::plan,
 ) : UserDataHolderBase(), TextEditor {
     private val document = requireNotNull(FileDocumentManager.getInstance().getDocument(file)) {
         "No authoritative Document for ${file.path}"
@@ -119,12 +120,11 @@ internal class MarkFlowOwnedNativeFileEditor(
         ApplicationManager.getApplication().assertIsDispatchThread()
         liveEditors.incrementAndGet()
         try {
-            presentationAttached = NativeMarkFlowProductionLifecycle.attachOwned(editor)
+            presentationAttached = NativeMarkFlowProductionLifecycle.attachOwned(editor, planner)
             NativeOwnedEditor.register(editor)
         } catch (failure: Throwable) {
-            if (!editor.isDisposed) EditorFactory.getInstance().releaseEditor(editor)
-            liveEditors.decrementAndGet()
-            throw failure
+            val cleanup = runCatching { dispose() }.exceptionOrNull()
+            throw if (cleanup == null) failure else combineNativePresentationFailures(failure, cleanup)
         }
     }
 
@@ -244,17 +244,26 @@ internal class MarkFlowOwnedNativeFileEditor(
         ApplicationManager.getApplication().assertIsDispatchThread()
         disposed = true
         pendingVerticalScrollOffset = null
-        cancelViewportRestoreRegistration()
-        NativeOwnedEditor.unregister(editor)
-        try {
-            if (presentationAttached) {
-                NativeMarkFlowProductionLifecycle.releaseOwned(editor)
-                presentationAttached = false
-            }
-        } finally {
-            if (!editor.isDisposed) EditorFactory.getInstance().releaseEditor(editor)
-            liveEditors.decrementAndGet()
-        }
+        // Every teardown step is attempted, particularly final editor release.
+        // The terminal folding-lease path is valid only because this owner then
+        // destroys its exact editor even when an earlier cleanup throws.
+        completeNativePresentationDisposal(
+            { cancelViewportRestoreRegistration() },
+            { NativeOwnedEditor.unregister(editor) },
+            {
+                if (presentationAttached) {
+                    presentationAttached = false
+                    NativeMarkFlowProductionLifecycle.releaseOwned(editor, editorBeingReleased = true)
+                }
+            },
+            {
+                if (!editor.isDisposed) EditorFactory.getInstance().releaseEditor(editor)
+                check(editor.isDisposed) { "owned native editor release did not dispose the exact editor" }
+            },
+            // A failed platform release must not make a still-live editor disappear
+            // from diagnostics. Count down only after actual editor disposal.
+            { if (editor.isDisposed) liveEditors.decrementAndGet() },
+        )
     }
 
     companion object {

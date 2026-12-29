@@ -2,6 +2,8 @@ package com.algorist.markflow.editor.native
 
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.diagnostic.ControlFlowException
+import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.event.CaretEvent
 import com.intellij.openapi.editor.event.CaretListener
@@ -11,6 +13,7 @@ import com.intellij.openapi.editor.event.SelectionEvent
 import com.intellij.openapi.editor.event.SelectionListener
 import com.intellij.openapi.util.Disposer
 import com.intellij.util.ui.accessibility.ScreenReader
+import java.util.concurrent.CancellationException
 
 internal enum class ProjectionApplyResult {
     APPLIED,
@@ -75,6 +78,12 @@ internal data class NativePresentationEvidence(
     val sourceFallbacks: Long,
 )
 
+/** EDT-only receipt for a failed construction whose terminal owner cleanup was not successful. */
+internal class NativePresentationConstructionCleanupState {
+    var failed = false
+        internal set
+}
+
 /**
  * One disposable, source-neutral presentation owner for one native IntelliJ [Editor].
  *
@@ -93,6 +102,13 @@ internal class NativePresentationController(
     private val richPresentationEnabled: () -> Boolean = { !ScreenReader.isActive() },
     private val tablePresentation: NativeTablePresentationController =
         NativeTablePresentationController(editor, richPresentationEnabled),
+    // A dedicated lifetime, transferred to this owner. Tests can observe actual platform
+    // listener removal on this same lifetime without relying on the disposed-editor guard.
+    private val screenReaderListenerLifetime: Disposable =
+        Disposer.newDisposable("MarkFlow native screen reader listener"),
+    private val screenReaderFoldingLease: OwnedScreenReaderFoldingLease? = null,
+    private val recoverOwnedSiblingsAfterFailure: ((NativePresentationController) -> Unit)? = null,
+    constructionCleanupState: NativePresentationConstructionCleanupState? = null,
 ) : Disposable {
     private val ordinaryPresentation = NativeOrdinaryPresentationController(
         editor = editor,
@@ -103,6 +119,12 @@ internal class NativePresentationController(
         postMouseActivityReconciliation = ::schedulePostMouseActivityReconciliation,
     )
     private var disposed = false
+    private var ownedEditorBeingReleased = false
+    private var screenReaderNotificationInProgress = false
+    private var sourceOnlyTransitionInProgress = false
+    private var sourceRefreshDeferred = false
+    private var sourceCleanupPending = false
+    private var deferredSourceModeGeneration = 0L
     private var refreshRequestGeneration = 0L
     private var activityRefreshRequestGeneration = 0L
     private var refreshesApplied = 0L
@@ -145,20 +167,68 @@ internal class NativePresentationController(
         editor.caretModel.addCaretListener(caretListener, this)
         editor.selectionModel.addSelectionListener(selectionListener, this)
         try {
+            // One platform listener for this owned editor, disposed with the parent owner.
+            // No caret, document mutation or renderer callback is required to reveal source.
+            ScreenReader.addPropertyChangeListener(ScreenReader.SCREEN_READER_ACTIVE_PROPERTY, screenReaderListenerLifetime) {
+                refreshForScreenReaderTransition()
+            }
             refreshNow()
         } catch (failure: Throwable) {
-            // Constructor failure must not strand listeners or child presentation owners whose
-            // lifetime was already registered against this controller before the initial refresh.
-            runCatching { Disposer.dispose(this) }
-            throw failure
+            // Constructor failure must not strand registered editor listeners or child owners.
+            // Capture owner cleanup failures before the platform Disposer logs or
+            // wraps a control-flow exception; retire its listener tree regardless.
+            val cleanup = runCatching { disposeAndRetireTree() }.exceptionOrNull()
+            if (cleanup != null) constructionCleanupState?.failed = true
+            throw if (cleanup == null) failure else combineNativePresentationFailures(failure, cleanup)
         }
     }
 
-    fun refreshNow(): ProjectionApplyResult {
+    fun refreshNow(): ProjectionApplyResult = refreshNow(reportRecoverableLayout = null)
+
+    internal fun refreshDeferredAccessibility(): ProjectionApplyResult =
+        refreshNow { LOG.warn("MarkFlow deferred accessibility layout refresh failed", it) }
+
+    private fun refreshNow(
+        reportRecoverableLayout: ((IllegalStateException) -> Unit)?,
+    ): ProjectionApplyResult {
         requireAlive()
         ApplicationManager.getApplication().assertIsDispatchThread()
+        if (sourceOnlyTransitionInProgress || screenReaderFoldingLease?.reconciliationInProgress == true) {
+            deferNestedSourceMode()
+            return ProjectionApplyResult.DEGRADED_TO_SOURCE
+        }
+        if ((ScreenReader.isActive() || sourceCleanupPending) &&
+            !revokeAfterScreenReaderLeaseReconciliation(reportRecoverableLayout, retainNavigationOnLeaseFailure = true)
+        ) return ProjectionApplyResult.DEGRADED_TO_SOURCE
+        // Geometry-only failure before any replacement may retain exact link
+        // intent. From here, a new configuration/parser result is authoritative;
+        // invalidate even if capture/planning fails for the unchanged source.
+        hostResources?.invalidateNavigation()
+        val modeBeforePlan = ScreenReader.isActive()
+        val modeGenerationBeforePlan = deferredSourceModeGeneration
         val snapshot = ProjectionSnapshot.capture(editor.document, configGeneration())
-        return tryApply(planner(snapshot))
+        val plan = planner(snapshot)
+        if (sourceModeChangedSince(modeBeforePlan, modeGenerationBeforePlan)) {
+            // A newer mode arrived while planning. Never install or request
+            // artifacts from this obsolete plan, even if the latest mode is OFF.
+            revokeAfterScreenReaderLeaseReconciliation(reportRecoverableLayout)
+            return ProjectionApplyResult.DEGRADED_TO_SOURCE
+        }
+        val result = tryApply(plan, reportRecoverableLayout)
+        if (reportRecoverableLayout != null && result == ProjectionApplyResult.DEGRADED_TO_SOURCE && currentPlan == null) {
+            // The deferred lease phase already failed closed. Do not make a
+            // second layout attempt from this same settled activity.
+            return result
+        }
+        if (sourceModeChangedSince(modeBeforePlan, modeGenerationBeforePlan)) {
+            // A notification during owner application is deferred to avoid
+            // reentrant model mutation. Source wins over an obsolete rich plan.
+            revokeAfterScreenReaderLeaseReconciliation(reportRecoverableLayout)
+            return ProjectionApplyResult.DEGRADED_TO_SOURCE
+        }
+        if (result == ProjectionApplyResult.APPLIED) hostResources?.publishAppliedNavigation(plan)
+        if (result != ProjectionApplyResult.STALE_REJECTED && currentPlan != null) sourceRefreshDeferred = false
+        return result
     }
 
     /**
@@ -166,16 +236,64 @@ internal class NativePresentationController(
      * A stale result returns before touching any owned presentation.
      */
     fun tryApply(plan: NativeProjectionPlan): ProjectionApplyResult {
+        val modeBeforeApply = ScreenReader.isActive()
+        val modeGenerationBeforeApply = deferredSourceModeGeneration
+        val result = tryApply(plan, reportRecoverableLayout = null)
+        if (result == ProjectionApplyResult.APPLIED &&
+            !sourceModeChangedSince(modeBeforeApply, modeGenerationBeforeApply)
+        ) hostResources?.publishAppliedNavigation(plan)
+        return result
+    }
+
+    private fun tryApply(
+        plan: NativeProjectionPlan,
+        reportRecoverableLayout: ((IllegalStateException) -> Unit)?,
+    ): ProjectionApplyResult {
         requireAlive()
         ApplicationManager.getApplication().assertIsDispatchThread()
-        if (!matchesCurrentIdentity(plan.identity)) {
-            return ProjectionApplyResult.STALE_REJECTED
+        val current = try {
+            matchesCurrentIdentity(plan.identity)
+        } catch (failure: Throwable) {
+            hostResources?.invalidateNavigation()
+            throw failure
         }
+        if (!current) return ProjectionApplyResult.STALE_REJECTED
+        // Do not publish even a valid parser result until every owner succeeds
+        // and no newer source-mode generation has discarded it.
+        hostResources?.invalidateNavigation()
 
+        // A previously interrupted source cleanup retains its precise ownership.
+        // Never restore enabled folding or install a replacement plan until it succeeds.
+        if (sourceCleanupPending ||
+            (ScreenReader.isActive() && screenReaderFoldingLease?.sourceVisibilityRequired == false)
+        ) {
+            if (!revokeAfterScreenReaderLeaseReconciliation(reportRecoverableLayout)) {
+                return ProjectionApplyResult.DEGRADED_TO_SOURCE
+            }
+            if (!matchesCurrentIdentity(plan.identity)) return ProjectionApplyResult.STALE_REJECTED
+        }
         val document = editor.document
         val sourceBefore = document.immutableCharSequence.toString()
         val stampBefore = document.modificationStamp
 
+        // Restore prior folding policy before OFF reapplication, or suspend folding
+        // before clearing own presentation on ON. This lease never acts on regions.
+        if (reportRecoverableLayout == null) {
+            screenReaderFoldingLease?.reconcile(ScreenReader.isActive())
+        } else {
+            sourceOnlyTransitionInProgress = true
+            try {
+                if (!reconcileNativeAccessibilityLease(
+                        reconcile = { screenReaderFoldingLease?.reconcile(ScreenReader.isActive()) },
+                        revokeSource = { revokeForSource() },
+                        revokeAfterSuccess = false,
+                        reportRecoverableLayout = sourceSafeLayoutReporter(reportRecoverableLayout),
+                    )
+                ) return ProjectionApplyResult.DEGRADED_TO_SOURCE
+            } finally {
+                sourceOnlyTransitionInProgress = false
+            }
+        }
         ordinaryPresentation.clearPresentation()
         currentPlan = plan
         val richEnabled = isRichPresentationEnabled()
@@ -185,7 +303,7 @@ internal class NativePresentationController(
             sourceFallbacks += 1
         }
         tablePresentation.applyPlan(plan)
-        hostResources?.applyPlan(plan)
+        hostResources?.applyPlan(plan, publishNavigation = false)
         derivedPresentation?.applyPlan(plan)
         rawHtmlPresentation?.applyPlan(plan)
         refreshesApplied += 1
@@ -282,8 +400,190 @@ internal class NativePresentationController(
     fun derivedEvidenceSnapshot(): NativeDerivedPresentationEvidence? =
         derivedPresentation?.evidenceSnapshot()
 
+    internal fun armArtifactDecodeHoldForDiagnostics(): NativeArtifactDecodeHold =
+        requireNotNull(derivedPresentation).armArtifactDecodeHoldForDiagnostics()
+
     fun rawHtmlEvidenceSnapshot(): NativeRawHtmlPresentationEvidence? =
         rawHtmlPresentation?.evidenceSnapshot()
+
+    private fun refreshForScreenReaderTransition() {
+        val application = ApplicationManager.getApplication()
+        // ScreenReader's property notification can occur outside the EDT. Check lifetime and
+        // read the current mode only in the editor's owner thread. An EDT transition revokes
+        // old presentation and pending generations before a queued renderer completion.
+        val refresh: () -> Unit = {
+            if (!disposed && !editor.isDisposed) {
+                if (screenReaderNotificationInProgress || sourceOnlyTransitionInProgress ||
+                    screenReaderFoldingLease?.reconciliationInProgress == true
+                ) {
+                    // A nested mode notification must not start another owner
+                    // plan or enter an in-progress geometry mutation.
+                    deferNestedSourceMode()
+                } else {
+                    screenReaderNotificationInProgress = true
+                    try {
+                        // Every transition revokes the previous generation before
+                        // planning. Only an actual lease/layout failure with
+                        // successful source cleanup is a recoverable warning.
+                        val reportLayout: (IllegalStateException) -> Unit = {
+                            LOG.warn("MarkFlow native accessibility layout refresh failed", it)
+                        }
+                        if (ScreenReader.isActive() || revokeAfterScreenReaderLeaseReconciliation(
+                                reportLayout, retainNavigationOnLeaseFailure = true,
+                            )
+                        ) {
+                            refreshNow(reportLayout)
+                        }
+                    } catch (failure: Throwable) {
+                        // The platform dispatches property listeners synchronously:
+                        // escaping failure can prevent later MarkFlow listeners
+                        // from seeing this mode. Revoke only their own presentation
+                        // before rethrowing the original prioritized failure.
+                        val recovery = runCatching { recoverOwnedSiblingsAfterFailure?.invoke(this) }.exceptionOrNull()
+                        throw if (recovery == null) failure else combineNativePresentationFailures(failure, recovery)
+                    } finally {
+                        screenReaderNotificationInProgress = false
+                    }
+                }
+            }
+        }
+        if (application.isDispatchThread) refresh() else application.invokeLater(refresh)
+    }
+
+    private fun sourceModeChangedSince(active: Boolean, generation: Long): Boolean =
+        ScreenReader.isActive() != active || deferredSourceModeGeneration != generation
+
+    private fun sourceSafeLayoutReporter(
+        report: ((IllegalStateException) -> Unit)?,
+    ): ((IllegalStateException) -> Unit)? = report?.let { onRecovery ->
+        { failure ->
+            if (ScreenReader.isActive()) {
+                // The lease already attempted its verified prior-mode rollback,
+                // and the phase-specific helper has completed owner cleanup.
+                // A collapsed foreign region or unfinished geometry means actual
+                // raw source is not safely exposed; do not report it as fallback.
+                val visibility = runCatching {
+                    screenReaderFoldingLease?.geometryVerified != false &&
+                        editor.foldingModel.allFoldRegions.none {
+                            it.isValid && !it.isExpanded && it.startOffset < it.endOffset
+                        }
+                }
+                val visibilityFailure = visibility.exceptionOrNull()
+                if (visibilityFailure != null) throw combineNativePresentationFailures(failure, visibilityFailure)
+                if (visibility.getOrThrow() != true) {
+                    LOG.warn("MarkFlow accessibility ON is incomplete; safe source visibility could not be verified", failure)
+                    throw failure
+                }
+            }
+            onRecovery(failure)
+        }
+    }
+
+    private fun deferNestedSourceMode() {
+        sourceRefreshDeferred = true
+        deferredSourceModeGeneration += 1
+        if (screenReaderFoldingLease?.reconciliationInProgress == true) {
+            // The outer lease drain owns model mutation. ON may always retain
+            // raw mode, but nested OFF must wait until exact owner cleanup
+            // succeeds; otherwise it can re-enable a still-collapsed old fold.
+            val active = ScreenReader.isActive()
+            if (active || !sourceCleanupPending) screenReaderFoldingLease.reconcile(active)
+        }
+    }
+
+    /** A failed sibling interrupted the global notification; no replacement planner here. */
+    internal fun recoverScreenReaderSourceAfterSiblingFailure() {
+        if (disposed || editor.isDisposed) return
+        ApplicationManager.getApplication().assertIsDispatchThread()
+        if (screenReaderNotificationInProgress || sourceOnlyTransitionInProgress ||
+            screenReaderFoldingLease?.reconciliationInProgress == true
+        ) {
+            deferNestedSourceMode()
+            return
+        }
+        revokeAfterScreenReaderLeaseReconciliation()
+    }
+
+    private fun revokeAfterScreenReaderLeaseReconciliation(
+        reportRecoverableLayout: ((IllegalStateException) -> Unit)? = null,
+        retainNavigationOnLeaseFailure: Boolean = false,
+    ): Boolean {
+        sourceRefreshDeferred = true
+        if (sourceOnlyTransitionInProgress) {
+            deferNestedSourceMode()
+            return false
+        }
+        sourceOnlyTransitionInProgress = true
+        fun revokeLeaseSource() {
+            // A verified prior layout may still provide the old explicit link
+            // coordinate mapping. An unfinished rollback cannot establish it.
+            revokeForSource(retainNavigationOnLeaseFailure && screenReaderFoldingLease?.geometryVerified != false)
+        }
+        try {
+            // If an ON cleanup failed while the model was source-safe, an OFF
+            // transition must not re-enable an old still-collapsed owned fold.
+            val retryBeforeRestore = !ScreenReader.isActive() && sourceCleanupPending
+            if (retryBeforeRestore) revokeForSource()
+            val startingMode = ScreenReader.isActive()
+            val startingGeneration = deferredSourceModeGeneration
+            // Mark cleanup owed *before* geometry can notify the controller.
+            // A nested OFF is now deferred even inside the ON acquisition.
+            if (!retryBeforeRestore) sourceCleanupPending = true
+            if (!reconcileNativeAccessibilityLease(
+                    reconcile = { screenReaderFoldingLease?.reconcile(startingMode) },
+                    revokeSource = ::revokeLeaseSource,
+                    revokeAfterSuccess = !retryBeforeRestore,
+                    reportRecoverableLayout = sourceSafeLayoutReporter(reportRecoverableLayout),
+                )
+            ) return false
+            if (sourceModeChangedSince(startingMode, startingGeneration)) {
+                // Reconcile the latest mode once after cleanup, including a
+                // net-unchanged mode reached through multiple nested requests.
+                // The lease now owns bounded reentry without old owned folds.
+                if (reportRecoverableLayout == null) {
+                    screenReaderFoldingLease?.reconcile(ScreenReader.isActive())
+                } else if (!reconcileNativeAccessibilityLease(
+                        reconcile = { screenReaderFoldingLease?.reconcile(ScreenReader.isActive()) },
+                        revokeSource = ::revokeLeaseSource,
+                        revokeAfterSuccess = false,
+                        reportRecoverableLayout = sourceSafeLayoutReporter(reportRecoverableLayout),
+                    )
+                ) return false
+            }
+            hostResources?.invalidateNavigation()
+            return true
+        } finally {
+            // This also covers an exceptional subsequent direct lease
+            // reconciliation, where no source-revocation callback runs.
+            if (screenReaderFoldingLease?.geometryVerified == false) hostResources?.invalidateNavigation()
+            sourceOnlyTransitionInProgress = false
+        }
+    }
+
+    private fun revokeForSource(retainValidatedNavigation: Boolean = false) {
+        // Drop the authoritative plan and all asynchronous generations without
+        // invoking the parser, configuration provider or replacement planners.
+        sourceRefreshDeferred = true
+        sourceCleanupPending = true
+        currentPlan = null
+        activityRefreshRequestGeneration += 1
+        if (!retainValidatedNavigation) hostResources?.invalidateNavigation()
+        try {
+            completeNativePresentationDisposal(
+                { ordinaryPresentation.clearPresentation() },
+                { footnotePresentation.revokeForSource() },
+                { tablePresentation.revokeForSource() },
+                { hostResources?.revokeForSource(retainValidatedNavigation) },
+                { derivedPresentation?.revokeForSource() },
+                { rawHtmlPresentation?.revokeForSource() },
+            )
+        } catch (failure: Throwable) {
+            // An owner cleanup failure is not a geometry-only recovery.
+            hostResources?.invalidateNavigation()
+            throw failure
+        }
+        sourceCleanupPending = false
+    }
 
     private fun scheduleRefresh() {
         if (disposed) return
@@ -291,7 +591,14 @@ internal class NativePresentationController(
         refreshesScheduled += 1
         ApplicationManager.getApplication().invokeLater {
             if (disposed || editor.isDisposed || request != refreshRequestGeneration) return@invokeLater
-            refreshNow()
+            // Apply the same narrow layout-failure boundary as the transition
+            // listener, only for an outstanding accessibility recovery. A failed
+            // retry leaves the recovery marker for later settled activity, never
+            // schedules itself, and does not turn ordinary refresh errors or
+            // cancellation/fatal failures into benign warnings.
+            val deferredAccessibilityRetry =
+                sourceRefreshDeferred || screenReaderFoldingLease?.restorationDeferred == true
+            if (deferredAccessibilityRetry) refreshDeferredAccessibility() else refreshNow()
         }
     }
 
@@ -319,6 +626,15 @@ internal class NativePresentationController(
     private fun refreshActivityPresentation() {
         if (disposed || editor.isDisposed) return
         ApplicationManager.getApplication().assertIsDispatchThread()
+        // A folding geometry callback belongs to the outer reconciliation.
+        // Its eventual plan handles the current caret; never mutate folds or
+        // inlays from a synchronous layout rebuild callback.
+        if (sourceOnlyTransitionInProgress || screenReaderNotificationInProgress ||
+            screenReaderFoldingLease?.reconciliationInProgress == true
+        ) return
+        // A source-only revocation (including sibling recovery) and a failed
+        // lease restoration are retried only on later settled editor activity.
+        if (sourceRefreshDeferred || screenReaderFoldingLease?.restorationDeferred == true) scheduleRefresh()
         val plan = currentPlan ?: return
         if (!matchesCurrentIdentity(plan.identity)) return
 
@@ -345,18 +661,147 @@ internal class NativePresentationController(
         check(!editor.isDisposed) { "native editor is disposed" }
     }
 
+    internal fun prepareLiveRelease(): Boolean {
+        ApplicationManager.getApplication().assertIsDispatchThread()
+        if (sourceOnlyTransitionInProgress || screenReaderFoldingLease?.reconciliationInProgress == true) return false
+        sourceOnlyTransitionInProgress = true
+        try {
+            // Do not detach the registry or restore a still-live editor until
+            // its own folds and other visual ownership have been retired.
+            revokeForSource()
+            return screenReaderFoldingLease?.prepareLiveRelease() != false
+        } finally {
+            sourceOnlyTransitionInProgress = false
+        }
+    }
+
+    internal fun restorationDeferredForDiagnostics(): Boolean =
+        screenReaderFoldingLease?.restorationDeferred == true
+
+    internal fun prepareForOwnedEditorRelease() {
+        ApplicationManager.getApplication().assertIsDispatchThread()
+        ownedEditorBeingReleased = true
+    }
+
     override fun dispose() {
         if (disposed) return
         ApplicationManager.getApplication().assertIsDispatchThread()
+        // Enter terminal state before any child cleanup or synchronous folding/layout
+        // callbacks. A failed or reentrant disposal must never re-run presentation owners.
+        disposed = true
+        currentPlan = null
         refreshRequestGeneration += 1
         activityRefreshRequestGeneration += 1
-        ordinaryPresentation.dispose()
-        footnotePresentation.dispose()
-        tablePresentation.dispose()
-        hostResources?.dispose()
-        derivedPresentation?.dispose()
-        rawHtmlPresentation?.let(Disposer::dispose)
-        currentPlan = null
-        disposed = true
+        completeNativePresentationDisposal(
+            { Disposer.dispose(screenReaderListenerLifetime) },
+            { ordinaryPresentation.dispose() },
+            { footnotePresentation.dispose() },
+            { tablePresentation.dispose() },
+            { hostResources?.dispose() },
+            { derivedPresentation?.dispose() },
+            { rawHtmlPresentation?.let(::retireNativePresentationTree) },
+            // Restore ordinary safe policy even if an earlier child fails. Only
+            // final owned editor destruction permits skipping an unsafe reenable.
+            { screenReaderFoldingLease?.close(ownedEditorBeingReleased) },
+        )
+    }
+
+    internal fun disposeAndRetireTree() = retireNativePresentationTree(this)
+
+    companion object {
+        private val LOG = Logger.getInstance(NativePresentationController::class.java)
     }
 }
+
+
+/** Control flow must escape rather than becoming an ordinary logged presentation failure. */
+internal fun Throwable.isNativePresentationControlFlow(): Boolean =
+    this is CancellationException || this is ControlFlowException
+
+/** The existing accessibility boundary treats only ordinary invalid-layout state as recoverable. */
+internal fun Throwable.isRecoverableNativeAccessibilityLayoutFailure(): Boolean =
+    this is IllegalStateException && !isNativePresentationControlFlow()
+
+/**
+ * Only a failure from the actual lease operation is eligible for layout recovery.
+ * Independent source cleanup always runs on failure. Cleanup failure or any
+ * nonordinary lease failure propagates, never being relabeled as layout success.
+ */
+internal fun reconcileNativeAccessibilityLease(
+    reconcile: () -> Unit,
+    revokeSource: () -> Unit,
+    revokeAfterSuccess: Boolean,
+    reportRecoverableLayout: ((IllegalStateException) -> Unit)?,
+): Boolean {
+    val leaseFailure = runCatching(reconcile).exceptionOrNull()
+    val sourceFailure = if (revokeAfterSuccess || leaseFailure != null) {
+        runCatching(revokeSource).exceptionOrNull()
+    } else null
+    if (sourceFailure != null) {
+        throw if (leaseFailure == null) sourceFailure else combineNativePresentationFailures(leaseFailure, sourceFailure)
+    }
+    if (leaseFailure != null) {
+        if (leaseFailure is IllegalStateException && leaseFailure.isRecoverableNativeAccessibilityLayoutFailure() &&
+            reportRecoverableLayout != null
+        ) {
+            reportRecoverableLayout(leaseFailure)
+            return false
+        }
+        throw leaseFailure
+    }
+    return true
+}
+
+private fun nativePresentationFailurePriority(failure: Throwable): Int = when {
+    failure is Error -> 2
+    failure.isNativePresentationControlFlow() -> 1
+    else -> 0
+}
+
+/** First ordinary failure wins; cancellation/fatal errors must never be hidden under it. */
+internal fun combineNativePresentationFailures(first: Throwable, next: Throwable): Throwable {
+    if (first === next) return first
+    val firstPriority = nativePresentationFailurePriority(first)
+    val nextPriority = nativePresentationFailurePriority(next)
+    if (nextPriority > firstPriority) {
+        if (firstPriority == 0) next.addSuppressed(first)
+        return next
+    }
+    // Never attach a cancellation to an error that a caller may log as an
+    // ordinary failure. Ordinary secondary evidence remains on the primary.
+    if (nextPriority == 0 || nextPriority == 2) first.addSuppressed(next)
+    return first
+}
+
+/** Attempt each independent cleanup once; preserve actionable failure and cancellation semantics. */
+internal fun completeNativePresentationDisposal(vararg operations: () -> Unit) =
+    completeNativePresentationCleanup(operations.asList()) { it() }
+
+/** Owner-local independent cleanup, including each exact entry in a snapshot. */
+internal fun <T> completeNativePresentationCleanup(items: Iterable<T>, cleanup: (T) -> Unit) {
+    var failure: Throwable? = null
+    for (item in items) {
+        try {
+            cleanup(item)
+        } catch (next: Throwable) {
+            failure = failure?.let { combineNativePresentationFailures(it, next) } ?: next
+        }
+    }
+    failure?.let { throw it }
+}
+
+
+/** Keep an exact owned reference until its cleanup returns successfully. */
+internal fun <K, V : Any> MutableMap<K, V>.retireNativeOwnedEntry(key: K, cleanup: (V) -> Unit) {
+    val entry = this[key] ?: return
+    cleanup(entry)
+    if (this[key] === entry) remove(key)
+}
+
+/**
+ * These MarkFlow owners enter terminal state before cleanup. Capture their
+ * original failure directly, then retire registered platform listener children;
+ * the second dispose() invocation is inert rather than re-running cleanup.
+ */
+internal fun retireNativePresentationTree(owner: Disposable) =
+    completeNativePresentationDisposal({ owner.dispose() }, { Disposer.dispose(owner) })

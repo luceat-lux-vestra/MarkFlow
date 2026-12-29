@@ -1,6 +1,6 @@
 # MarkFlow strict review prompt
 
-Review the **exact final pull-request HEAD** as a proof-obligation merge gate. CI green is necessary but never sufficient. `UNKNOWN`, `UNVERIFIED`, and insufficient evidence are FAIL.
+Review the **exact pull-request candidate and assigned scope**. For a required final review, assess current applicable candidate coverage as a proof-obligation merge gate; for an advisory follow-up, review the assigned relevant change scope. CI green is necessary but never sufficient. `UNKNOWN`, `UNVERIFIED`, and insufficient evidence for the applicable proof obligations are FAIL.
 
 Accepted runtime: one authoritative IntelliJ `Document`, one native IntelliJ `Editor` editing it directly, source-neutral derived presentation, and isolated derived renderers. Browser-editor/source-native editing mechanisms were deleted and may not be treated as compatibility surfaces; only the explicitly retained renderer boundary survives.
 
@@ -35,4 +35,4 @@ Output actionable blockers first. Distinguish:
 - **MINOR** — worthwhile improvement that does not invalidate the change;
 - **PASS** — only when no merge-blocking defect or unresolved proof obligation remains.
 
-A PASS applies only to the reviewed HEAD SHA. Any HEAD change invalidates it and requires re-review.
+A PASS applies only to the exact candidate and scope actually reviewed. A prior-HEAD PASS is not a fresh review of a different HEAD. Re-review changed relevant content, and cite earlier unaffected advisory findings only with the current-diff, relevant-context and scope evidence specified in the [repository review-evidence rules](../AGENTS.md#repository-governance). A final-gate result must affirm current candidate coverage; review-relevant content changes require fresh final review. If affirmative current coverage cannot be established, the reviewer reports UNVERIFIED rather than PASS. An unaffected same-HEAD base advance does not by itself require an indiscriminate repeat, but material interactions must be requalified. Do not grant coverage exceptions or infer maintainer authority from advisory review. Never waive native/product proof or live merge rules.
