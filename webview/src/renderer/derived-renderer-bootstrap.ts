@@ -153,12 +153,9 @@ const hideCollidingAxisDateLabels = (original: SVGTextElement[], measured: SVGTe
     }
 };
 
-const hideCollidingGanttDateLabels = async (
-    svg: Element, width: number, signal: AbortSignal
+const withGanttDateMeasurement = async (
+    svg: Element, width: number, signal: AbortSignal, apply: (measured: Element) => void
 ): Promise<void> => {
-    if (svg.getAttribute("aria-roledescription") !== "gantt") return;
-    const axes = ganttDateAxes(svg);
-    if (axes.every(labels => labels.length < 2)) return;
     throwIfCaptureAborted(signal);
 
     // A standalone SVG image does not inherit renderer-page selectors or text
@@ -166,9 +163,10 @@ const hideCollidingGanttDateLabels = async (
     // properties, preserving the SVG's internal styles and UA defaults.
     // Opacity avoids painting without making each label invisible to measurement.
     const wrapper = document.createElement("div");
-    wrapper.style.cssText = "all: initial !important; direction: ltr !important; " +
-        "unicode-bidi: normal !important; position: fixed !important; left: -100000px !important; " +
-        `top: 0 !important; width: ${width}px !important; opacity: 0 !important; pointer-events: none !important`;
+    wrapper.style.cssText = `
+        all: initial !important; direction: ltr !important; unicode-bidi: normal !important;
+        position: fixed !important; left: -100000px !important; top: 0 !important;
+        width: ${width}px !important; opacity: 0 !important; pointer-events: none !important`;
     const measured = document.importNode(svg, true);
     wrapper.attachShadow({mode: "closed"}).appendChild(measured);
     document.body.appendChild(wrapper);
@@ -179,10 +177,21 @@ const hideCollidingGanttDateLabels = async (
         measured.getBoundingClientRect();
         await awaitSharedCaptureReadiness(document.fonts.ready, signal);
         throwIfCaptureAborted(signal);
-        ganttDateAxes(measured).forEach((labels, axisIndex) => hideCollidingAxisDateLabels(axes[axisIndex], labels));
+        apply(measured);
     } finally {
         wrapper.remove();
     }
+};
+
+const hideCollidingGanttDateLabels = async (
+    svg: Element, width: number, signal: AbortSignal
+): Promise<void> => {
+    if (svg.getAttribute("aria-roledescription") !== "gantt") return;
+    const axes = ganttDateAxes(svg);
+    if (axes.every(labels => labels.length < 2)) return;
+    await withGanttDateMeasurement(svg, width, signal, measured => {
+        ganttDateAxes(measured).forEach((labels, axisIndex) => hideCollidingAxisDateLabels(axes[axisIndex], labels));
+    });
 };
 
 const captureSvg = async (source: string, signal: AbortSignal): Promise<PresentationCapture> => {
