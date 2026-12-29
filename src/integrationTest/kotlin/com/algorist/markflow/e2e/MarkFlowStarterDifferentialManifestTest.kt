@@ -4,17 +4,25 @@ import com.intellij.driver.client.Driver
 import com.intellij.driver.client.Remote
 import com.intellij.driver.model.OnDispatcher
 import com.intellij.driver.sdk.Editor
+import com.intellij.driver.sdk.invokeAction
+import com.intellij.driver.sdk.ui.components.common.JEditorUiComponent
+import com.intellij.driver.sdk.ui.components.common.ideFrame
 import com.intellij.driver.sdk.WaitForException
 import com.intellij.driver.sdk.waitFor
 import com.intellij.driver.sdk.waitForIndicators
 import com.intellij.driver.sdk.ui.ui
 import com.intellij.driver.sdk.ui.components.common.jcef
 import com.intellij.ide.starter.driver.engine.runIdeWithDriver
+import com.intellij.ide.starter.models.IdeInfo
+import com.intellij.ide.starter.models.TestCase
+import com.intellij.ide.starter.project.LocalProjectInfo
+import com.intellij.tools.ide.starter.product.idea.ultimate.IdeaUltimate
 import com.intellij.ide.starter.plugins.PluginConfigurator
 import com.intellij.ide.starter.runner.Starter
 import org.junit.jupiter.api.Test
 import java.awt.Rectangle
 import java.awt.Robot
+import java.awt.event.InputEvent
 import java.awt.image.BufferedImage
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
@@ -5593,6 +5601,134 @@ class MarkFlowStarterDifferentialManifestTest {
         MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") {
             "%02x".format(it.toInt() and 0xff)
         }
+    /**
+     * Research-only real packaged #716 same-document split capture.
+     * Retained PNGs require separate inspection of date-label pixels.
+     */
+    @Test
+    fun gantt716NarrowWideNarrowActualSplitCapture() {
+        val pluginPath = Path.of(requireNotNull(System.getProperty("path.to.build.plugin")))
+        val platformVersion = requireNotNull(System.getProperty("markflow.test.platformVersion"))
+        check(platformVersion == "2026.3")
+        val fixtureProject = Path.of("src/integrationTest/resources/projects/markdown-smoke")
+            .toAbsolutePath().normalize()
+        val tempRoot = Files.createTempDirectory("markflow-gantt716-research-")
+        val projectPath = tempRoot.resolve("project")
+        check(fixtureProject.toFile().copyRecursively(projectPath.toFile(), overwrite = true))
+        val output = Path.of("build/e2e-evidence/derived-content/gantt716-native-split").toAbsolutePath().normalize()
+        Files.createDirectories(output)
+        val anchor = "Visual acceptance anchor."
+        val defaultSource = "$anchor\n\n" + Files.readString(Path.of("examples/mermaid-gantt.md"))
+        val customSource = """
+            $anchor
+
+            ```mermaid
+            ---
+            config:
+              gantt:
+                topAxis: true
+            ---
+            gantt
+                title Narrow dates
+                dateFormat YYYY-MM-DD
+                axisFormat %Y/%m/%d
+                tickInterval 1day
+                section Editor
+                A :a, 2026-04-04, 10d
+                B :b, 2026-04-08, 4d
+            ```
+        """.trimIndent() + "\n"
+        val fixtures = linkedMapOf("gantt716-default.md" to defaultSource, "gantt716-custom.md" to customSource)
+        fixtures.forEach { (name, source) -> Files.writeString(projectPath.resolve(name), source) }
+
+        try {
+            prepareMarkdownFixtureProject(projectPath)
+            Starter.newContext(
+                testName = "markflow-gantt716-research-split",
+                testCase = TestCase(IdeInfo.IdeaUltimate, LocalProjectInfo(projectPath)).useRelease(platformVersion),
+            ).apply {
+                PluginConfigurator(this).installPluginFromPath(pluginPath)
+            }.applyVMOptionsPatch {
+                addSystemProperty("ide.browser.jcef.enabled", true)
+                addSystemProperty("ide.browser.jcef.testMode.enabled", true)
+                addSystemProperty("ide.integration.test.disable.got.it.tooltips", true)
+                addSystemProperty("idea.trust.all.projects", true)
+                addSystemProperty("jb.consents.confirmation.enabled", false)
+                addSystemProperty("ide.enable.notification.trace.data.sharing", false)
+                addSystemProperty("sun.java2d.uiScale", "1.0")
+                addSystemProperty("ide.ui.scale", "1.0")
+            }.runIdeWithDriver().useDriverAndCloseIde {
+                waitForIndicators(5.minutes)
+                verifyMarkdownFixtureProject(this, projectPath)
+                val markFlow = MarkFlowIdeDriver(this)
+                val split = Gantt716SplitDriver(this)
+                val probe = Gantt716ResearchDriver(this, Robot())
+
+                for ((name, source) in fixtures) {
+                    val fixturePath = projectPath.resolve(name)
+                    probe.prepareChrome()
+                    val original = markFlow.openMarkdown(name)
+                    markFlow.assertProductionProjectionAttached(original)
+                    probe.prepare(original)
+                    markFlow.resetToSingleCaret(original, 3)
+                    check(markFlow.source(original) == source && !markFlow.isDirty(original))
+                    val stamp = markFlow.modificationStamp(original)
+                    val sourceHash = MessageDigest.getInstance("SHA-256")
+                        .digest(source.toByteArray(StandardCharsets.UTF_8)).joinToString("") { "%02x".format(it) }
+                    Files.writeString(output.resolve(name.removeSuffix(".md") + ".source-sha256.txt"), sourceHash)
+                    probe.awaitGeometry(original)
+
+                    split.splitVertically(original)
+                    val peers = waitFor(
+                        message = "actual visible MarkFlow split for $name",
+                        timeout = 15.seconds,
+                        getter = { split.visibleEditorsForFile(name) },
+                        checker = { it.size == 2 },
+                    )
+                    val left = peers[0]
+                    val right = peers[1]
+                    check(split.sameDocument(left, right))
+                    markFlow.assertProductionProjectionAttached(left)
+                    markFlow.assertProductionProjectionAttached(right)
+                    markFlow.resetToSingleCaret(left, 3)
+                    markFlow.resetToSingleCaret(right, 3)
+
+                    for ((state, width) in listOf("narrow" to 350, "wide" to 1000, "renarrow" to 350)) {
+                        probe.resizeLeftPane(left, right, width)
+                        markFlow.resetToSingleCaret(left, 3)
+                        markFlow.resetToSingleCaret(right, 3)
+                        check(markFlow.source(left) == source && markFlow.source(right) == source)
+                        check(markFlow.modificationStamp(left) == stamp && markFlow.modificationStamp(right) == stamp)
+                        check(!markFlow.isDirty(left) && !markFlow.isDirty(right))
+                        val prefix = name.removeSuffix(".md") + "-" + state
+                        probe.capture(left, width, output, prefix)
+                        val peer = probe.awaitGeometry(right)
+                        Files.writeString(output.resolve("$prefix.peer-geometry.txt"), peer.raw)
+                    }
+
+                    split.unsplit(left)
+                    val remaining = waitFor(
+                        message = "normal Unsplit restores one visible owned editor",
+                        timeout = 15.seconds,
+                        getter = { split.visibleEditorsForFile(name) },
+                        checker = { it.size == 1 },
+                    ).single()
+                    markFlow.save(remaining, fixturePath, source)
+                    markFlow.closeMarkdown(remaining.editor, name)
+                    val reopened = markFlow.openMarkdown(name)
+                    markFlow.resetToSingleCaret(reopened, 3)
+                    check(markFlow.source(reopened) == source && !markFlow.isDirty(reopened))
+                    check(Files.readString(fixturePath) == source)
+                    probe.capture(reopened, null, output, name.removeSuffix(".md") + "-reopened")
+                    markFlow.closeMarkdown(reopened.editor, name)
+                }
+                Files.writeString(output.resolve("status.txt"), "ACTUAL_SPLIT_CAPTURED_UNVERIFIED_PIXELS\n")
+            }
+        } finally {
+            tempRoot.toFile().deleteRecursively()
+        }
+    }
+
 }
 
 @Remote(value = "com.algorist.markflow.editor.native.NativeVisualAcceptanceE2EBridge",
@@ -5677,4 +5813,174 @@ private interface DifferentialManifestPreviewRemote {
     fun detachedReferenceBrowserClosed(): Boolean
     fun detachedReferenceBrowserEvidence(): String
     fun nativeShowing(editor: Editor): Boolean
+}
+
+
+private data class Gantt716Geometry(
+    val raw: String,
+    val presentationWidth: Int,
+    val visibleWidth: Int,
+    val visibleHeight: Int,
+    val visibleY: Int,
+    val intrinsicWidth: Int,
+    val displayedWidth: Int,
+    val boundsY: Int,
+    val boundsHeight: Int,
+)
+
+private fun parseGantt716Geometry(raw: String): Gantt716Geometry? {
+    val header = raw.lineSequence().filterNot { it.startsWith("index=") }.associate {
+        it.substringBefore('=') to it.substringAfter('=')
+    }
+    if (header["raster_count"] != "1") return null
+    val row = raw.lineSequence().singleOrNull { it.startsWith("index=") } ?: return null
+    val fields = row.split('\t').associate { it.substringBefore('=') to it.substringAfter('=') }
+    val presentation = header["mermaid_presentation_width"]?.toIntOrNull() ?: return null
+    val visibleWidth = header["visible_width"]?.toIntOrNull() ?: return null
+    val visibleHeight = header["visible_height"]?.toIntOrNull() ?: return null
+    val visibleY = header["visible_y"]?.toIntOrNull() ?: return null
+    val intrinsic = fields["intrinsic_width"]?.toIntOrNull() ?: return null
+    val displayed = fields["displayed_width"]?.toIntOrNull() ?: return null
+    val boundsY = fields["bounds_y"]?.toIntOrNull() ?: return null
+    val boundsHeight = fields["bounds_height"]?.toIntOrNull() ?: return null
+    if (listOf(presentation, visibleWidth, visibleHeight, intrinsic, displayed, boundsHeight).any { it <= 0 }) return null
+    return Gantt716Geometry(raw, presentation, visibleWidth, visibleHeight, visibleY, intrinsic, displayed, boundsY, boundsHeight)
+}
+
+private class Gantt716ResearchDriver(private val driver: Driver, private val robot: Robot) {
+    private val visual = driver.utility(DifferentialManifestVisualRemote::class)
+    private val native = driver.utility(DifferentialManifestPreviewRemote::class)
+
+    fun prepareChrome() = driver.withContext(OnDispatcher.EDT) { visual.prepareEditorChromeBeforeOpen() }
+
+    fun prepare(editor: JEditorUiComponent) = driver.withContext(OnDispatcher.EDT) { visual.prepare(editor.editor) }
+
+    private fun viewport(editor: JEditorUiComponent): Rectangle = driver.withContext(OnDispatcher.EDT) {
+        Rectangle(
+            visual.contentScreenX(editor.editor), visual.contentScreenY(editor.editor),
+            visual.contentWidth(editor.editor), visual.contentHeight(editor.editor),
+        )
+    }
+
+    private fun currentGeometry(editor: JEditorUiComponent): Gantt716Geometry? =
+        runCatching {
+            driver.withContext(OnDispatcher.EDT) {
+                parseGantt716Geometry(native.nativeRasterGeometry(editor.editor))
+            }
+        }.getOrNull()
+
+    fun awaitGeometry(editor: JEditorUiComponent, desired: Int? = null): Gantt716Geometry =
+        checkNotNull(waitFor(
+            message = "exact Gantt native raster at live presentation width " + desired,
+            timeout = 45.seconds,
+            getter = { currentGeometry(editor) },
+            checker = { geometry ->
+                geometry != null && geometry.intrinsicWidth == geometry.presentationWidth &&
+                    (desired == null || kotlin.math.abs(geometry.presentationWidth - desired) <= 8)
+            },
+        ))
+
+    fun resizeLeftPane(left: JEditorUiComponent, right: JEditorUiComponent, desired: Int): Gantt716Geometry {
+        // Drag only the bounded visible gap of the legitimate split editors.
+        // A stale raster is never accepted as proof of a resized viewport.
+        repeat(4) {
+            val geometry = awaitGeometry(left)
+            val delta = desired - geometry.presentationWidth
+            if (kotlin.math.abs(delta) <= 8) return geometry
+            val before = viewport(left)
+            val peer = viewport(right)
+            val firstGapX = before.x + before.width
+            val lastGapX = peer.x - 1
+            check(lastGapX >= firstGapX && lastGapX - firstGapX <= 180) {
+                "Cannot locate bounded real split divider gap: left=$before right=$peer"
+            }
+            val gap = lastGapX - firstGapX
+            val candidates = listOf(1, 6, 12, 18, 24, gap / 2, gap - 2)
+                .map { firstGapX + it.coerceIn(0, gap) }.distinct()
+            val y = before.y + minOf(before.height, peer.height) / 2
+            var moved = false
+            for (x in candidates) {
+                robot.mouseMove(x, y)
+                robot.mousePress(InputEvent.BUTTON1_DOWN_MASK)
+                try {
+                    repeat(12) { step ->
+                        robot.mouseMove(x + delta * (step + 1) / 12, y)
+                        robot.delay(15)
+                    }
+                } finally {
+                    robot.mouseRelease(InputEvent.BUTTON1_DOWN_MASK)
+                }
+                robot.waitForIdle()
+                moved = runCatching {
+                    waitFor(
+                        message = "real editor divider changed viewport",
+                        timeout = 2.seconds,
+                        getter = { viewport(left) },
+                        checker = { it.width != before.width },
+                    )
+                }.isSuccess
+                if (moved) break
+            }
+            check(moved) { "No visible split-divider movement for target $desired; no resize proof" }
+        }
+        return awaitGeometry(left, desired)
+    }
+
+    fun capture(editor: JEditorUiComponent, desired: Int?, output: Path, prefix: String) {
+        val geometry = awaitGeometry(editor, desired)
+        robot.waitForIdle()
+        val bounds = viewport(editor)
+        check(geometry.visibleWidth == bounds.width && geometry.visibleHeight == bounds.height)
+        check(geometry.boundsY >= geometry.visibleY &&
+            geometry.boundsY + geometry.boundsHeight <= geometry.visibleY + geometry.visibleHeight) {
+            "Actual Gantt slot is not fully visible in screenshot viewport: $geometry"
+        }
+        check(geometry.displayedWidth in 1..bounds.width)
+        check(ImageIO.write(robot.createScreenCapture(bounds), "png", output.resolve("$prefix.png").toFile()))
+        Files.writeString(output.resolve("$prefix.geometry.txt"), geometry.raw)
+    }
+}
+
+private class Gantt716SplitDriver(private val driver: Driver) {
+    fun visibleEditorsForFile(fileName: String): List<JEditorUiComponent> {
+        val bridge = driver.utility(Gantt716SplitProjectionRemote::class)
+        return driver.ideFrame()
+            .xx("//div[@class='EditorComponentImpl']", JEditorUiComponent::class.java)
+            .list()
+            .filter { editor ->
+                editor.isEditable() &&
+                    driver.withContext(OnDispatcher.EDT) {
+                        editor.component.isShowing() &&
+                            bridge.fileName(editor.editor) == fileName &&
+                            bridge.isAttached(editor.editor)
+                    }
+            }
+            .sortedBy { editor ->
+                driver.withContext(OnDispatcher.EDT) { editor.component.getLocationOnScreen().x }
+            }
+    }
+
+    fun splitVertically(editor: JEditorUiComponent) {
+        editor.setFocus()
+        driver.invokeAction("SplitVertically", component = editor.component)
+    }
+
+    fun unsplit(editor: JEditorUiComponent) {
+        editor.setFocus()
+        driver.invokeAction("Unsplit", component = editor.component)
+    }
+
+    fun sameDocument(left: JEditorUiComponent, right: JEditorUiComponent): Boolean {
+        val bridge = driver.utility(Gantt716SplitProjectionRemote::class)
+        return driver.withContext(OnDispatcher.EDT) {
+            bridge.sameDocument(left.editor, right.editor)
+        }
+    }
+}
+
+@Remote(value = "com.algorist.markflow.editor.native.NativeProjectionE2EBridge", plugin = "com.algorist.markflow")
+private interface Gantt716SplitProjectionRemote {
+    fun fileName(editor: Editor): String?
+    fun isAttached(editor: Editor): Boolean
+    fun sameDocument(first: Editor, second: Editor): Boolean
 }
