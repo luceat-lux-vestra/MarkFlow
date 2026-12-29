@@ -41,11 +41,7 @@ internal object NativeMarkFlowProductionLifecycle {
         planner: (ProjectionSnapshot) -> NativeProjectionPlan,
     ): Boolean {
         ApplicationManager.getApplication().assertIsDispatchThread()
-        if (editor.isDisposed || editor.isViewer || controller(editor) != null) return false
-        val project = editor.project ?: return false
-        if (project.isDisposed) return false
-        val file = FileDocumentManager.getInstance().getFile(editor.document) ?: return false
-        if (!MarkFlowFileSupport.isMarkFlowTarget(file)) return false
+        if (!isAttachEligible(editor)) return false
 
         var hostResources: NativeHostResourcePresentationController? = null
         var derivedPresentation: NativeDerivedPresentationController? = null
@@ -79,21 +75,47 @@ internal object NativeMarkFlowProductionLifecycle {
             editor.putUserData(controllerKey, controller)
             true
         } catch (initialFailure: Throwable) {
-            val cleanup = runCatching { cleanupPartial(rawHtmlPresentation, derivedPresentation, hostResources) }.exceptionOrNull()
-            val failure = if (cleanup == null) initialFailure else combineNativePresentationFailures(initialFailure, cleanup)
-            if (failure is Error || failure.isNativePresentationControlFlow()) throw failure
-            // A failed terminal cleanup may leave an exact old fold or source
-            // lease even for an initially OFF editor. Do not claim a safe
-            // ownerless fallback; the FileEditor constructor releases this editor.
-            if (constructionCleanup.failed || cleanup != null || foldingLease?.sourceVisibilityRequired == true) {
-                throw failure
-            }
-            LOG.warn(
-                "MarkFlow native production presentation could not attach; exact source editor remains available",
-                failure,
+            handleAttachFailure(
+                initialFailure = initialFailure,
+                rawHtmlPresentation = rawHtmlPresentation,
+                derivedPresentation = derivedPresentation,
+                hostResources = hostResources,
+                constructionCleanup = constructionCleanup,
+                foldingLease = foldingLease,
             )
-            false
         }
+    }
+
+    private fun isAttachEligible(editor: Editor): Boolean {
+        if (editor.isDisposed || editor.isViewer || controller(editor) != null) return false
+        val project = editor.project ?: return false
+        if (project.isDisposed) return false
+        val file = FileDocumentManager.getInstance().getFile(editor.document) ?: return false
+        return MarkFlowFileSupport.isMarkFlowTarget(file)
+    }
+
+    private fun handleAttachFailure(
+        initialFailure: Throwable,
+        rawHtmlPresentation: NativeRawHtmlPresentationController?,
+        derivedPresentation: NativeDerivedPresentationController?,
+        hostResources: NativeHostResourcePresentationController?,
+        constructionCleanup: NativePresentationConstructionCleanupState,
+        foldingLease: OwnedScreenReaderFoldingLease?,
+    ): Boolean {
+        val cleanup = runCatching { cleanupPartial(rawHtmlPresentation, derivedPresentation, hostResources) }.exceptionOrNull()
+        val failure = if (cleanup == null) initialFailure else combineNativePresentationFailures(initialFailure, cleanup)
+        if (failure is Error || failure.isNativePresentationControlFlow()) throw failure
+        // A failed terminal cleanup may leave an exact old fold or source
+        // lease even for an initially OFF editor. Do not claim a safe
+        // ownerless fallback; the FileEditor constructor releases this editor.
+        if (constructionCleanup.failed || cleanup != null || foldingLease?.sourceVisibilityRequired == true) {
+            throw failure
+        }
+        LOG.warn(
+            "MarkFlow native production presentation could not attach; exact source editor remains available",
+            failure,
+        )
+        return false
     }
 
     /**

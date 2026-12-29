@@ -270,6 +270,95 @@ class NativeAccessibilityRecoveryTest : BasePlatformTestCase() {
         }
     }
 
+    private fun assertVerifiedRawSourceState(
+        fixture: Fixture,
+        lease: OwnedScreenReaderFoldingLease,
+    ) {
+        assertFalse(fixture.model.isFoldingEnabled)
+        assertTrue(lease.geometryVerified)
+        assertTrue(lease.sourceVisibilityRequired)
+        assertFalse(lease.restorationDeferred)
+        assertTrue(fixture.rawOffsetsVisible())
+        assertTrue(fixture.visualLinesDistinct())
+        assertTrue(fixture.caretGeometryExact())
+        assertTrue(fixture.accessibleTextExact())
+        assertTrue(fixture.foreignIdentityExact())
+        assertTrue(fixture.stableSourceAndCaret())
+    }
+
+    private fun assertIncompleteOnRollback(
+        fault: Fault,
+        failure: Throwable?,
+        first: Throwable,
+        second: Throwable,
+        cancellation: Throwable,
+        rawAttempts: Int,
+        writes: List<Boolean>,
+        fixture: Fixture,
+        lease: OwnedScreenReaderFoldingLease,
+        controller: NativePresentationController,
+        host: NativeHostResourcePresentationController,
+        initialNavigationIdentity: ProjectionSourceIdentity,
+    ) {
+        val expected = if (fault == Fault.PERSISTENT) first else cancellation
+        assertSame(expected, failure)
+        if (fault == Fault.PERSISTENT) assertTrue(first.suppressed.any { it === second })
+        assertEquals(if (fault == Fault.PERSISTENT) 2 else 1, rawAttempts)
+        assertEquals(listOf(false, true), writes)
+        assertTrue("both ordinary repairs failed, or critical failure required exact rollback",
+            fixture.model.isFoldingEnabled)
+        assertTrue(lease.geometryVerified)
+        assertFalse(lease.sourceVisibilityRequired)
+        assertTrue(lease.restorationDeferred)
+        assertNull("incomplete ON must not publish a rich or successful source plan", controller.currentPlan)
+        assertTrue("verified prior geometry may still conceal the foreign source",
+            fixture.model.isOffsetCollapsed(fixture.foreignInside))
+        assertFalse("incomplete mode must not claim actual exact accessible source", fixture.accessibleTextExact())
+        assertTrue(fixture.caretGeometryExact())
+        assertNull(host.evidenceSnapshot().planIdentity)
+        assertEquals("only previous exact link metadata is retained", initialNavigationIdentity,
+            host.evidenceSnapshot().navigationIdentity)
+        assertEquals(0, host.evidenceSnapshot().pendingImageLoads)
+        assertEquals(0, host.evidenceSnapshot().decodedImages)
+        assertEquals(0, host.evidenceSnapshot().ownedImageFolds)
+        assertEquals(0, host.evidenceSnapshot().ownedImageInlays)
+    }
+
+    private fun assertDeferredOffRecovery(
+        fault: Fault,
+        failReplacement: Boolean,
+        plannerFailure: Throwable,
+        writes: List<Boolean>,
+        fixture: Fixture,
+        lease: OwnedScreenReaderFoldingLease,
+        controller: NativePresentationController,
+        host: NativeHostResourcePresentationController,
+        actualNavigation: List<String>,
+        click: (Boolean) -> MouseEvent,
+        armPlannerFailure: (Boolean) -> Unit,
+    ) {
+        if (failReplacement) {
+            armPlannerFailure(true)
+            assertSame(plannerFailure, runCatching {
+                controller.refreshDeferredAccessibility()
+            }.exceptionOrNull())
+            assertEquals(listOf(false, true, false), writes)
+            assertVerifiedRawSourceState(fixture, lease)
+            assertNull(controller.currentPlan)
+            assertNull(host.evidenceSnapshot().navigationIdentity)
+            assertFalse(click(true).isConsumed)
+            assertEquals(2, actualNavigation.size)
+            armPlannerFailure(false)
+        }
+        assertEquals(ProjectionApplyResult.APPLIED, controller.refreshDeferredAccessibility())
+        assertEquals(listOf(false, true, false), writes)
+        assertVerifiedRawSourceState(fixture, lease)
+        assertNotNull(controller.currentPlan)
+        assertTrue(click(true).isConsumed)
+        assertEquals(3, actualNavigation.size)
+        check(fault != Fault.TRANSIENT)
+    }
+
     private fun verifyOwnedTransition(fault: Fault, failReplacement: Boolean = false) {
         val fixture = fixture()
         val editor = fixture.editor
@@ -313,18 +402,6 @@ class NativeAccessibilityRecoveryTest : BasePlatformTestCase() {
             host.handleExplicitNavigation(event)
             return event
         }
-        fun assertVerifiedRawSource() {
-            assertFalse(fixture.model.isFoldingEnabled)
-            assertTrue(lease.geometryVerified)
-            assertTrue(lease.sourceVisibilityRequired)
-            assertFalse(lease.restorationDeferred)
-            assertTrue(fixture.rawOffsetsVisible())
-            assertTrue(fixture.visualLinesDistinct())
-            assertTrue(fixture.caretGeometryExact())
-            assertTrue(fixture.accessibleTextExact())
-            assertTrue(fixture.foreignIdentityExact())
-            assertTrue(fixture.stableSourceAndCaret())
-        }
 
         try {
             val controller = NativePresentationController(
@@ -357,38 +434,17 @@ class NativeAccessibilityRecoveryTest : BasePlatformTestCase() {
             assertTrue(ScreenReader.isActive())
             assertTrue(fixture.foreignIdentityExact())
             assertTrue(fixture.stableSourceAndCaret())
-            when (fault) {
-                Fault.TRANSIENT -> {
-                    assertNull("transient real disabled geometry must repair once", failure)
-                    assertEquals(2, rawAttempts)
-                    assertEquals(listOf(false), writes)
-                    assertVerifiedRawSource()
-                    assertNotNull(controller.currentPlan)
-                }
-                Fault.PERSISTENT, Fault.CONTROL_FLOW -> {
-                    val expected = if (fault == Fault.PERSISTENT) first else cancellation
-                    assertSame(expected, failure)
-                    if (fault == Fault.PERSISTENT) assertTrue(first.suppressed.any { it === second })
-                    assertEquals(if (fault == Fault.PERSISTENT) 2 else 1, rawAttempts)
-                    assertEquals(listOf(false, true), writes)
-                    assertTrue("both ordinary repairs failed, or critical failure required exact rollback",
-                        fixture.model.isFoldingEnabled)
-                    assertTrue(lease.geometryVerified)
-                    assertFalse(lease.sourceVisibilityRequired)
-                    assertTrue(lease.restorationDeferred)
-                    assertNull("incomplete ON must not publish a rich or successful source plan", controller.currentPlan)
-                    assertTrue("verified prior geometry may still conceal the foreign source",
-                        fixture.model.isOffsetCollapsed(fixture.foreignInside))
-                    assertFalse("incomplete mode must not claim actual exact accessible source", fixture.accessibleTextExact())
-                    assertTrue(fixture.caretGeometryExact())
-                    assertNull(host.evidenceSnapshot().planIdentity)
-                    assertEquals("only previous exact link metadata is retained", initialNavigationIdentity,
-                        host.evidenceSnapshot().navigationIdentity)
-                    assertEquals(0, host.evidenceSnapshot().pendingImageLoads)
-                    assertEquals(0, host.evidenceSnapshot().decodedImages)
-                    assertEquals(0, host.evidenceSnapshot().ownedImageFolds)
-                    assertEquals(0, host.evidenceSnapshot().ownedImageInlays)
-                }
+            if (fault == Fault.TRANSIENT) {
+                assertNull("transient real disabled geometry must repair once", failure)
+                assertEquals(2, rawAttempts)
+                assertEquals(listOf(false), writes)
+                assertVerifiedRawSourceState(fixture, lease)
+                assertNotNull(controller.currentPlan)
+            } else {
+                assertIncompleteOnRollback(
+                    fault, failure, first, second, cancellation, rawAttempts, writes,
+                    fixture, lease, controller, host, initialNavigationIdentity,
+                )
             }
             // Explicit user gesture remains independent of owned image/geometry
             // recovery, including verified prior rollback of incomplete ON.
@@ -402,25 +458,10 @@ class NativeAccessibilityRecoveryTest : BasePlatformTestCase() {
                 UIUtil.dispatchAllInvocationEvents()
                 assertEquals("no self-scheduled geometry retry", failedAttempts, rawAttempts)
                 faultArmed = false
-                if (failReplacement) {
-                    failPlanner = true
-                    assertSame(plannerFailure, runCatching {
-                        controller.refreshDeferredAccessibility()
-                    }.exceptionOrNull())
-                    assertEquals(listOf(false, true, false), writes)
-                    assertVerifiedRawSource()
-                    assertNull(controller.currentPlan)
-                    assertNull(host.evidenceSnapshot().navigationIdentity)
-                    assertFalse(click(modified = true).isConsumed)
-                    assertEquals(2, actualNavigation.size)
-                    failPlanner = false
-                }
-                assertEquals(ProjectionApplyResult.APPLIED, controller.refreshDeferredAccessibility())
-                assertEquals(listOf(false, true, false), writes)
-                assertVerifiedRawSource()
-                assertNotNull(controller.currentPlan)
-                assertTrue(click(modified = true).isConsumed)
-                assertEquals(3, actualNavigation.size)
+                assertDeferredOffRecovery(
+                    fault, failReplacement, plannerFailure, writes, fixture, lease,
+                    controller, host, actualNavigation, ::click,
+                ) { failPlanner = it }
             }
 
             faultArmed = false
