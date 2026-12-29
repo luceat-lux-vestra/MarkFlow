@@ -9,6 +9,7 @@ import com.intellij.openapi.editor.markup.HighlighterLayer
 import com.intellij.openapi.editor.markup.HighlighterTargetArea
 import com.intellij.openapi.editor.markup.RangeHighlighter
 import com.intellij.openapi.editor.markup.TextAttributes
+import com.intellij.openapi.util.Disposer
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import java.awt.Color
 import java.awt.Font
@@ -57,8 +58,10 @@ class NativeComposedInlinePresentationTest : BasePlatformTestCase() {
                 HighlighterTargetArea.EXACT_RANGE,
             )
         val controller = NativePresentationController(editor = editor, richPresentationEnabled = { true })
+        val listenerTreeWitness = Disposer.newCheckedDisposable()
         val observedOverlays = mutableSetOf<RangeHighlighter>()
         try {
+            Disposer.register(controller, listenerTreeWitness)
             val plan = requireNotNull(controller.currentPlan)
             assertInactiveStyles(editor, source, observedOverlays)
             val expectedLink = assertLinkAuthority(editor, source, plan)
@@ -72,7 +75,8 @@ class NativeComposedInlinePresentationTest : BasePlatformTestCase() {
             assertEquals(source, document.text)
             assertEquals(stamp, document.modificationStamp)
         } finally {
-            controller.dispose()
+            controller.disposeAndRetireTree()
+            assertTrue("disposal must retire registered listener children", listenerTreeWitness.isDisposed)
             assertTrue("disposal must not retire foreign markup", foreign.isValid)
             assertTrue("disposal must retire all observed composed presentation handles", observedOverlays.none { it.isValid })
             if (foreign.isValid) editor.markupModel.removeHighlighter(foreign)
@@ -103,7 +107,9 @@ class NativeComposedInlinePresentationTest : BasePlatformTestCase() {
         val preexisting = editor.foldingModel.allFoldRegions.toList()
         val installedHandles = mutableListOf<FoldRegion>()
         val controller = NativePresentationController(editor = editor, richPresentationEnabled = { true })
+        val listenerTreeWitness = Disposer.newCheckedDisposable()
         try {
+            Disposer.register(controller, listenerTreeWitness)
             val plan = requireNotNull(controller.currentPlan)
             val start = source.indexOf(LINKED_TOKEN)
             val end = start + LINKED_TOKEN.length
@@ -140,7 +146,8 @@ class NativeComposedInlinePresentationTest : BasePlatformTestCase() {
             assertEquals(source, document.text)
             assertEquals(stamp, document.modificationStamp)
         } finally {
-            controller.dispose()
+            controller.disposeAndRetireTree()
+            assertTrue("disposal must retire registered listener children", listenerTreeWitness.isDisposed)
             assertTrue("disposal must retire all observed MarkFlow-owned syntax handles", installedHandles.none { it.isValid })
             assertTrue("foreign URL fold must survive MarkFlow disposal", foreign.isValid && !foreign.isExpanded)
             assertSame(foreign, editor.foldingModel.getFoldRegion(foreignStart, foreignEnd))
