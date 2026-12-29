@@ -319,12 +319,17 @@ internal object NativeImageImportService {
 
         val created = mutableListOf<CreatedAsset>()
         var createdAssetsDirectory: VirtualFile? = null
-        var copyCompleted = false
-        var handledFailure: NativeImageImportResult.Failure? = null
-        try {
+        var earlyFailure: NativeImageImportResult.Failure? = null
+        val copyAttempt = runCatching {
             ApplicationManager.getApplication().runWriteAction {
-                if (hasGuardedRange(document, insertionStart, insertionEnd)) throw GuardedImportTargetException()
-                if (dropTarget?.matches() == false) throw DropTargetChangedException()
+                if (hasGuardedRange(document, insertionStart, insertionEnd)) {
+                    earlyFailure = failure(NativeImageImportFailureCode.READ_ONLY, "The image insertion range became read-only.")
+                    return@runWriteAction
+                }
+                if (dropTarget?.matches() == false) {
+                    earlyFailure = staleDropFailure()
+                    return@runWriteAction
+                }
                 if (clipboardTarget != null &&
                     (!clipboardTarget.matches(editor) || CommandProcessor.getInstance().currentCommand != null)
                 ) {
@@ -382,44 +387,11 @@ internal object NativeImageImportService {
                     }
                 }
             }
-            copyCompleted = true
-        } catch (cancelled: ProcessCanceledException) {
-            val rollback = rollbackCreated(created, createdAssetsDirectory, hooks)
-            if (rollback.isNotEmpty()) {
-                cancelled.addSuppressed(
-                    IllegalStateException(
-                        "Image import cancellation cleanup left orphaned relative paths: ${rollback.joinToString(", ")}",
-                    ),
-                )
-            }
-            copyCompleted = true
-            throw cancelled
-        } catch (_: GuardedImportTargetException) {
-            handledFailure = rollbackAssetCopyFailure(
-                created,
-                createdAssetsDirectory,
-                hooks,
-                failure(NativeImageImportFailureCode.READ_ONLY, "The image insertion range became read-only."),
-            )
-        } catch (_: DropTargetChangedException) {
-            handledFailure = rollbackAssetCopyFailure(
-                created,
-                createdAssetsDirectory,
-                hooks,
-                staleDropFailure(),
-            )
-        } catch (_: IOException) {
-            handledFailure = rollbackAssetCopyFailure(created, createdAssetsDirectory, hooks, copyFailedResult())
-        } catch (_: SecurityException) {
-            handledFailure = rollbackAssetCopyFailure(created, createdAssetsDirectory, hooks, copyFailedResult())
-        } catch (_: InvalidVirtualFileAccessException) {
-            handledFailure = rollbackAssetCopyFailure(created, createdAssetsDirectory, hooks, copyFailedResult())
-        } finally {
-            if (!copyCompleted && handledFailure == null) {
-                rollbackCreated(created, createdAssetsDirectory, hooks)
-            }
         }
-        if (handledFailure != null) return handledFailure
+        earlyFailure?.let { return it }
+        copyAttempt.exceptionOrNull()?.let { cause ->
+            return handleAssetCopyThrowable(cause, created, createdAssetsDirectory, hooks)
+        }
 
         // Revalidate exact final targets from VFS-visible bytes before source edit. Linked-in-place
         // assets continue through #147's full real-path containment resolver.
@@ -758,7 +730,6 @@ internal object NativeImageImportService {
         if (start == end) document.getOffsetGuard(start) != null else document.getRangeGuard(start, end) != null
 
     private class GuardedImportTargetException : RuntimeException("The image insertion range is read-only.")
-    private class DropTargetChangedException : RuntimeException("The image drop target changed.")
 
     private fun staleDropFailure(): NativeImageImportResult.Failure = failure(
         NativeImageImportFailureCode.SOURCE_CHANGED,
@@ -770,21 +741,45 @@ internal object NativeImageImportService {
         "The image file could not be copied into the document assets directory.",
     )
 
-    private fun rollbackAssetCopyFailure(
+    private fun handleAssetCopyThrowable(
+        cause: Throwable,
         created: List<CreatedAsset>,
         createdAssetsDirectory: VirtualFile?,
         hooks: NativeImageImportTestHooks,
-        expectedFailure: NativeImageImportResult.Failure,
     ): NativeImageImportResult.Failure {
         val rollback = rollbackCreated(created, createdAssetsDirectory, hooks)
-        return if (rollback.isEmpty()) {
-            expectedFailure
-        } else {
-            NativeImageImportResult.Failure(
-                NativeImageImportFailureCode.ROLLBACK_FAILED,
-                "Image import failed and one or more newly-created assets could not be removed.",
-                rollback,
-            )
+        return when (cause) {
+            is ProcessCanceledException -> {
+                if (rollback.isNotEmpty()) {
+                    cause.addSuppressed(
+                        IllegalStateException(
+                            "Image import cancellation cleanup left orphaned relative paths: ${rollback.joinToString(", ")}",
+                        ),
+                    )
+                }
+                throw cause
+            }
+            is IOException, is SecurityException, is InvalidVirtualFileAccessException -> {
+                if (rollback.isEmpty()) {
+                    copyFailedResult()
+                } else {
+                    NativeImageImportResult.Failure(
+                        NativeImageImportFailureCode.ROLLBACK_FAILED,
+                        "Image import failed and one or more newly-created assets could not be removed.",
+                        rollback,
+                    )
+                }
+            }
+            else -> {
+                if (rollback.isNotEmpty()) {
+                    cause.addSuppressed(
+                        IllegalStateException(
+                            "Image import failure cleanup left orphaned relative paths: ${rollback.joinToString(", ")}",
+                        ),
+                    )
+                }
+                throw cause
+            }
         }
     }
 
