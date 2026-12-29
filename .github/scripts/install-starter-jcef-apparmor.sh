@@ -5,21 +5,25 @@ set -euo pipefail
 
 profile_list_contains_exact() {
   local expected="$1"
-  local line suffix mode
+  local line suffix mode found=0
+  # Drain the reader even after matching. With pipefail, returning early can
+  # turn a valid inventory into a failure by giving its producer SIGPIPE.
   while IFS= read -r line || [[ -n "$line" ]]; do
-    if [[ "$line" == "$expected" ]]; then
-      return 0
+    if (( found )); then
+      continue
     fi
-    if [[ "$line" == "$expected ("* && "$line" == *")" ]]; then
+    if [[ "$line" == "$expected" ]]; then
+      found=1
+    elif [[ "$line" == "$expected ("* && "$line" == *")" ]]; then
       suffix="${line#"$expected ("}"
       mode="${suffix%)}"
       if [[ -n "$mode" && "$mode" != *'('* && "$mode" != *')'* &&
             "$line" == "$expected ($mode)" ]]; then
-        return 0
+        found=1
       fi
     fi
   done
-  return 1
+  (( found ))
 }
 
 profile_body() {
@@ -104,12 +108,46 @@ if [[ "${1:-}" == --self-test ]]; then
   [[ "$content" == *"$sample"* ]]
   printf '%s\n' "$sample" | profile_list_contains_exact "$sample"
   printf '%s\n' "$sample (unconfined)" | profile_list_contains_exact "$sample"
-  ! printf '%s\n' "$sample-extra (unconfined)" | profile_list_contains_exact "$sample"
-  ! printf '%s\n' "$sample ()" | profile_list_contains_exact "$sample"
-  ! printf '%s\n' "$sample (unconfined) trailing" | profile_list_contains_exact "$sample"
-  ! printf '%s\n' "$sample (unconfined)(shadow)" | profile_list_contains_exact "$sample"
-  ! profile_body 'relative/bin/idea' >/dev/null 2>&1
-  ! profile_body '/workspace/**/bin/idea' >/dev/null 2>&1
+  printf '%s\n' "$sample-extra (unconfined)" | profile_list_contains_exact "$sample" && exit 1
+  printf '%s\n' "$sample ()" | profile_list_contains_exact "$sample" && exit 1
+  printf '%s\n' "$sample (unconfined) trailing" | profile_list_contains_exact "$sample" && exit 1
+  printf '%s\n' "$sample (unconfined)(shadow)" | profile_list_contains_exact "$sample" && exit 1
+  # A real kernel inventory may exceed the pipe buffer. Matching must consume
+  # the inventory completely, without making a successful reader hit SIGPIPE.
+  # A producer error must still fail closed even when an exact line was seen.
+  emit_inventory_fixture() {
+    local first="$1" last="$2" reader_status="$3" i
+    printf '%s\n' "$first"
+    for (( i = 0; i < 16384; i++ )); do
+      printf '%s\n' '/unrelated/profile (enforce)'
+    done
+    printf '%s\n' "$last"
+    return "$reader_status"
+  }
+  emit_inventory_fixture "$sample (unconfined)" '/other (enforce)' 0 |
+    profile_list_contains_exact "$sample"
+  emit_inventory_fixture '/other (enforce)' "$sample (unconfined)" 0 |
+    profile_list_contains_exact "$sample"
+
+  if emit_inventory_fixture "$sample-extra (unconfined)" "$sample ()" 0 |
+      profile_list_contains_exact "$sample"; then
+    echo 'JCEF profile test: accepted an inventory without an exact match' >&2
+    exit 1
+  else
+    inventory_status=("${PIPESTATUS[@]}")
+    [[ "${inventory_status[0]}" == 0 && "${inventory_status[1]}" == 1 ]]
+  fi
+  if emit_inventory_fixture "$sample (unconfined)" '/other (enforce)' 42 |
+      profile_list_contains_exact "$sample"; then
+    echo 'JCEF profile test: accepted an incomplete inventory reader' >&2
+    exit 1
+  else
+    inventory_status=("${PIPESTATUS[@]}")
+    [[ "${inventory_status[0]}" == 42 && "${inventory_status[1]}" == 0 ]]
+  fi
+
+  profile_body 'relative/bin/idea' >/dev/null 2>&1 && exit 1
+  profile_body '/workspace/**/bin/idea' >/dev/null 2>&1 && exit 1
 
   metadata="$(mktemp)"
   trap 'rm -f "$metadata"' EXIT
