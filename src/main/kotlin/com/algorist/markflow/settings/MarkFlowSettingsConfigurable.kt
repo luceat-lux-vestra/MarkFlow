@@ -4,9 +4,8 @@ import com.intellij.application.options.EditorFontsConstants
 import com.intellij.openapi.options.Configurable
 import com.intellij.openapi.ui.ComboBox
 import com.intellij.openapi.diagnostic.Logger
+import com.intellij.openapi.util.text.StringUtil
 import com.intellij.util.ui.JBUI
-import java.awt.Component
-import java.awt.GraphicsEnvironment
 import java.awt.GridBagConstraints
 import java.awt.GridBagLayout
 import java.awt.Font
@@ -17,8 +16,6 @@ import javax.swing.JPanel
 import javax.swing.JSeparator
 import javax.swing.JSpinner
 import javax.swing.SpinnerNumberModel
-import javax.swing.JList
-import javax.swing.DefaultListCellRenderer
 import com.algorist.markflow.MyBundle
 import com.algorist.markflow.MarkFlowDiagnostics
 import com.algorist.markflow.settings.state.KatexDisplayDensity
@@ -35,7 +32,6 @@ class MarkFlowSettingsConfigurable : Configurable {
     private lateinit var themeSourceCombo: ComboBox<ThemeSource>
     private lateinit var mermaidErrorDisplayCombo: ComboBox<MermaidErrorDisplay>
     private lateinit var katexDensityCombo: ComboBox<KatexDisplayDensity>
-    private lateinit var fontFamilyCombo: ComboBox<FontFamilyOption>
     private lateinit var baseFontSizeSpinner: JSpinner
 
     override fun getDisplayName(): String = MyBundle.message("settings.markflow.displayName")
@@ -50,12 +46,6 @@ class MarkFlowSettingsConfigurable : Configurable {
         themeSourceCombo = enumCombo(ThemeSource.entries.toTypedArray())
         mermaidErrorDisplayCombo = enumCombo(MermaidErrorDisplay.entries.toTypedArray())
         katexDensityCombo = enumCombo(KatexDisplayDensity.entries.toTypedArray())
-        fontFamilyCombo = fontCombo(
-            FontFamilyOptions.build(
-                GraphicsEnvironment.getLocalGraphicsEnvironment().availableFontFamilyNames.toList(),
-                MarkFlowIdeThemeService.getInstance().getSnapshot().fonts["codeFont"].orEmpty()
-            )
-        )
         baseFontSizeSpinner = JSpinner(
             SpinnerNumberModel(DEFAULT_BASE_FONT_SIZE_PX, BASE_FONT_SIZE_MIN, BASE_FONT_SIZE_MAX, 1)
         )
@@ -64,9 +54,22 @@ class MarkFlowSettingsConfigurable : Configurable {
         root.border = JBUI.Borders.empty(PANEL_PADDING)
         var row = 0
 
-        row = addSection(root, row, MyBundle.message("settings.markflow.section.appearance"))
-        row = addRow(root, row, MyBundle.message("settings.markflow.themeSource"), themeSourceCombo)
-        row = addRow(root, row, MyBundle.message("settings.markflow.fontFamily"), fontFamilyCombo)
+        row = addSection(root, row, MyBundle.message("settings.markflow.section.editor"))
+        row = addNote(root, row, MyBundle.message("settings.markflow.editor.note"))
+
+        row = addSection(root, row, MyBundle.message("settings.markflow.section.mermaid"))
+        row = addRow(
+            root,
+            row,
+            MyBundle.message("settings.markflow.themeSource"),
+            themeSourceCombo,
+            MyBundle.message("settings.markflow.themeSource.tooltip")
+        )
+        row = addRow(root, row, MyBundle.message("settings.markflow.mermaid.sizeMode"), mermaidSizeModeCombo)
+        row = addRow(root, row, MyBundle.message("settings.markflow.mermaid.zoomPercent"), mermaidZoomSpinner)
+        row = addRow(root, row, MyBundle.message("settings.markflow.mermaid.errorDisplay"), mermaidErrorDisplayCombo)
+
+        row = addSection(root, row, MyBundle.message("settings.markflow.section.katex"))
         row = addRow(
             root,
             row,
@@ -74,13 +77,6 @@ class MarkFlowSettingsConfigurable : Configurable {
             baseFontSizeSpinner,
             baseFontSizeTooltip()
         )
-
-        row = addSection(root, row, MyBundle.message("settings.markflow.section.mermaid"))
-        row = addRow(root, row, MyBundle.message("settings.markflow.mermaid.sizeMode"), mermaidSizeModeCombo)
-        row = addRow(root, row, MyBundle.message("settings.markflow.mermaid.zoomPercent"), mermaidZoomSpinner)
-        row = addRow(root, row, MyBundle.message("settings.markflow.mermaid.errorDisplay"), mermaidErrorDisplayCombo)
-
-        row = addSection(root, row, MyBundle.message("settings.markflow.section.katex"))
         row = addRow(root, row, MyBundle.message("settings.markflow.katex.displayDensity"), katexDensityCombo)
 
         val spacer = GridBagConstraints().apply {
@@ -102,7 +98,6 @@ class MarkFlowSettingsConfigurable : Configurable {
         return state.mermaidSizeMode != selectedName(mermaidSizeModeCombo)
             || state.mermaidZoomPercent != spinnerInt(mermaidZoomSpinner)
             || state.themeSource != selectedName(themeSourceCombo)
-            || state.fontFamily != selectedValue(fontFamilyCombo)
             || state.baseFontSizePx != spinnerInt(baseFontSizeSpinner)
             || state.mermaidErrorDisplay != selectedName(mermaidErrorDisplayCombo)
             || state.katexDisplayDensity != selectedName(katexDensityCombo)
@@ -110,13 +105,12 @@ class MarkFlowSettingsConfigurable : Configurable {
 
     override fun apply() {
         val service = MarkFlowSettingsService.getInstance()
-        // Copy the existing state and override only the fields shown here. Starting from the live
-        // state guarantees no field (including typography) is silently reset to a constructor default.
+        // Copy the existing state and override only the active fields shown here. Starting from
+        // the live state preserves any legacy persisted fields (including fontFamily) intact.
         val updated = service.state.copy(
             mermaidSizeMode = selectedName(mermaidSizeModeCombo),
             mermaidZoomPercent = spinnerInt(mermaidZoomSpinner),
             themeSource = selectedName(themeSourceCombo),
-            fontFamily = selectedValue(fontFamilyCombo),
             baseFontSizePx = spinnerInt(baseFontSizeSpinner),
             mermaidErrorDisplay = selectedName(mermaidErrorDisplayCombo),
             katexDisplayDensity = selectedName(katexDensityCombo)
@@ -124,7 +118,7 @@ class MarkFlowSettingsConfigurable : Configurable {
         if (MarkFlowDiagnostics.enabled) {
             LOG.warn(
                 "MARKFLOW_SETTINGS_UI apply themeSource=${updated.themeSource}, " +
-                    "fontFamily=${updated.fontFamily}, baseFontSizePx=${updated.baseFontSizePx}"
+                    "baseFontSizePx=${updated.baseFontSizePx}"
             )
         }
         service.updateFromUi(updated)
@@ -135,7 +129,6 @@ class MarkFlowSettingsConfigurable : Configurable {
         setSelectedByName(mermaidSizeModeCombo, state.mermaidSizeMode, MermaidSizeMode.FIT_TO_VIEWPORT)
         mermaidZoomSpinner.value = state.mermaidZoomPercent.coerceIn(ZOOM_MIN, ZOOM_MAX)
         setSelectedByName(themeSourceCombo, state.themeSource, ThemeSource.LIGHT)
-        fontFamilyCombo.selectedItem = resolveFontFamily(state.fontFamily)
         baseFontSizeSpinner.value = state.baseFontSizePx.coerceIn(BASE_FONT_SIZE_MIN, BASE_FONT_SIZE_MAX)
         setSelectedByName(mermaidErrorDisplayCombo, state.mermaidErrorDisplay, MermaidErrorDisplay.INLINE_ERROR_BOX)
         setSelectedByName(katexDensityCombo, state.katexDisplayDensity, KatexDisplayDensity.COMFORTABLE)
@@ -143,30 +136,6 @@ class MarkFlowSettingsConfigurable : Configurable {
 
     override fun disposeUIResources() {
         panel = null
-    }
-
-    private fun fontCombo(options: List<FontFamilyOption>): ComboBox<FontFamilyOption> {
-        return ComboBox(options.toTypedArray()).apply {
-            renderer = object : DefaultListCellRenderer() {
-                override fun getListCellRendererComponent(
-                    list: JList<out Any>?,
-                    value: Any?,
-                    index: Int,
-                    isSelected: Boolean,
-                    hasFocus: Boolean
-                ): Component {
-                    super.getListCellRendererComponent(list, value, index, isSelected, hasFocus)
-                    if (value is FontFamilyOption) text = value.displayName
-                    return this
-                }
-            }
-        }
-    }
-
-    /** Resolves a persisted family name against the dropdown's current options, defaulting when absent. */
-    private fun resolveFontFamily(persisted: String): FontFamilyOption {
-        val items = (0 until fontFamilyCombo.itemCount).map { fontFamilyCombo.getItemAt(it) }
-        return FontFamilyOptions.resolve(items, persisted)
     }
 
     private fun addSection(root: JPanel, row: Int, title: String): Int {
@@ -202,11 +171,30 @@ class MarkFlowSettingsConfigurable : Configurable {
         return row + 1
     }
 
+    private fun addNote(root: JPanel, row: Int, text: String): Int {
+        val note = JLabel("<html><div style='width: ${NOTE_MAX_WIDTH_PX}px'>${StringUtil.escapeXmlEntities(text)}</div></html>").apply {
+            foreground = JBUI.CurrentTheme.ContextHelp.FOREGROUND
+            font = JBUI.Fonts.smallFont()
+        }
+        val constraints = GridBagConstraints().apply {
+            gridx = 0
+            gridy = row
+            gridwidth = 2
+            weightx = 1.0
+            fill = GridBagConstraints.HORIZONTAL
+            insets = JBUI.insets(ROW_VERTICAL_PADDING, ROW_LEFT_INDENT, ROW_VERTICAL_PADDING, 0)
+        }
+        root.add(note, constraints)
+        return row + 1
+    }
+
     private fun addRow(root: JPanel, row: Int, labelText: String, input: JComponent, tooltip: String? = null): Int {
         val label = JLabel(labelText)
+        label.labelFor = input
         if (!tooltip.isNullOrBlank()) {
             label.toolTipText = tooltip
             input.toolTipText = tooltip
+            input.accessibleContext.accessibleDescription = tooltip
         }
         val labelConstraints = GridBagConstraints().apply {
             gridx = 0
@@ -256,10 +244,6 @@ class MarkFlowSettingsConfigurable : Configurable {
         return (comboBox.selectedItem as? Enum<*>)?.name.orEmpty()
     }
 
-    private fun selectedValue(comboBox: ComboBox<FontFamilyOption>): String {
-        return (comboBox.selectedItem as? FontFamilyOption)?.value.orEmpty()
-    }
-
     private fun baseFontSizeTooltip(): String {
         return MyBundle.message("settings.markflow.baseFontSize.tooltip") +
             " (${EditorFontsConstants.getMinEditorFontSize()}–${EditorFontsConstants.getMaxEditorFontSize()})"
@@ -287,6 +271,7 @@ class MarkFlowSettingsConfigurable : Configurable {
         private const val ROW_LEFT_INDENT = 14
         private const val INPUT_LEFT_INDENT = 8
         private const val LABEL_RIGHT_GAP = 12
+        private const val NOTE_MAX_WIDTH_PX = 420
 
         private const val DEFAULT_ZOOM_PERCENT = 100
         private const val ZOOM_MIN = 50

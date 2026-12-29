@@ -33,12 +33,15 @@ data class MarkFlowSettingsState(
 ) {
     companion object {
         /**
-         * Default body font. An empty string means the active IDE editor font. The persisted value
-         * is a single installed font family name (e.g. "Inter"), never a CSS font stack.
+         * Legacy persisted font-family field retained for `markflow.xml` and runtime payload
+         * compatibility. Ordinary Markdown body text, code blocks, and tables follow the active
+         * IntelliJ editor font (headings scale from the editor font size using the IDE UI label
+         * font, and raw HTML previews use the Swing UI text-area font); this field is not
+         * exposed in the settings UI or consumed by native or derived renderers.
          */
         const val DEFAULT_FONT_FAMILY = ""
 
-        /** Default MarkFlow base font size in px. */
+        /** Default KaTeX math font size in px. */
         const val DEFAULT_BASE_FONT_SIZE_PX = 16
     }
 }
