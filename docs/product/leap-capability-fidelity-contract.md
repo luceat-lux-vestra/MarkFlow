@@ -194,11 +194,12 @@ presentation state while observing the same authoritative IntelliJ `Document`.
 
 The following are product/user settings in the maintained renderer contract:
 
-- theme source and IDE palette integration;
-- font family and base size;
-- preview/source-reveal presentation behavior where exposed;
+- native editor typography and color palette authority (ordinary Markdown body text, headings, code blocks, tables, raw HTML previews, and KaTeX text color follow IntelliJ Editor Font and Color Scheme settings);
+- Mermaid diagram theme (`IDE_SYNC` palette integration or explicit `LIGHT`/`DARK` override for Mermaid diagrams and cards only);
 - Mermaid size/zoom/error-display behavior;
-- KaTeX display density;
+- KaTeX math font size (px) and display density;
+- preview/source-reveal presentation behavior where exposed;
+- legacy persisted `fontFamily` values remain tolerated/preserved for `markflow.xml` compatibility without exposing an unconsumed body-font override;
 - renderer security policy remains fail-closed; Mermaid is fixed at `securityLevel: strict`. Exposing or relaxing a security-sensitive policy requires a new explicit product/security decision.
 
 Browser/renderer pool size, prewarm, cache, idle eviction, retry, debounce,

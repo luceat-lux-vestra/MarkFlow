@@ -7,6 +7,7 @@ import com.algorist.markflow.renderer.DerivedRendererRuntimeResult
 import com.algorist.markflow.settings.state.MarkFlowRuntimeSettings
 import com.algorist.markflow.trust.NativeLocalImageArtifact
 import com.algorist.markflow.trust.NativeLocalImageResult
+import com.google.gson.JsonParser
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.editor.ex.EditorEx
 import com.intellij.openapi.editor.markup.TextAttributes
@@ -838,6 +839,54 @@ class NativeDerivedPresentationControllerTest : BasePlatformTestCase() {
         assertEquals(3, evidence.ownedFolds)
         assertEquals(0, evidence.collapsedFolds)
         assertEquals(sourceBefore, myFixture.editor.document.text)
+        Disposer.dispose(controller)
+    }
+
+    fun testKatexRequestPropagatesBaseFontSizeAndKeepsIdeForegroundIndependentOfMermaidTheme() {
+        myFixture.configureByText("katex-settings-scope.md", representativeSource())
+        myFixture.editor.caretModel.moveToOffset(myFixture.editor.document.text.indexOf("Plain body") + 2)
+        val runtime = DeferredRuntime()
+        var currentBaseFontSizePx = 16
+        var currentThemeSource = "LIGHT"
+        var currentForeground = "#112233"
+        val controller = NativeDerivedPresentationController(
+            editor = myFixture.editor,
+            runtime = runtime,
+            settingsProvider = {
+                runtimeSettings(
+                    themeSource = currentThemeSource,
+                    baseFontSizePx = currentBaseFontSizePx,
+                    ideColorScheme = mapOf("foreground" to currentForeground),
+                )
+            },
+            richPresentationEnabled = { true },
+        )
+
+        controller.applyPlan(plan(configGeneration = 1L))
+        val firstKatex = runtime.rendered
+            .filter { it.request.kind.wireName == "katex" }
+        assertEquals(2, firstKatex.size)
+        firstKatex.forEach { rendered ->
+            val config = JsonParser.parseString(rendered.request.configJson).asJsonObject
+            assertEquals(16, config.get("baseFontSizePx").asInt)
+            assertEquals("#112233", config.get("foreground").asString)
+        }
+
+        currentBaseFontSizePx = 22
+        currentThemeSource = "DARK"
+        currentForeground = "#abcdef"
+        controller.applyPlan(plan(configGeneration = 2L))
+
+        val secondKatex = runtime.rendered
+            .drop(3)
+            .filter { it.request.kind.wireName == "katex" }
+        assertEquals(2, secondKatex.size)
+        secondKatex.forEach { rendered ->
+            val config = JsonParser.parseString(rendered.request.configJson).asJsonObject
+            assertEquals(22, config.get("baseFontSizePx").asInt)
+            assertEquals("#abcdef", config.get("foreground").asString)
+            assertFalse(config.has("themeSource"))
+        }
         Disposer.dispose(controller)
     }
 
@@ -1682,16 +1731,19 @@ class NativeDerivedPresentationControllerTest : BasePlatformTestCase() {
     private fun runtimeSettings(
         mermaidErrorDisplay: String = "INLINE_ERROR_BOX",
         mermaidSizeMode: String = "FIT_TO_VIEWPORT",
+        themeSource: String = "LIGHT",
+        baseFontSizePx: Int = 16,
+        ideColorScheme: Map<String, String> = mapOf("foreground" to "#112233"),
     ) = MarkFlowRuntimeSettings(
         mermaidSizeMode = mermaidSizeMode,
         mermaidZoomPercent = 100,
-        themeSource = "LIGHT",
+        themeSource = themeSource,
         mermaidErrorDisplay = mermaidErrorDisplay,
         katexDisplayDensity = "COMFORTABLE",
         mermaidSyntaxErrorMessage = "Diagram syntax error",
         fontFamily = "",
-        baseFontSizePx = 16,
-        ideColorScheme = mapOf("foreground" to "#112233"),
+        baseFontSizePx = baseFontSizePx,
+        ideColorScheme = ideColorScheme,
         ideFontFamily = "JetBrains Mono",
         ideDark = false,
         settingsRevision = 1,

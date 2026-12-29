@@ -89,8 +89,8 @@ class MarkFlowIdeThemeService : Disposable {
         put("selectionBackground", scheme.getColor(EditorColors.SELECTION_BACKGROUND_COLOR))
         put("selectionForeground", scheme.getColor(EditorColors.SELECTION_FOREGROUND_COLOR))
         put("border", scheme.getColor(EditorColors.BORDER_LINES_COLOR))
-        // EditorFontType.PLAIN is the regular editor font the user configures in Settings >
-        // Editor > Font. Surface it as the default MarkFlow presentation/renderer body font.
+        // EditorFontType.PLAIN is the regular editor font configured in Settings > Editor > Font.
+        // Surface it as the IDE editor font hint in runtime snapshots and compatibility helpers.
         val fonts = LinkedHashMap<String, String>()
         fonts["codeFont"] = scheme.getFont(EditorFontType.PLAIN).family
 

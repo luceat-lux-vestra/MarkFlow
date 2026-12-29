@@ -131,18 +131,17 @@ class MarkFlowSettingsService : PersistentStateComponent<MarkFlowSettingsState> 
     }
 
     /**
-     * Normalize the user's MarkFlow body-font preference. The UI is a dropdown of installed fonts,
-     * so the persisted value is a single family name (or empty for the IDE default). Trim only;
-     * no CSS parsing is needed because the UI never emits a font stack.
+     * Normalize the legacy persisted font-family preference retained for `markflow.xml`
+     * compatibility. Trim whitespace only; the active settings UI does not expose a body-font
+     * override because ordinary native Markdown follows IntelliJ Editor Font settings.
      */
     private fun normalizeFontFamily(raw: String): String {
         return raw.trim()
     }
 
     /**
-     * Do not send an unavailable persisted family to CSS. A setting synced from another machine
-     * must immediately fall back to the active IDE editor family, without requiring the user to
-     * open and re-apply this configurable.
+     * Keep legacy runtime payloads safe if a persisted family from another machine is not
+     * installed, falling back to an empty string so consumers never receive an unavailable font.
      */
     private fun resolveRuntimeFontFamily(persisted: String, ideFontFamily: String): String {
         if (persisted.isBlank()) return ""
