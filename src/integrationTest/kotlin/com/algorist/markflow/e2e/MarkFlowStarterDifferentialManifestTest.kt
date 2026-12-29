@@ -7,6 +7,8 @@ import com.intellij.driver.sdk.Editor
 import com.intellij.driver.sdk.invokeAction
 import com.intellij.driver.sdk.ui.components.common.JEditorUiComponent
 import com.intellij.driver.sdk.ui.components.common.ideFrame
+import com.intellij.driver.sdk.ui.remote.Component
+import com.intellij.driver.sdk.ui.remote.Window
 import com.intellij.driver.sdk.WaitForException
 import com.intellij.driver.sdk.waitFor
 import com.intellij.driver.sdk.waitForIndicators
@@ -22,7 +24,7 @@ import com.intellij.ide.starter.runner.Starter
 import org.junit.jupiter.api.Test
 import java.awt.Rectangle
 import java.awt.Robot
-import java.awt.event.InputEvent
+import java.awt.Toolkit
 import java.awt.image.BufferedImage
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
@@ -5850,10 +5852,24 @@ private fun parseGantt716Geometry(raw: String): Gantt716Geometry? {
 private class Gantt716ResearchDriver(private val driver: Driver, private val robot: Robot) {
     private val visual = driver.utility(DifferentialManifestVisualRemote::class)
     private val native = driver.utility(DifferentialManifestPreviewRemote::class)
+    private val swing = driver.utility(Gantt716SwingRemote::class)
 
     fun prepareChrome() = driver.withContext(OnDispatcher.EDT) { visual.prepareEditorChromeBeforeOpen() }
 
-    fun prepare(editor: JEditorUiComponent) = driver.withContext(OnDispatcher.EDT) { visual.prepare(editor.editor) }
+    fun prepare(editor: JEditorUiComponent) {
+        val screen = Toolkit.getDefaultToolkit().screenSize
+        check(screen.width >= 1900) { "#716 requires the pinned 1920-wide virtual display" }
+        driver.withContext(OnDispatcher.EDT) {
+            visual.prepare(editor.editor)
+            // The existing visual bridge normalizes the single editor to 1200px,
+            // which left insufficient room for the wide pane plus the peer's
+            // minimum size. Expand only the actual disposable IDE window.
+            val window = requireNotNull(swing.getWindowAncestor(editor.component))
+            val bounds = window.getBounds()
+            window.setBounds(0, 0, minOf(1900, screen.width), bounds.height)
+        }
+        robot.waitForIdle()
+    }
 
     private fun viewport(editor: JEditorUiComponent): Rectangle = driver.withContext(OnDispatcher.EDT) {
         Rectangle(
@@ -5880,48 +5896,61 @@ private class Gantt716ResearchDriver(private val driver: Driver, private val rob
             },
         ))
 
+    private fun locateEditorSplitter(left: JEditorUiComponent, right: JEditorUiComponent): Pair<Gantt716SplitterRemote, Boolean> {
+        // IDEA 263.7307.200 EditorWindow.split constructs exactly this
+        // platform-owned Splitter. Verify both actual editor components lie
+        // in distinct child panels before adjusting that existing split.
+        var ancestor = left.component.getParent()
+        repeat(32) {
+            if (ancestor.getClass().getName() == "com.intellij.openapi.fileEditor.impl.EditorsSplittersKt\$createSplitter\$1" &&
+                swing.isDescendingFrom(right.component, ancestor)
+            ) {
+                val splitter = driver.cast(ancestor, Gantt716SplitterRemote::class)
+                val first = requireNotNull(splitter.getFirstComponent())
+                val second = requireNotNull(splitter.getSecondComponent())
+                check(!splitter.isVertical()) { "#716 requires side-by-side split" }
+                if (swing.isDescendingFrom(left.component, first) && swing.isDescendingFrom(right.component, second)) {
+                    return splitter to true
+                }
+                if (swing.isDescendingFrom(left.component, second) && swing.isDescendingFrom(right.component, first)) {
+                    return splitter to false
+                }
+            }
+            ancestor = ancestor.getParent()
+        }
+        error("#716 could not find an exact common first/second-child editor Splitter")
+    }
+
     fun resizeLeftPane(left: JEditorUiComponent, right: JEditorUiComponent, desired: Int): Gantt716Geometry {
-        // Drag only the bounded visible gap of the legitimate split editors.
-        // A stale raster is never accepted as proof of a resized viewport.
-        repeat(4) {
+        // Drive the real platform split proportion rather than guessing divider
+        // pixel coordinates; do not set any native renderer or raster size.
+        repeat(5) {
             val geometry = awaitGeometry(left)
             val delta = desired - geometry.presentationWidth
             if (kotlin.math.abs(delta) <= 8) return geometry
             val before = viewport(left)
-            val peer = viewport(right)
-            val firstGapX = before.x + before.width
-            val lastGapX = peer.x - 1
-            check(lastGapX >= firstGapX && lastGapX - firstGapX <= 180) {
-                "Cannot locate bounded real split divider gap: left=$before right=$peer"
-            }
-            val gap = lastGapX - firstGapX
-            val candidates = listOf(1, 6, 12, 18, 24, gap / 2, gap - 2)
-                .map { firstGapX + it.coerceIn(0, gap) }.distinct()
-            val y = before.y + minOf(before.height, peer.height) / 2
-            var moved = false
-            for (x in candidates) {
-                robot.mouseMove(x, y)
-                robot.mousePress(InputEvent.BUTTON1_DOWN_MASK)
-                try {
-                    repeat(12) { step ->
-                        robot.mouseMove(x + delta * (step + 1) / 12, y)
-                        robot.delay(15)
-                    }
-                } finally {
-                    robot.mouseRelease(InputEvent.BUTTON1_DOWN_MASK)
+            driver.withContext(OnDispatcher.EDT) {
+                val (splitter, leftIsFirst) = locateEditorSplitter(left, right)
+                check(splitter.width > 0)
+                val previous = splitter.getProportion()
+                val direction = if (leftIsFirst) 1 else -1
+                val requested = (previous + direction * delta.toFloat() / splitter.width)
+                    .coerceIn(splitter.getMinimumProportion(), splitter.getMaximumProportion())
+                check(kotlin.math.abs(requested - previous) > 0.0001f) {
+                    "Splitter proportion clamped: previous=$previous requested=$requested target=$desired"
                 }
-                robot.waitForIdle()
-                moved = runCatching {
-                    waitFor(
-                        message = "real editor divider changed viewport",
-                        timeout = 2.seconds,
-                        getter = { viewport(left) },
-                        checker = { it.width != before.width },
-                    )
-                }.isSuccess
-                if (moved) break
+                println("GANTT716 split proportion $previous -> $requested target=$desired current=" + geometry.presentationWidth)
+                splitter.setProportion(requested)
+                splitter.doLayout()
             }
-            check(moved) { "No visible split-divider movement for target $desired; no resize proof" }
+            robot.waitForIdle()
+            val after: Rectangle = waitFor(
+                message = "exact common platform Splitter changed actual viewport",
+                timeout = 10.seconds,
+                getter = { viewport(left) },
+                checker = { it.width != before.width },
+            )
+            check(after.width != before.width)
         }
         return awaitGeometry(left, desired)
     }
@@ -5983,4 +6012,22 @@ private interface Gantt716SplitProjectionRemote {
     fun fileName(editor: Editor): String?
     fun isAttached(editor: Editor): Boolean
     fun sameDocument(first: Editor, second: Editor): Boolean
+}
+
+@Remote("javax.swing.SwingUtilities")
+private interface Gantt716SwingRemote {
+    fun getWindowAncestor(component: Component): Window?
+    fun isDescendingFrom(child: Component, parent: Component): Boolean
+}
+
+@Remote("com.intellij.openapi.ui.Splitter")
+private interface Gantt716SplitterRemote : Component {
+    fun getProportion(): Float
+    fun getMinimumProportion(): Float
+    fun getMaximumProportion(): Float
+    fun setProportion(proportion: Float)
+    fun isVertical(): Boolean
+    fun getFirstComponent(): Component?
+    fun getSecondComponent(): Component?
+    fun doLayout()
 }
