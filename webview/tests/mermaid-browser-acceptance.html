@@ -5,6 +5,7 @@
 <output id="markflow-mermaid-test-output" data-status="pending">PENDING</output>
 <script type="module">
   import mermaid from "mermaid";
+  import {verifyGanttNativeCapture} from "./gantt-native-capture-acceptance.ts";
   const output = document.getElementById("markflow-mermaid-test-output");
   try {
     const response = await fetch("/__markflow_mermaid_cases", {cache: "no-store"});
@@ -71,7 +72,8 @@
       throw new Error("failure-isolation valid block after renderer failure did not recover");
     }
 
-    output.textContent = "PASS:" + passed.join(",") + ";FAILURE_ISOLATION_PASS";
+    await verifyGanttNativeCapture(sources.gantt);
+    output.textContent = "PASS:" + passed.join(",") + ";FAILURE_ISOLATION_PASS;GANTT_NATIVE_CAPTURE_PASS";
     output.dataset.status = "passed";
   } catch (error) {
     output.textContent = "FAIL:" + (error?.stack ?? error);

@@ -529,6 +529,7 @@ val buildWebview = tasks.register<Exec>("buildWebview") {
         file("webview/derived-renderer.html"),
         file("webview/vite.derived-renderer.config.ts"),
         file("webview/tsconfig.json"),
+        file("webview/tests/gantt-native-capture-acceptance.ts"),
         file("webview/package.json"),
         file("webview/package-lock.json"),
     )
