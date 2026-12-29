@@ -5,7 +5,7 @@
 <output id="markflow-mermaid-test-output" data-status="pending">PENDING</output>
 <script type="module">
   import mermaid from "mermaid";
-  import {verifyGanttNativeCapture} from "./gantt-native-capture-acceptance.mjs";
+  import {verifyGanttNativeCapture} from "./gantt-native-capture-acceptance.ts";
   const output = document.getElementById("markflow-mermaid-test-output");
   try {
     const response = await fetch("/__markflow_mermaid_cases", {cache: "no-store"});

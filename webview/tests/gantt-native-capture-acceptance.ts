@@ -15,21 +15,42 @@ gantt
     B :b, 2026-04-08, 4d
 `;
 
-const axisLabels = svg => [...svg.querySelectorAll(":scope > g.grid")].map(
-    grid => [...grid.querySelectorAll(":scope > g.tick > text")]
+type Dimensions = Readonly<{width: number; height: number}>;
+type LabelObservation = Readonly<{text: string | null; left: number; right: number; visible: boolean}>;
+type GanttObservation = Readonly<{original: LabelObservation[][]; shown: LabelObservation[][]}>;
+
+type CaptureResponse = {
+    requestId: string;
+    status: string;
+    code?: string;
+    message?: string;
+    content: string;
+    presentationMediaType?: string | null;
+    presentationContentBase64?: string | null;
+    presentationWidth?: number | null;
+    presentationHeight?: number | null;
+};
+
+type CaptureTestWindow = Window & {
+    __markflowDerivedRendererResult?: (raw: string) => void;
+    __markflowDerivedRendererRenderBase64?: (encoded: string) => void;
+};
+
+const axisLabels = (svg: Element): SVGTextElement[][] => [...svg.querySelectorAll(":scope > g.grid")].map(
+    grid => [...grid.querySelectorAll<SVGTextElement>(":scope > g.tick > text")]
 );
-const parseSvg = content => {
+const parseSvg = (content: string): Element => {
     const documentSvg = new DOMParser().parseFromString(content, "image/svg+xml");
     if (documentSvg.querySelector("parsererror") || documentSvg.documentElement.localName !== "svg") {
         throw new Error("Native capture did not consume valid SVG");
     }
     return documentSvg.documentElement;
 };
-const check = (condition, message) => {
+function check(condition: unknown, message: string): asserts condition {
     if (!condition) throw new Error(message);
-};
+}
 
-function measure(svg, {width, height}) {
+function measure(svg: Element, {width, height}: Dimensions): LabelObservation[][] {
     const wrapper = document.createElement("div");
     Object.assign(wrapper.style, {
         position: "fixed", left: "-100000px", top: "0",
@@ -56,16 +77,16 @@ function measure(svg, {width, height}) {
     }
 }
 
-function collisions(labels) {
+function collisions(labels: LabelObservation[]): boolean {
     const visible = labels.filter(label => label.visible).sort((a, b) => a.left - b.left);
     return visible.some((label, i) => i > 0 && visible[i - 1].right > label.left);
 }
 
-const nonVisibilityStyles = label => [...label.style]
+const nonVisibilityStyles = (label: SVGTextElement) => [...label.style]
     .filter(property => property !== "visibility").sort()
     .map(property => [property, label.style.getPropertyValue(property), label.style.getPropertyPriority(property)]);
 
-function verifyOnlyLabelsChanged(raw, captured, name) {
+function verifyOnlyLabelsChanged(raw: Element, captured: Element, name: string): void {
     const original = axisLabels(raw);
     const modified = axisLabels(captured);
     check(original.length === modified.length, name + ": axis count changed");
@@ -77,7 +98,8 @@ function verifyOnlyLabelsChanged(raw, captured, name) {
             check(JSON.stringify(nonVisibilityStyles(label)) === JSON.stringify(nonVisibilityStyles(actual)),
                 name + ": a non-visibility date style changed");
             // Only the raster presentation's date visibility may differ.
-            if (label.hasAttribute("style")) actual.setAttribute("style", label.getAttribute("style"));
+            const style = label.getAttribute("style");
+            if (style !== null) actual.setAttribute("style", style);
             else actual.removeAttribute("style");
         }
     }
@@ -94,25 +116,29 @@ function verifyOnlyLabelsChanged(raw, captured, name) {
  * Drive the actual packaged renderer's host-call entrypoint. Observe the SVG data URL
  * given to the real image decoder; leave the decoder and PNG rasterization intact.
  */
-export async function verifyGanttNativeCapture(maintainedSource) {
+export async function verifyGanttNativeCapture(maintainedSource: string): Promise<void> {
     await import("../src/renderer/derived-renderer-bootstrap.ts");
     const imageSrc = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, "src");
     check(imageSrc?.set, "Cannot observe native capture image source");
-    const originalResult = window.__markflowDerivedRendererResult;
-    const capturedSources = [];
+    const originalImageSetter = imageSrc.set;
+    const host = window as CaptureTestWindow;
+    const render = host.__markflowDerivedRendererRenderBase64;
+    check(render, "Production native renderer entrypoint missing");
+    const originalResult = host.__markflowDerivedRendererResult;
+    const capturedSources: string[] = [];
     let sequence = 0;
     Object.defineProperty(HTMLImageElement.prototype, "src", {
         ...imageSrc,
-        set(value) {
+        set(value: string) {
             const prefix = "data:image/svg+xml;charset=utf-8,";
             if (typeof value === "string" && value.startsWith(prefix)) {
                 capturedSources.push(decodeURIComponent(value.slice(prefix.length)));
             }
-            imageSrc.set.call(this, value);
+            originalImageSetter.call(this, value);
         }
     });
     try {
-        const run = async (name, source, width) => {
+        const run = async (name: string, source: string, width: number, pageCss?: string): Promise<GanttObservation> => {
             const requestId = "gantt-capture-" + ++sequence;
             const request = JSON.stringify({
                 requestId, kind: "mermaid", source,
@@ -122,20 +148,37 @@ export async function verifyGanttNativeCapture(maintainedSource) {
                 })
             });
             const before = capturedSources.length;
-            const result = await new Promise(resolve => {
-                window.__markflowDerivedRendererResult = raw => {
-                    const response = JSON.parse(raw);
-                    if (response.requestId === requestId) resolve(response);
-                };
-                window.__markflowDerivedRendererRenderBase64(btoa(String.fromCharCode(...new TextEncoder().encode(request))));
-            });
+            const pageStyle = pageCss ? document.createElement("style") : null;
+            if (pageStyle) {
+                pageStyle.textContent = pageCss ?? "";
+                document.head.appendChild(pageStyle);
+            }
+            let result: CaptureResponse;
+            try {
+                result = await new Promise<CaptureResponse>(resolve => {
+                    host.__markflowDerivedRendererResult = raw => {
+                        const response = JSON.parse(raw) as CaptureResponse;
+                        if (response.requestId === requestId) resolve(response);
+                    };
+                    render(btoa(String.fromCharCode(...new TextEncoder().encode(request))));
+                });
+            } finally {
+                pageStyle?.remove();
+            }
             check(result.status === "success" && result.presentationMediaType === "image/png" &&
                 typeof result.presentationContentBase64 === "string", name + ": actual native PNG capture failed: " +
                 JSON.stringify({status: result.status, code: result.code, message: result.message,
                     mediaType: result.presentationMediaType, width: result.presentationWidth, height: result.presentationHeight,
                     captured: capturedSources.length - before}));
-            check(atob(result.presentationContentBase64).startsWith("\x89PNG\r\n\x1a\n"),
-                name + ": invalid PNG signature");
+            const png = atob(result.presentationContentBase64);
+            check(png.startsWith("\x89PNG\r\n\x1a\n") && png.slice(12, 16) === "IHDR",
+                name + ": invalid PNG signature or IHDR");
+            check(typeof result.presentationWidth === "number" && result.presentationWidth > 0 &&
+                typeof result.presentationHeight === "number" && result.presentationHeight > 0,
+                name + ": invalid reported PNG dimensions");
+            const header = new DataView(Uint8Array.from(png.slice(0, 24), value => value.charCodeAt(0)).buffer);
+            check(header.getUint32(16) === result.presentationWidth && header.getUint32(20) === result.presentationHeight,
+                name + ": reported and real PNG dimensions differ");
             check(capturedSources.length === before + 1, name + ": expected exactly one SVG image input");
             const raw = parseSvg(result.content);
             const captured = parseSvg(capturedSources[before]);
@@ -148,7 +191,7 @@ export async function verifyGanttNativeCapture(maintainedSource) {
 
         for (const [name, source] of [["maintained", maintainedSource], ["custom", customGantt]]) {
             const widthSequence = [350, 1000, 350];
-            const observations = [];
+            const observations: GanttObservation[] = [];
             for (const width of widthSequence) observations.push(await run(name, source, width));
             const [narrow, wide, narrowedAgain] = observations;
             const axisCount = name === "custom" ? 2 : 1;
@@ -173,12 +216,26 @@ export async function verifyGanttNativeCapture(maintainedSource) {
                     narrow.shown[axis].map(label => label.visible).join(), name + ": narrowing again changed suppression");
                 check(!collisions(narrowedAgain.shown[axis]), name + ": narrowed-again labels overlap");
             }
+            if (name === "maintained") {
+                // Renderer-page CSS does not enter the serialized standalone image.
+                // Perturb just the offscreen measurement, then remove the page rule
+                // before applying the oracle. Raw Mermaid geometry remains unchanged.
+                const ambient = await run("ambient-page-style", source, 350, `
+                    body > div[style*="-100000px"] { font: 1px monospace !important; }
+                    body > div[style*="-100000px"] g.grid g.tick text {
+                        font-size: 1px !important; font-family: monospace !important;
+                    }`);
+                check(JSON.stringify(ambient.original) === JSON.stringify(narrow.original),
+                    "Ambient test changed the raw Mermaid date geometry");
+                check(JSON.stringify(ambient.shown) === JSON.stringify(narrow.shown),
+                    "Ambient page styles leaked into native date measurement");
+            }
         }
         const otherDiagram = await run("non-gantt", "flowchart LR\nA --> B", 350);
         check(otherDiagram.original.length === 0 && otherDiagram.shown.length === 0,
             "Non-Gantt control unexpectedly had a date axis");
     } finally {
         Object.defineProperty(HTMLImageElement.prototype, "src", imageSrc);
-        window.__markflowDerivedRendererResult = originalResult;
+        host.__markflowDerivedRendererResult = originalResult;
     }
 }
