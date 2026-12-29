@@ -83,6 +83,14 @@ test(`pinned Mermaid ${mermaidVersion} renders thirty-seven detectors and three 
       "Mermaid valid -> invalid -> valid failure-isolation proof is missing: " + stdout.slice(0, 5500),
     );
     assert.ok(stdout.includes("GANTT_NATIVE_CAPTURE_PASS"), "Missing native Gantt capture proof: " + stdout.slice(0, 5500));
+    const fontWitness = stdout.match(/data-gantt-font-witness="([^"]+)"/)?.[1];
+    assert.ok(fontWitness && fontWitness.split(";").length === 6 &&
+        fontWitness.includes("KaTeX_Main:350:overlap/") &&
+        fontWitness.includes("KaTeX_Typewriter:350:overlap/") &&
+        fontWitness.includes("KaTeX_Main:1000:clear/11,clear/11") &&
+        fontWitness.includes("KaTeX_Typewriter:1000:clear/11,clear/11"), "Missing standalone font/width witness");
+    console.log("Native Gantt standalone font witness: " + fontWitness);
+
   } finally {
     await server.close();
     rmSync(profile, {recursive: true, force: true});

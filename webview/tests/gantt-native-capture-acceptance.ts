@@ -25,7 +25,7 @@ type Dimensions = Readonly<{width: number; height: number}>;
 type LabelObservation = Readonly<{text: string | null; left: number; right: number; visible: boolean; fontFamily: string}>;
 type GanttObservation = Readonly<{original: LabelObservation[][]; shown: LabelObservation[][]}>;
 type CaptureRunner = (name: string, source: string, width: number, pageCss?: string) => Promise<GanttObservation>;
-type NativeGanttObservation = GanttObservation & Readonly<{capturedSvg: string; dimensions: Dimensions}>;
+type NativeGanttObservation = GanttObservation & Readonly<{rawSvg: string; capturedSvg: string; dimensions: Dimensions}>;
 type NativeCaptureRunner = (name: string, source: string, width: number, pageCss?: string) => Promise<NativeGanttObservation>;
 type RenderBase64 = (encoded: string) => void;
 
@@ -61,9 +61,9 @@ const parseSvg = (content: string): Element => {
     return documentSvg.documentElement;
 };
 
-const observeLabel = (label: SVGTextElement): LabelObservation => {
+const observeLabel = (label: SVGTextElement, view: Window = window): LabelObservation => {
     const {left, right, width: labelWidth} = label.getBoundingClientRect();
-    const style = getComputedStyle(label);
+    const style = view.getComputedStyle(label);
     check(Number.isFinite(left) && Number.isFinite(right) && labelWidth > 0, "Unmeasurable date label");
     return {
         text: label.textContent,
@@ -85,7 +85,7 @@ const measure = (svg: Element, {width, height}: Dimensions): LabelObservation[][
     wrapper.appendChild(live);
     document.body.appendChild(wrapper);
     try {
-        return axisLabels(live).map(labels => labels.map(observeLabel));
+        return axisLabels(live).map(labels => labels.map(label => observeLabel(label)));
     } finally {
         wrapper.remove();
     }
@@ -200,7 +200,7 @@ const createCaptureRunner = (
         const original = measure(raw, dimensions);
         const shown = measure(captured, dimensions);
         verifyOnlyLabelsChanged(raw, captured, name);
-        return {original, shown, capturedSvg, dimensions};
+        return {original, shown, rawSvg: result.content, capturedSvg, dimensions};
     };
 };
 
@@ -263,10 +263,10 @@ const verifyResizeOracle = async (): Promise<void> => {
     const complete = [label(dates[0], 0, 10, true), label(dates[1], 20, 30, true)];
     const runCycle = (wide: LabelObservation[], expectedDates?: string[], shown = wide) => {
         const observations = [narrow, {original: [wide], shown: [shown]}, narrow];
-        return verifyResizeCycle(async () => {
+        return verifyResizeCycle(() => {
             const next = observations.shift();
             check(next, "Unexpected additional oracle capture");
-            return next;
+            return Promise.resolve(next);
         }, "oracle", "unused", 1, expectedDates);
     };
     await runCycle(complete);
@@ -303,9 +303,28 @@ const verifyAmbientStyleIsolation = async (
         "Ambient page styles leaked into native date measurement");
 };
 
+type PixelInterval = Readonly<{left: number; right: number}>;
+
+const isDiagnosticInk = (pixels: Uint8ClampedArray, index: number): boolean =>
+    pixels[index] > 170 && pixels[index + 1] < 80 && pixels[index + 2] > 170 && pixels[index + 3] > 100;
+
+const diagnosticInkInterval = (pixels: Uint8ClampedArray, width: number): PixelInterval => {
+    let left = width;
+    let right = -1;
+    for (let index = 0; index < pixels.length; index += 4) {
+        if (isDiagnosticInk(pixels, index)) {
+            const x = (index / 4) % width;
+            left = Math.min(left, x);
+            right = Math.max(right, x);
+        }
+    }
+    check(right >= left, "Standalone date label produced no measurable ink");
+    return {left, right};
+};
+
 const standaloneDatePixels = async (
     svg: Element, {width, height}: Dimensions, axisIndex: number, labelIndex: number
-): Promise<Readonly<{left: number; right: number}>> => {
+): Promise<PixelInterval> => {
     // Inspect actual standalone Image-decoder ink rather than DOM/page font
     // geometry. Only this diagnostic copy is tinted and other ink suppressed.
     const copy = svg.cloneNode(true) as SVGElement;
@@ -324,17 +343,7 @@ const standaloneDatePixels = async (
     check(context, "Standalone label pixel oracle canvas unavailable");
     context.drawImage(image, 0, 0, width, height);
     const pixels = context.getImageData(0, 0, width, height).data;
-    let left = width;
-    let right = -1;
-    for (let i = 0; i < pixels.length; i += 4) {
-        if (pixels[i] > 170 && pixels[i + 1] < 80 && pixels[i + 2] > 170 && pixels[i + 3] > 100) {
-            const x = (i / 4) % width;
-            left = Math.min(left, x);
-            right = Math.max(right, x);
-        }
-    }
-    check(right >= left, "Standalone date label produced no measurable ink");
-    return {left, right};
+    return diagnosticInkInterval(pixels, width);
 };
 
 const measurePageFont = (font: string): number => {
@@ -383,37 +392,104 @@ const verifyStyleSuspensionException = async (
     }
 };
 
-const verifyStandaloneAxes = async (capture: NativeGanttObservation, font: string): Promise<void> => {
+// Test-only independent layout reference: a separate sandboxed blank document
+// has no renderer-page @font-face rules. The application itself still forbids
+// frames; only this acceptance harness uses one to observe the platform's
+// actual fallback metrics, which are not constant across macOS and Linux.
+const measureStandaloneCapture = async (capture: NativeGanttObservation): Promise<GanttObservation> => {
+    const {width, height} = capture.dimensions;
+    const frame = document.createElement("iframe");
+    frame.sandbox.add("allow-same-origin");
+    frame.style.cssText = `position:fixed;left:-100000px;top:0;width:${width}px;height:${height}px;border:0;opacity:0`;
+    frame.srcdoc = `<!doctype html><meta http-equiv="Content-Security-Policy"
+        content="default-src 'none'; style-src 'unsafe-inline'; font-src 'none'">
+        <body style="margin:0;overflow:hidden"></body>`;
+    const loaded = new Promise<void>(resolve => frame.addEventListener("load", () => resolve(), {once: true}));
+    document.body.appendChild(frame);
+    try {
+        await loaded;
+        const isolated = frame.contentDocument;
+        const view = frame.contentWindow;
+        check(isolated && view && isolated.fonts.size === 0, "Standalone font reference did not start with an empty font set");
+        const measureArtifact = (source: string): LabelObservation[][] => {
+            const live = isolated.importNode(parseSvg(source), true);
+            live.setAttribute("width", String(width));
+            live.setAttribute("height", String(height));
+            isolated.body.replaceChildren(live);
+            return axisLabels(live).map(labels => labels.map(label => observeLabel(label, view)));
+        };
+        const original = measureArtifact(capture.rawSvg);
+        const shown = measureArtifact(capture.capturedSvg);
+        check(isolated.fonts.size === 0, "Standalone font reference imported page-only fonts");
+        return {original, shown};
+    } finally {
+        frame.remove();
+    }
+};
+
+const verifyStandaloneAxisSelection = (
+    original: LabelObservation[], shown: LabelObservation[], name: string, requireAll: boolean
+): void => {
+    check(original.length > 0 && shown.length === original.length, `${name}: standalone date sequence incomplete`);
+    if (requireAll || !collisions(original)) verifyWideAxis(original, shown, name);
+    else verifyNarrowAxis(original, shown, name);
+};
+
+const verifyStandaloneAxes = async (
+    capture: NativeGanttObservation, standalone: GanttObservation, font: string
+): Promise<void> => {
     const svg = parseSvg(capture.capturedSvg);
     for (const [axisIndex, axis] of axisLabels(svg).entries()) {
-        const pixels: Readonly<{left: number; right: number}>[] = [];
+        const pixels: PixelInterval[] = [];
         for (const labelIndex of axis.keys()) {
-            pixels.push(await standaloneDatePixels(svg, capture.dimensions, axisIndex, labelIndex));
+            if (standalone.shown[axisIndex][labelIndex].visible) {
+                pixels.push(await standaloneDatePixels(svg, capture.dimensions, axisIndex, labelIndex));
+            }
         }
+        check(pixels.length > 0, `${font}: standalone native date ink missing`);
         pixels.sort((a, b) => a.left - b.left);
         check(pixels.every((label, index) => index === 0 || pixels[index - 1].right < label.left),
             `${font}: standalone pixel date labels overlap`);
     }
 };
 
-const verifyStandaloneFontCapture = async (run: NativeCaptureRunner, font: string, dates: string[]): Promise<void> => {
+const verifyExplicitFontAxes = (capture: NativeGanttObservation, font: string, dates: string[]): void => {
+    check(capture.original.length === 2 && capture.shown.length === 2,
+        `${font}: explicit bottom/top date axis count changed`);
+    const allAxes = [...capture.original, ...capture.shown];
+    check(allAxes.every(labels => labels.map(label => label.text).join() === dates.join()),
+        `${font}: explicit bottom/top date sequence changed`);
+    check(allAxes.every(labels => labels.every(label => label.fontFamily === font)),
+        `${font}: Mermaid did not honor the page-only font override on its date axis`);
+};
+
+const verifyStandaloneFontSelection = (standalone: GanttObservation, font: string, width: number): string[] => {
+    check(standalone.original.length === 2 && standalone.shown.length === 2,
+        `${font}: standalone font reference lost an axis`);
+    return standalone.original.map((labels, index) => {
+        const shown = standalone.shown[index];
+        verifyStandaloneAxisSelection(labels, shown, `${font}:${width}:${index}`, width === 1000);
+        return `${collisions(labels) ? "overlap" : "clear"}/${shown.filter(label => label.visible).length}`;
+    });
+};
+
+const verifyStandaloneFontCapture = async (
+    run: NativeCaptureRunner, font: string, dates: string[], width: number
+): Promise<string> => {
     await document.fonts.load(`10px ${font}`);
     check([...document.fonts].some(face => face.family === font && face.status === "loaded"),
         `Page-only ${font} was not loaded for the actual witness`);
     const before = measurePageFont(font);
     const sheets = pageStyles();
     const source = customGantt.replace("config:\n", `config:\n  fontFamily: ${font}\n`);
-    const capture = await run(font, source, 650);
+    const capture = await run(font, source, width);
     verifyStyleState(sheets, font);
     check(measurePageFont(font) === before, `${font}: page font state changed after capture`);
-    check(capture.original.length === 2 && capture.shown.length === 2 &&
-        [...capture.original, ...capture.shown].every(labels => labels.map(label => label.text).join() === dates.join()),
-        `${font}: explicit bottom/top date sequence changed`);
-    check([...capture.original, ...capture.shown].every(labels => labels.every(label => label.fontFamily === font)),
-        `${font}: Mermaid did not honor the page-only font override on its date axis`);
-    check(capture.shown.every(labels => labels.every(label => label.visible)),
-        `${font}: readable standalone date labels suppressed`);
-    await verifyStandaloneAxes(capture, font);
+    verifyExplicitFontAxes(capture, font, dates);
+    const standalone = await measureStandaloneCapture(capture);
+    const axes = verifyStandaloneFontSelection(standalone, font, width);
+    await verifyStandaloneAxes(capture, standalone, font);
+    return `${font}:${width}:${axes.join(",")}`;
 };
 
 const verifyPageFontIsolation = async (
@@ -432,9 +508,13 @@ const verifyPageFontIsolation = async (
     document.adoptedStyleSheets = [...previousAdopted, adopted];
     try {
         await verifyStyleSuspensionException(host, render, capturedSources);
+        const witnesses: string[] = [];
         for (const font of ["KaTeX_Main", "KaTeX_Typewriter"]) {
-            await verifyStandaloneFontCapture(run, font, dates);
+            for (const width of [350, 650, 1000]) {
+                witnesses.push(await verifyStandaloneFontCapture(run, font, dates, width));
+            }
         }
+        document.documentElement.dataset.ganttFontWitness = witnesses.join(";");
     } finally {
         document.adoptedStyleSheets = previousAdopted;
         sentinel.remove();
