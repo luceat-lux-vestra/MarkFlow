@@ -19,6 +19,7 @@ import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Condition
 import com.intellij.openapi.util.TextRange
+import com.intellij.openapi.vfs.InvalidVirtualFileAccessException
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VFileProperty
 import com.intellij.openapi.vfs.VirtualFile
@@ -107,6 +108,10 @@ internal object NativeImageImportService {
         hooks: NativeImageImportTestHooks = NativeImageImportTestHooks.NONE,
     ): NativeImageImportResult = importInternal(editor, inputs, insertionOffsetOverride, hooks, null)
 
+    /** Import at the accepted automatic drop's captured Document position, never a stale offset. */
+    fun importDrop(target: NativeImageDropTarget, inputs: List<NativeImageImportInput>): NativeImageImportResult =
+        importInternal(target.editor, inputs, target.insertionOffset, NativeImageImportTestHooks.NONE, null, target)
+
     /**
      * Registered EditorPaste may already own a document command. Capture the exact active
      * input and editor intent now, but do not create VFS assets within that enclosing command.
@@ -182,8 +187,12 @@ internal object NativeImageImportService {
         insertionOffsetOverride: Int?,
         hooks: NativeImageImportTestHooks,
         clipboardTarget: ClipboardTarget?,
+        dropTarget: NativeImageDropTarget? = null,
     ): NativeImageImportResult {
         ApplicationManager.getApplication().assertIsDispatchThread()
+        if (dropTarget?.matches() == false) {
+            return staleDropFailure()
+        }
         if (clipboardTarget != null) {
             if (!clipboardTarget.matches(editor)) {
                 return failure(NativeImageImportFailureCode.SOURCE_CHANGED, "The editor or selection changed before the image paste could start.")
@@ -257,10 +266,13 @@ internal object NativeImageImportService {
         if (hasGuardedRange(document, insertionStart, insertionEnd)) {
             return failure(NativeImageImportFailureCode.READ_ONLY, "The image insertion range is read-only.")
         }
+        if (dropTarget?.matches() == false) {
+            return staleDropFailure()
+        }
         val sourceIdentity = SourceIdentity(
             documentFile = documentFile,
             documentRoot = root,
-            modificationStamp = document.modificationStamp,
+            modificationStamp = dropTarget?.modificationStamp ?: document.modificationStamp,
             startOffset = insertionStart,
             endOffset = insertionEnd,
             replacedText = document.getText(TextRange(insertionStart, insertionEnd)),
@@ -307,9 +319,17 @@ internal object NativeImageImportService {
 
         val created = mutableListOf<CreatedAsset>()
         var createdAssetsDirectory: VirtualFile? = null
-        try {
+        var earlyFailure: NativeImageImportResult.Failure? = null
+        val copyAttempt = runCatching {
             ApplicationManager.getApplication().runWriteAction {
-                if (hasGuardedRange(document, insertionStart, insertionEnd)) throw GuardedImportTargetException()
+                if (hasGuardedRange(document, insertionStart, insertionEnd)) {
+                    earlyFailure = failure(NativeImageImportFailureCode.READ_ONLY, "The image insertion range became read-only.")
+                    return@runWriteAction
+                }
+                if (dropTarget?.matches() == false) {
+                    earlyFailure = staleDropFailure()
+                    return@runWriteAction
+                }
                 if (clipboardTarget != null &&
                     (!clipboardTarget.matches(editor) || CommandProcessor.getInstance().currentCommand != null)
                 ) {
@@ -367,31 +387,10 @@ internal object NativeImageImportService {
                     }
                 }
             }
-        } catch (cancelled: ProcessCanceledException) {
-            val rollback = rollbackCreated(created, createdAssetsDirectory, hooks)
-            if (rollback.isNotEmpty()) {
-                cancelled.addSuppressed(
-                    IllegalStateException(
-                        "Image import cancellation cleanup left orphaned relative paths: ${rollback.joinToString(", ")}",
-                    ),
-                )
-            }
-            throw cancelled
-        } catch (cause: Exception) {
-            val rollback = rollbackCreated(created, createdAssetsDirectory, hooks)
-            return if (rollback.isEmpty()) {
-                if (cause is GuardedImportTargetException) {
-                    failure(NativeImageImportFailureCode.READ_ONLY, "The image insertion range became read-only.")
-                } else {
-                    failure(NativeImageImportFailureCode.COPY_FAILED, "The image file could not be copied into the document assets directory.")
-                }
-            } else {
-                NativeImageImportResult.Failure(
-                    NativeImageImportFailureCode.ROLLBACK_FAILED,
-                    "Image import failed and one or more newly-created assets could not be removed.",
-                    rollback,
-                )
-            }
+        }
+        earlyFailure?.let { return it }
+        copyAttempt.exceptionOrNull()?.let { cause ->
+            return handleAssetCopyThrowable(cause, created, createdAssetsDirectory, hooks)
         }
 
         // Revalidate exact final targets from VFS-visible bytes before source edit. Linked-in-place
@@ -425,7 +424,7 @@ internal object NativeImageImportService {
         }
 
         hooks.afterAssetsCreated()
-        if (!sourceIdentity.matches(editor) || clipboardTarget?.matches(editor) == false) {
+        if (!sourceIdentity.matches(editor) || clipboardTarget?.matches(editor) == false || dropTarget?.matches() == false) {
             val rollback = rollbackCreated(created, createdAssetsDirectory, hooks)
             return if (rollback.isEmpty()) {
                 failure(
@@ -469,7 +468,7 @@ internal object NativeImageImportService {
                         document.startGuardedBlockChecking()
                         try {
                             hooks.beforeSourceEdit()
-                            check(sourceIdentity.matches(editor) && clipboardTarget?.matches(editor) != false) {
+                            check(sourceIdentity.matches(editor) && clipboardTarget?.matches(editor) != false && dropTarget?.matches() != false) {
                                 "source identity changed before image import command"
                             }
                             check(plans.none { plan -> (plan.input as? PreparedInput.File)?.clipboardIdentity?.matches() == false }) {
@@ -732,6 +731,58 @@ internal object NativeImageImportService {
 
     private class GuardedImportTargetException : RuntimeException("The image insertion range is read-only.")
 
+    private fun staleDropFailure(): NativeImageImportResult.Failure = failure(
+        NativeImageImportFailureCode.SOURCE_CHANGED,
+        "The Markdown document changed before the image drop could start. Drop the image again.",
+    )
+
+    private fun copyFailedResult(): NativeImageImportResult.Failure = failure(
+        NativeImageImportFailureCode.COPY_FAILED,
+        "The image file could not be copied into the document assets directory.",
+    )
+
+    private fun handleAssetCopyThrowable(
+        cause: Throwable,
+        created: List<CreatedAsset>,
+        createdAssetsDirectory: VirtualFile?,
+        hooks: NativeImageImportTestHooks,
+    ): NativeImageImportResult.Failure {
+        val rollback = rollbackCreated(created, createdAssetsDirectory, hooks)
+        return when (cause) {
+            is ProcessCanceledException -> {
+                if (rollback.isNotEmpty()) {
+                    cause.addSuppressed(
+                        IllegalStateException(
+                            "Image import cancellation cleanup left orphaned relative paths: ${rollback.joinToString(", ")}",
+                        ),
+                    )
+                }
+                throw cause
+            }
+            is IOException, is SecurityException, is InvalidVirtualFileAccessException -> {
+                if (rollback.isEmpty()) {
+                    copyFailedResult()
+                } else {
+                    NativeImageImportResult.Failure(
+                        NativeImageImportFailureCode.ROLLBACK_FAILED,
+                        "Image import failed and one or more newly-created assets could not be removed.",
+                        rollback,
+                    )
+                }
+            }
+            else -> {
+                if (rollback.isNotEmpty()) {
+                    cause.addSuppressed(
+                        IllegalStateException(
+                            "Image import failure cleanup left orphaned relative paths: ${rollback.joinToString(", ")}",
+                        ),
+                    )
+                }
+                throw cause
+            }
+        }
+    }
+
     /**
      * A clipboard file list grants a path, not immutable file contents. The selected identity is
      * checked before and after reading, and the stream cannot exceed its captured bounded length.
@@ -827,7 +878,7 @@ internal object NativeImageImportService {
         val selectionEnd: Int,
     ) {
         fun matches(editor: Editor): Boolean {
-            if (!NativeImagePasteOwner.owns(editor) || project.isDisposed || editor.project !== project ||
+            if (!NativeOwnedEditor.owns(editor) || project.isDisposed || editor.project !== project ||
                 editor.document !== document || document.modificationStamp != stamp ||
                 document.modificationSequence != modificationSequence ||
                 editor.isViewer || editor.isColumnMode || editor.caretModel.caretCount != 1 ||
@@ -845,7 +896,7 @@ internal object NativeImageImportService {
 
         companion object {
             fun capture(editor: Editor): ClipboardTarget? {
-                if (!NativeImagePasteOwner.owns(editor) || editor.isViewer || editor.isColumnMode ||
+                if (!NativeOwnedEditor.owns(editor) || editor.isViewer || editor.isColumnMode ||
                     editor.caretModel.caretCount != 1
                 ) return null
                 val project = editor.project ?: return null

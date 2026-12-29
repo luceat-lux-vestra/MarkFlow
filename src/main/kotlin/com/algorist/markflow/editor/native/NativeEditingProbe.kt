@@ -2,15 +2,22 @@ package com.algorist.markflow.editor.native
 
 import com.google.gson.GsonBuilder
 import com.intellij.codeInsight.editorActions.CopyPastePreProcessor
+import com.intellij.openapi.actionSystem.ActionManager
+import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.actionSystem.DataContext
 import com.intellij.openapi.actionSystem.IdeActions
+import com.intellij.openapi.actionSystem.impl.SimpleDataContext
 import com.intellij.openapi.application.ApplicationInfo
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.ReadAction
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.command.undo.UndoManager
+import com.intellij.openapi.editor.CaretStateTransferableData
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.EditorFactory
+import com.intellij.openapi.editor.actionSystem.EditorAction
 import com.intellij.openapi.editor.actionSystem.EditorActionManager
+import com.intellij.openapi.editor.actions.PasteAction
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.fileEditor.FileEditorPolicy
 import com.intellij.openapi.fileEditor.FileEditorProvider
@@ -22,6 +29,7 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.ui.jcef.JBCefApp
+import com.intellij.util.Producer
 import java.awt.datatransfer.DataFlavor
 import java.awt.datatransfer.Transferable
 import java.nio.charset.StandardCharsets
@@ -34,6 +42,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal object NativeEditingProbe {
     const val OUTPUT_PROPERTY = "markflow.nativeEditingProbe.output"
     const val SELECTED_SHELL = "MARKFLOW_OWNED_NATIVE_FILE_EDITOR_PRODUCTION"
+    private const val STRONG_TARGET_TOKEN = "strong-target"
 
     private val started = AtomicBoolean(false)
 
@@ -115,6 +124,52 @@ internal object NativeEditingProbe {
                     "markdownMimePreferred=true bomRemoved=true lineEndingsNormalized=true surroundingSourceStable=true undoRedo=true"
                 }
 
+                case("ordinary-sibling-paste-delegates-to-platform") {
+                    val ordinaryProvider = FileEditorProviderManager.getInstance().getProvider("text-editor")
+                        ?: error("registered ordinary text editor provider is unavailable")
+                    // Use the same maintained platform text provider and acceptance contract as
+                    // the image import probe. This constructs a sibling without relying on tab UI.
+                    val accepts = if (ordinaryProvider.acceptRequiresReadAction()) {
+                        ReadAction.computeBlocking<Boolean, RuntimeException> { ordinaryProvider.accept(project, fixture.file) }
+                    } else ordinaryProvider.accept(project, fixture.file)
+                    check(accepts) { "ordinary provider did not accept the same Markdown file" }
+                    val created = ordinaryProvider.createEditor(project, fixture.file)
+                    try {
+                        check(created is TextEditor)
+                        val editor = created.editor
+                        check(editor !== first.editor && editor.document === first.editor.document)
+                        check(!NativeOwnedEditor.owns(editor) && NativeOwnedEditor.owns(first.editor))
+                        val before = fixture.document.text
+                        val firstOffset = fixture.outsidePasteOffset
+                        val secondOffset = before.indexOf(STRONG_TARGET_TOKEN)
+                        val plain = "plain-sibling"
+                        val markdown = "**must-not-win-sibling**"
+
+                        resetCarets(editor)
+                        editor.caretModel.moveToOffset(firstOffset)
+                        val singleExpected = before.substring(0, firstOffset) + plain + before.substring(firstOffset)
+                        registeredPaste(editor, MarkdownTransferable(markdown, plain))
+                        check(fixture.document.text == singleExpected) { "ordinary single-caret paste did not remain literal" }
+                        proveUndoRedo(created, before, singleExpected)
+                        restoreAndSave(before)
+
+                        resetCarets(editor)
+                        editor.caretModel.moveToOffset(firstOffset)
+                        requireNotNull(editor.caretModel.addCaret(editor.offsetToVisualPosition(secondOffset)))
+                        val carets = CaretStateTransferableData(intArrayOf(0), intArrayOf(plain.length))
+                        val multiExpected = before.substring(0, firstOffset) + plain +
+                            before.substring(firstOffset, secondOffset) + plain + before.substring(secondOffset)
+                        registeredPaste(editor, MarkdownTransferable(markdown, plain, carets), expectedSourceCarets = 1)
+                        check(fixture.document.text == multiExpected) { "ordinary multicaret paste did not retain platform duplication" }
+                        check(editor.caretModel.caretCount == 2)
+                        proveUndoRedo(created, before, multiExpected)
+                        restoreAndSave(before)
+                        "sharedDocument=true ordinarySingleLiteral=true ordinaryMulticaretLiteral=true sourceCarets=1 editorPasteAction=true undoRedo=true sourceStable=true"
+                    } finally {
+                        ordinaryProvider.disposeEditor(created)
+                    }
+                }
+
                 case("markdown-like-plain-payload-only") {
                     val editor = first.editor
                     resetCarets(editor)
@@ -162,7 +217,7 @@ internal object NativeEditingProbe {
                     resetCarets(editor)
                     val sourceBefore = fixture.document.text
                     val firstOffset = fixture.outsidePasteOffset
-                    val secondOffset = sourceBefore.indexOf("strong-target")
+                    val secondOffset = sourceBefore.indexOf(STRONG_TARGET_TOKEN)
                     check(firstOffset in 0 until secondOffset)
 
                     editor.caretModel.moveToOffset(firstOffset)
@@ -214,18 +269,18 @@ internal object NativeEditingProbe {
                     val editor = first.editor
                     resetCarets(editor)
                     val sourceBefore = fixture.document.text
-                    val start = sourceBefore.indexOf("strong-target")
-                    val end = start + "strong-target".length
+                    val start = sourceBefore.indexOf(STRONG_TARGET_TOKEN)
+                    val end = start + STRONG_TARGET_TOKEN.length
                     check(start >= 0)
                     editor.caretModel.primaryCaret.setSelection(start, end)
-                    val expected = sourceBefore.substring(0, start) + "**strong-target**" + sourceBefore.substring(end)
+                    val expected = sourceBefore.substring(0, start) + "**$STRONG_TARGET_TOKEN**" + sourceBefore.substring(end)
 
                     check(
                         NativeMarkdownRichEdit.apply(project, editor, NativeMarkdownRichEditKind.STRONG) ==
                             NativeMarkdownRichEditResult.APPLIED
                     )
                     check(fixture.document.text == expected)
-                    check(editor.selectionModel.selectedText == "strong-target")
+                    check(editor.selectionModel.selectedText == STRONG_TARGET_TOKEN)
                     proveUndoRedo(first.fileEditor, sourceBefore, expected)
                     restoreAndSave(sourceBefore)
                     "sourceLocal=true command=true dirty=true undo=true redo=true selectionPreserved=true"
@@ -435,6 +490,29 @@ internal object NativeEditingProbe {
                 }
         }
 
+        private fun registeredPaste(editor: Editor, transferable: Transferable, expectedSourceCarets: Int? = null) {
+            val clipboard = CopyPasteManager.getInstance()
+            clipboard.setContents(transferable)
+            val active = checkNotNull(clipboard.getContents())
+            check(active.getTransferData(DataFlavor.stringFlavor) == transferable.getTransferData(DataFlavor.stringFlavor))
+            check(active.getTransferData(MARKDOWN_FLAVOR) == transferable.getTransferData(MARKDOWN_FLAVOR))
+            if (expectedSourceCarets != null) {
+                check(CaretStateTransferableData.getFrom(active)?.caretCount == expectedSourceCarets) {
+                    "active clipboard lost the source-caret metadata required by the ownership counterexample"
+                }
+            }
+            val context = SimpleDataContext.builder()
+                .add(CommonDataKeys.PROJECT, project)
+                .add(CommonDataKeys.EDITOR, editor)
+                .add(CommonDataKeys.VIRTUAL_FILE, fixture.file)
+                .add(PasteAction.TRANSFERABLE_PROVIDER, Producer { active })
+                .build()
+            val action = ActionManager.getInstance().getAction(IdeActions.ACTION_EDITOR_PASTE) as? EditorAction
+                ?: error("registered EditorPaste action is unavailable")
+            // The platform action, not a synthetic WriteCommandAction, owns the edit and Undo.
+            action.actionPerformed(editor, context)
+        }
+
         private fun proveUndoRedo(fileEditor: TextEditor, before: String, after: String) {
             val undoManager = UndoManager.getInstance(project)
             check(undoManager.isUndoAvailable(fileEditor))
@@ -549,15 +627,22 @@ internal object NativeEditingProbe {
     private class MarkdownTransferable(
         private val markdown: String,
         private val plain: String,
+        private val caretState: CaretStateTransferableData? = null,
     ) : Transferable {
-        override fun getTransferDataFlavors(): Array<DataFlavor> = arrayOf(MARKDOWN_FLAVOR, DataFlavor.stringFlavor)
+        private val flavors = buildList {
+            add(MARKDOWN_FLAVOR)
+            add(DataFlavor.stringFlavor)
+            if (caretState != null) add(CaretStateTransferableData.FLAVOR)
+        }.toTypedArray()
 
-        override fun isDataFlavorSupported(flavor: DataFlavor): Boolean =
-            flavor == MARKDOWN_FLAVOR || flavor == DataFlavor.stringFlavor
+        override fun getTransferDataFlavors(): Array<DataFlavor> = flavors.copyOf()
+
+        override fun isDataFlavorSupported(flavor: DataFlavor): Boolean = flavors.any { it == flavor }
 
         override fun getTransferData(flavor: DataFlavor): Any = when (flavor) {
             MARKDOWN_FLAVOR -> markdown
             DataFlavor.stringFlavor -> plain
+            CaretStateTransferableData.FLAVOR -> caretState ?: throw java.awt.datatransfer.UnsupportedFlavorException(flavor)
             else -> throw java.awt.datatransfer.UnsupportedFlavorException(flavor)
         }
     }

@@ -121,7 +121,7 @@ internal class MarkFlowOwnedNativeFileEditor(
         liveEditors.incrementAndGet()
         try {
             presentationAttached = NativeMarkFlowProductionLifecycle.attachOwned(editor, planner)
-            NativeImagePasteOwner.register(editor)
+            NativeOwnedEditor.register(editor)
         } catch (failure: Throwable) {
             val cleanup = runCatching { dispose() }.exceptionOrNull()
             throw if (cleanup == null) failure else combineNativePresentationFailures(failure, cleanup)
@@ -249,7 +249,7 @@ internal class MarkFlowOwnedNativeFileEditor(
         // destroys its exact editor even when an earlier cleanup throws.
         completeNativePresentationDisposal(
             { cancelViewportRestoreRegistration() },
-            { NativeImagePasteOwner.unregister(editor) },
+            { NativeOwnedEditor.unregister(editor) },
             {
                 if (presentationAttached) {
                     presentationAttached = false

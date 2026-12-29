@@ -9,16 +9,16 @@ import com.intellij.openapi.actionSystem.AnAction
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.actionSystem.DataContext
+import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.EDT
-import com.intellij.openapi.application.readAction
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.FileDropEvent
 import com.intellij.openapi.editor.FileDropHandler
 import com.intellij.openapi.editor.actions.PasteAction
+import com.intellij.openapi.editor.ex.DocumentEx
 import com.intellij.openapi.fileChooser.FileChooser
 import com.intellij.openapi.fileChooser.FileChooserDescriptor
 import com.intellij.openapi.fileEditor.FileDocumentManager
-import com.intellij.openapi.util.Key
 import com.intellij.openapi.vfs.VirtualFile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -26,20 +26,6 @@ import java.awt.Image
 import java.awt.datatransfer.DataFlavor
 import java.awt.datatransfer.Transferable
 import java.io.File
-
-/**
- * Clipboard ownership belongs to the MarkFlow shell's exact Editor, even when presentation could
- * not attach. A sibling provider can share the same Markdown Document without sharing this marker.
- */
-internal object NativeImagePasteOwner {
-    private val key = Key.create<Boolean>("com.algorist.markflow.native.image.paste.owner")
-
-    fun register(editor: Editor) = editor.putUserData(key, true)
-
-    fun unregister(editor: Editor) = editor.putUserData(key, null)
-
-    fun owns(editor: Editor): Boolean = !editor.isDisposed && editor.getUserData(key) == true
-}
 
 /** Exact-active-transferable clipboard adapter for #151. Plain text never grants file authority. */
 class NativeImageImportPasteProvider : PasteProvider {
@@ -67,29 +53,95 @@ class NativeImageImportPasteProvider : PasteProvider {
     override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
 
     private fun canPasteInto(editor: Editor): Boolean =
-        NativeImagePasteOwner.owns(editor) &&
+        NativeOwnedEditor.owns(editor) &&
             !editor.isViewer && !editor.isColumnMode &&
             editor.caretModel.caretCount == 1 && isSupportedEditor(editor)
 }
 
-/** Maintained IntelliJ 2026.2 file-drop extension. The platform's current caret is the drop offset. */
+/** Coherent ownership, source identity, and caret coordinates captured under a read action. */
+internal data class NativeImageDropTarget(
+    val editor: Editor,
+    val document: DocumentEx,
+    val modificationStamp: Long,
+    val modificationSequence: Int,
+    val caretCount: Int,
+    val insertionOffset: Int,
+    val selectionStart: Int,
+    val selectionEnd: Int,
+) {
+    // Undo can restore a Document's original stamp. The monotonic sequence also rejects an
+    // intervening edit followed by Undo, and matching caret state rejects a moved caret or
+    // changed selection without a document edit, aligning with the clipboard target contract.
+    fun matches(): Boolean {
+        if (!NativeOwnedEditor.owns(editor) || editor.document !== document ||
+            document.modificationStamp != modificationStamp ||
+            document.modificationSequence != modificationSequence ||
+            editor.caretModel.caretCount != caretCount
+        ) return false
+        val caret = editor.caretModel.currentCaret
+        return caret.offset == insertionOffset &&
+            caret.selectionStart == selectionStart &&
+            caret.selectionEnd == selectionEnd
+    }
+
+    companion object {
+        fun capture(editor: Editor): NativeImageDropTarget? {
+            val document = editor.document as? DocumentEx ?: return null
+            val caret = editor.caretModel.currentCaret
+            return NativeImageDropTarget(
+                editor = editor,
+                document = document,
+                modificationStamp = document.modificationStamp,
+                modificationSequence = document.modificationSequence,
+                caretCount = editor.caretModel.caretCount,
+                insertionOffset = caret.offset,
+                selectionStart = caret.selectionStart,
+                selectionEnd = caret.selectionEnd,
+            )
+        }
+    }
+}
+
+/** Maintained IntelliJ file-drop extension. The platform's current caret is the drop offset. */
 class NativeImageFileDropHandler : FileDropHandler {
     override suspend fun handleDrop(e: FileDropEvent): Boolean {
         val editor = e.editor ?: return false
-        val dropOffset = editor.caretModel.offset
         val droppedFiles = e.files.toList()
-        val applicable = readAction {
-            isSupportedEditor(editor) && droppedFiles.isNotEmpty() &&
-                droppedFiles.all { file -> NativeImageImportTransferable.isSupportedImageFilename(file.name) }
+        if (droppedFiles.isEmpty() || droppedFiles.any { file -> !NativeImageImportTransferable.isSupportedImageFilename(file.name) }) {
+            return false
         }
-        if (!applicable) return false
-
+        val app = ApplicationManager.getApplication()
+        if (app.isDispatchThread) {
+            val target = captureApplicableDropTarget(editor) ?: return false
+            return completeAcceptedDrop(target, droppedFiles)
+        }
         return withContext(Dispatchers.EDT) {
-            if (editor.isDisposed) return@withContext true
-            val inputs = droppedFiles.map { file -> NativeImageImportInput.LocalFile(file.toPath()) }
-            showFailure(editor, NativeImageImportService.import(editor, inputs, dropOffset))
-            true
+            val target = captureApplicableDropTarget(editor) ?: return@withContext false
+            completeAcceptedDrop(target, droppedFiles)
         }
+    }
+
+    private fun captureApplicableDropTarget(editor: Editor): NativeImageDropTarget? =
+        ApplicationManager.getApplication().runReadAction<NativeImageDropTarget?, RuntimeException> {
+            if (NativeOwnedEditor.owns(editor) && isSupportedEditor(editor)) {
+                NativeImageDropTarget.capture(editor)
+            } else {
+                null
+            }
+        }
+
+    internal fun completeAcceptedDrop(target: NativeImageDropTarget, droppedFiles: List<File>): Boolean {
+        val editor = target.editor
+        // An accepted drop whose target has closed must not propagate to other platform handlers.
+        // The default fallback may open the files even though no editor remains available.
+        if (editor.isDisposed) return true
+        if (!NativeOwnedEditor.owns(editor) || !isSupportedEditor(editor)) return false
+        // A stale source target is a handled failure, not a request for the platform to insert
+        // an image link at a different position. The service checks the captured stamp before I/O.
+        val inputs = droppedFiles.map { file -> NativeImageImportInput.LocalFile(file.toPath()) }
+        val result = NativeImageImportService.importDrop(target, inputs)
+        if (NativeOwnedEditor.owns(editor)) showFailure(editor, result)
+        return true
     }
 }
 

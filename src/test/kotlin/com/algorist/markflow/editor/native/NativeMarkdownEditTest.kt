@@ -1,6 +1,8 @@
 package com.algorist.markflow.editor.native
 
+import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.ide.CopyPasteManager
+import com.intellij.openapi.util.Disposer
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import java.awt.datatransfer.DataFlavor
 import java.awt.datatransfer.Transferable
@@ -53,8 +55,8 @@ class NativeMarkdownEditTest : BasePlatformTestCase() {
     }
 
     fun testPreprocessorUsesCapturedActiveTransferableInsteadOfMatchingGlobalClipboard() {
-        myFixture.configureByText("bridge.md", "target")
-        val editor = myFixture.editor
+        myFixture.configureByText("bridge.md", TARGET_TEXT)
+        val editor = ownedEditor()
         editor.caretModel.moveToOffset(0)
         val active = TestMarkdownTransferable(markdown = "**active**", plain = "same plain")
         val conflictingGlobal = TestMarkdownTransferable(markdown = "**global**", plain = "same plain")
@@ -78,6 +80,37 @@ class NativeMarkdownEditTest : BasePlatformTestCase() {
         }
     }
 
+    fun testPreprocessorDeclinesUnownedMarkdownSiblingAndPlainTextWithoutLeavingBridgePayload() {
+        myFixture.configureByText("sibling.md", TARGET_TEXT)
+        val ordinary = myFixture.editor
+        val owned = ownedEditor()
+        assertSame(ordinary.document, owned.document)
+        val transfer = TestMarkdownTransferable(markdown = "**rich**", plain = ORDINARY_PLAIN)
+        val processor = NativeMarkdownPastePreProcessor()
+        try {
+            NativePasteTransferableCapturePostProcessor().extractTransferableData(transfer)
+            assertEquals(ORDINARY_PLAIN, processor.preprocessOnPaste(project, myFixture.file, ordinary, ORDINARY_PLAIN, null))
+            assertNull(NativePasteTransferableBridge.take())
+            NativePasteTransferableCapturePostProcessor().extractTransferableData(transfer)
+            assertEquals("**rich**", processor.preprocessOnPaste(project, myFixture.file, owned, ORDINARY_PLAIN, null))
+            assertNull(NativePasteTransferableBridge.take())
+            assertEquals(TARGET_TEXT, owned.document.text)
+            myFixture.configureByText("ordinary.txt", PLAIN_TEXT)
+            NativePasteTransferableCapturePostProcessor().extractTransferableData(transfer)
+            assertEquals(ORDINARY_PLAIN, processor.preprocessOnPaste(project, myFixture.file, myFixture.editor, ORDINARY_PLAIN, null))
+            assertNull(NativePasteTransferableBridge.take())
+            assertEquals(PLAIN_TEXT, myFixture.editor.document.text)
+        } finally {
+            NativePasteTransferableBridge.clear()
+        }
+    }
+
+    private fun ownedEditor(): Editor {
+        val owner = MarkFlowOwnedNativeFileEditor(project, checkNotNull(myFixture.file.virtualFile))
+        Disposer.register(testRootDisposable, owner)
+        return owner.editor
+    }
+
     fun testClipboardAuxiliaryPayloadsAreBoundedBeforeUse() {
         assertEquals("12345678", NativeMarkdownClipboard.readBounded(StringReader("12345678"), 8))
         assertNull(NativeMarkdownClipboard.readBounded(StringReader("123456789"), 8))
@@ -85,12 +118,12 @@ class NativeMarkdownEditTest : BasePlatformTestCase() {
 
         val oversizedMarkdown = TestMarkdownTransferable(
             markdown = "123456789",
-            plain = "plain",
+            plain = PLAIN_TEXT,
         )
         assertNull(
             NativeMarkdownClipboard.readMarkdownForPlatformText(
                 oversizedMarkdown,
-                platformText = "plain",
+                platformText = PLAIN_TEXT,
                 maxChars = 8,
             ),
         )
@@ -157,7 +190,7 @@ outside tail
 
     fun testPreprocessorDelegatesUnchangedWhenEditorHasMultipleCarets() {
         myFixture.configureByText("paste-multi.md", "first line\nsecond line\n")
-        val editor = myFixture.editor
+        val editor = ownedEditor()
         editor.caretModel.moveToOffset(1)
         requireNotNull(editor.caretModel.addCaret(editor.offsetToVisualPosition(12)))
         assertEquals(2, editor.caretModel.caretCount)
@@ -315,5 +348,11 @@ outside tail
             DataFlavor.stringFlavor -> plain
             else -> throw UnsupportedFlavorException(flavor)
         }
+    }
+
+    private companion object {
+        const val TARGET_TEXT = "target"
+        const val ORDINARY_PLAIN = "ordinary"
+        const val PLAIN_TEXT = "plain"
     }
 }

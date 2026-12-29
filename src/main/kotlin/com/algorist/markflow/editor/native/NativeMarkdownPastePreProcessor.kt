@@ -39,13 +39,14 @@ class NativeMarkdownPastePreProcessor : CopyPastePreProcessor {
         text: String,
         rawText: RawText?,
     ): String {
+        // The global bridge captured the exact Transferable for this PasteHandler invocation.
+        // Consume it even when declining the editor, so a sibling tab cannot leave its payload
+        // behind for a later paste in the MarkFlow-owned editor.
+        val activeTransferable = NativePasteTransferableBridge.take()
+        if (!NativeOwnedEditor.owns(editor) || editor.isViewer) return text
         val virtualFile = file.virtualFile ?: return text
         if (!MarkFlowFileSupport.isMarkFlowTarget(virtualFile)) return text
         if (editor.caretModel.caretCount != 1) return text
-
-        // The bridge captured the exact Transferable used by this PasteHandler invocation. Consume
-        // it before parsing so cancellation cannot leave an active-paste payload behind.
-        val activeTransferable = NativePasteTransferableBridge.take()
         val source = editor.document.immutableCharSequence.toString()
         val locations = editor.caretModel.allCarets.map { caret ->
             NativePasteLocation(

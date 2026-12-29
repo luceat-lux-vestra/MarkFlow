@@ -1,9 +1,19 @@
 package com.algorist.markflow.editor.native
 
+import com.intellij.openapi.actionSystem.ActionManager
+import com.intellij.openapi.actionSystem.CommonDataKeys
+import com.intellij.openapi.actionSystem.IdeActions
+import com.intellij.openapi.actionSystem.impl.SimpleDataContext
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.editor.CaretStateTransferableData
+import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.EditorCopyPasteHelper
+import com.intellij.openapi.editor.actionSystem.EditorAction
+import com.intellij.openapi.editor.actions.PasteAction
 import com.intellij.openapi.editor.ex.EditorEx
+import com.intellij.openapi.ide.CopyPasteManager
+import com.intellij.openapi.util.Disposer
+import com.intellij.util.Producer
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import java.awt.datatransfer.DataFlavor
 import java.awt.datatransfer.Transferable
@@ -13,7 +23,7 @@ class NativeMarkdownDeferredPasteHandlerTest : BasePlatformTestCase() {
     fun testMulticaretWithoutSourceCaretMetadataDelegatesPlatformSegmentation() {
         val file = myFixture.tempDirFixture.createFile("multi.md", "first\nsecond\n")
         myFixture.configureFromExistingVirtualFile(file)
-        val editor = myFixture.editor
+        val editor = ownedEditor()
         editor.caretModel.moveToOffset(0)
         requireNotNull(editor.caretModel.addCaret(editor.offsetToVisualPosition(6)))
         assertEquals(2, editor.caretModel.caretCount)
@@ -30,7 +40,7 @@ class NativeMarkdownDeferredPasteHandlerTest : BasePlatformTestCase() {
     fun testSingleSourceCaretMetadataKeepsPlatformDuplicateSemantics() {
         val file = myFixture.tempDirFixture.createFile("single-source.md", "a\nb\n")
         myFixture.configureFromExistingVirtualFile(file)
-        val editor = myFixture.editor
+        val editor = ownedEditor()
         editor.caretModel.moveToOffset(0)
         requireNotNull(editor.caretModel.addCaret(editor.offsetToVisualPosition(2)))
 
@@ -54,7 +64,7 @@ class NativeMarkdownDeferredPasteHandlerTest : BasePlatformTestCase() {
     fun testMultipleSourceCaretMetadataDelegatesUnchangedBecauseOffsetsOwnOriginalString() {
         val file = myFixture.tempDirFixture.createFile("source-multi.md", "a\nb\n")
         myFixture.configureFromExistingVirtualFile(file)
-        val editor = myFixture.editor
+        val editor = ownedEditor()
         editor.caretModel.moveToOffset(0)
         requireNotNull(editor.caretModel.addCaret(editor.offsetToVisualPosition(2)))
 
@@ -77,7 +87,7 @@ tail
 """
         val file = myFixture.tempDirFixture.createFile("code.md", source)
         myFixture.configureFromExistingVirtualFile(file)
-        val editor = myFixture.editor
+        val editor = ownedEditor()
         val outside = source.indexOf("outside")
         val inside = source.indexOf("code") + 1
         editor.caretModel.moveToOffset(outside)
@@ -101,7 +111,7 @@ tail
 """
         val file = myFixture.tempDirFixture.createFile("column.md", source)
         myFixture.configureFromExistingVirtualFile(file)
-        val editor = myFixture.editor
+        val editor = ownedEditor()
         (editor as EditorEx).setColumnMode(true)
         editor.caretModel.moveToLogicalPosition(com.intellij.openapi.editor.LogicalPosition(0, 1))
 
@@ -118,7 +128,7 @@ tail
     fun testNonMarkdownPlainPayloadDelegatesExactTransferable() {
         val file = myFixture.tempDirFixture.createFile("plain.md", "a\nb\n")
         myFixture.configureFromExistingVirtualFile(file)
-        val editor = myFixture.editor
+        val editor = ownedEditor()
         editor.caretModel.moveToOffset(0)
         requireNotNull(editor.caretModel.addCaret(editor.offsetToVisualPosition(2)))
 
@@ -127,6 +137,74 @@ tail
 
         assertEquals(NativeDeferredPasteDisposition.DELEGATE_UNCHANGED, preparation.disposition)
         assertSame(original, preparation.transferable)
+    }
+
+    fun testUnownedSiblingKeepsExactTransferableEvenWithCompatibleCaretMetadata() {
+        val file = myFixture.tempDirFixture.createFile("sibling.md", "a\nb\n")
+        myFixture.configureFromExistingVirtualFile(file)
+        val ordinary = myFixture.editor
+        val owned = ownedEditor()
+        assertSame(ordinary.document, owned.document)
+        for (editor in listOf(ordinary, owned)) {
+            editor.caretModel.moveToOffset(0)
+            requireNotNull(editor.caretModel.addCaret(editor.offsetToVisualPosition(2)))
+        }
+        val caretData = CaretStateTransferableData(intArrayOf(0), intArrayOf(5))
+        val transfer = TestTransferable("**rich**", "plain", caretData)
+        val ordinaryPreparation = NativeDeferredMarkdownPaste.prepare(ordinary, transfer)
+        assertEquals(NativeDeferredPasteDisposition.NOT_DEFERRED, ordinaryPreparation.disposition)
+        assertSame(transfer, ordinaryPreparation.transferable)
+        assertEquals(NativeDeferredPasteDisposition.TRANSFORMED, NativeDeferredMarkdownPaste.prepare(owned, transfer).disposition)
+        assertEquals("a\nb\n", ordinary.document.text)
+    }
+
+    fun testRegisteredEditorPasteSingleCaretKeepsOrdinarySiblingLiteralAndOwnedMarkdownPreferred() {
+        assertRegisteredEditorPasteOwnership(multicaret = false)
+    }
+
+    fun testRegisteredEditorPasteMulticaretKeepsOrdinarySiblingLiteralAndOwnedMarkdownPreferred() {
+        assertRegisteredEditorPasteOwnership(multicaret = true)
+    }
+
+    private fun assertRegisteredEditorPasteOwnership(multicaret: Boolean) {
+        val source = "A\nB\n"
+        val file = myFixture.tempDirFixture.createFile("action.md", source)
+        myFixture.configureFromExistingVirtualFile(file)
+        val ordinary = myFixture.editor
+        val owned = ownedEditor()
+        assertSame(ordinary.document, owned.document)
+        assertFalse(NativeOwnedEditor.owns(ordinary))
+        assertTrue(NativeOwnedEditor.owns(owned))
+        val transfer = TestTransferable(
+            "**rich**", "plain",
+            if (multicaret) CaretStateTransferableData(intArrayOf(0), intArrayOf(5)) else null,
+        )
+        fun pasteAtCarets(editor: Editor, expected: String) {
+            editor.caretModel.removeSecondaryCarets()
+            editor.selectionModel.removeSelection()
+            editor.caretModel.moveToOffset(0)
+            if (multicaret) requireNotNull(editor.caretModel.addCaret(editor.offsetToVisualPosition(2)))
+            CopyPasteManager.getInstance().setContents(transfer)
+            val context = SimpleDataContext.builder()
+                .add(CommonDataKeys.PROJECT, project)
+                .add(CommonDataKeys.EDITOR, editor)
+                .add(CommonDataKeys.VIRTUAL_FILE, file)
+                .add(CommonDataKeys.PSI_FILE, myFixture.file)
+                .add(PasteAction.TRANSFERABLE_PROVIDER, Producer { transfer })
+                .build()
+            val action = ActionManager.getInstance().getAction(IdeActions.ACTION_EDITOR_PASTE) as EditorAction
+            action.actionPerformed(editor, context)
+            assertEquals(expected, editor.document.text)
+        }
+        pasteAtCarets(ordinary, if (multicaret) "plainA\nplainB\n" else "plainA\nB\n")
+        WriteCommandAction.runWriteCommandAction(project) { ordinary.document.setText(source) }
+        pasteAtCarets(owned, if (multicaret) "**rich**A\n**rich**B\n" else "**rich**A\nB\n")
+    }
+
+    private fun ownedEditor(): Editor {
+        val owner = MarkFlowOwnedNativeFileEditor(project, checkNotNull(myFixture.file.virtualFile))
+        Disposer.register(testRootDisposable, owner)
+        return owner.editor
     }
 
     private class TestTransferable(
