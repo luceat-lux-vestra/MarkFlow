@@ -42,6 +42,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal object NativeEditingProbe {
     const val OUTPUT_PROPERTY = "markflow.nativeEditingProbe.output"
     const val SELECTED_SHELL = "MARKFLOW_OWNED_NATIVE_FILE_EDITOR_PRODUCTION"
+    private const val STRONG_TARGET_TOKEN = "strong-target"
 
     private val started = AtomicBoolean(false)
 
@@ -140,7 +141,7 @@ internal object NativeEditingProbe {
                         check(!NativeOwnedEditor.owns(editor) && NativeOwnedEditor.owns(first.editor))
                         val before = fixture.document.text
                         val firstOffset = fixture.outsidePasteOffset
-                        val secondOffset = before.indexOf("strong-target")
+                        val secondOffset = before.indexOf(STRONG_TARGET_TOKEN)
                         val plain = "plain-sibling"
                         val markdown = "**must-not-win-sibling**"
 
@@ -216,7 +217,7 @@ internal object NativeEditingProbe {
                     resetCarets(editor)
                     val sourceBefore = fixture.document.text
                     val firstOffset = fixture.outsidePasteOffset
-                    val secondOffset = sourceBefore.indexOf("strong-target")
+                    val secondOffset = sourceBefore.indexOf(STRONG_TARGET_TOKEN)
                     check(firstOffset in 0 until secondOffset)
 
                     editor.caretModel.moveToOffset(firstOffset)
@@ -268,18 +269,18 @@ internal object NativeEditingProbe {
                     val editor = first.editor
                     resetCarets(editor)
                     val sourceBefore = fixture.document.text
-                    val start = sourceBefore.indexOf("strong-target")
-                    val end = start + "strong-target".length
+                    val start = sourceBefore.indexOf(STRONG_TARGET_TOKEN)
+                    val end = start + STRONG_TARGET_TOKEN.length
                     check(start >= 0)
                     editor.caretModel.primaryCaret.setSelection(start, end)
-                    val expected = sourceBefore.substring(0, start) + "**strong-target**" + sourceBefore.substring(end)
+                    val expected = sourceBefore.substring(0, start) + "**$STRONG_TARGET_TOKEN**" + sourceBefore.substring(end)
 
                     check(
                         NativeMarkdownRichEdit.apply(project, editor, NativeMarkdownRichEditKind.STRONG) ==
                             NativeMarkdownRichEditResult.APPLIED
                     )
                     check(fixture.document.text == expected)
-                    check(editor.selectionModel.selectedText == "strong-target")
+                    check(editor.selectionModel.selectedText == STRONG_TARGET_TOKEN)
                     proveUndoRedo(first.fileEditor, sourceBefore, expected)
                     restoreAndSave(sourceBefore)
                     "sourceLocal=true command=true dirty=true undo=true redo=true selectionPreserved=true"

@@ -319,6 +319,8 @@ internal object NativeImageImportService {
 
         val created = mutableListOf<CreatedAsset>()
         var createdAssetsDirectory: VirtualFile? = null
+        var copyCompleted = false
+        var handledFailure: NativeImageImportResult.Failure? = null
         try {
             ApplicationManager.getApplication().runWriteAction {
                 if (hasGuardedRange(document, insertionStart, insertionEnd)) throw GuardedImportTargetException()
@@ -380,6 +382,7 @@ internal object NativeImageImportService {
                     }
                 }
             }
+            copyCompleted = true
         } catch (cancelled: ProcessCanceledException) {
             val rollback = rollbackCreated(created, createdAssetsDirectory, hooks)
             if (rollback.isNotEmpty()) {
@@ -389,55 +392,34 @@ internal object NativeImageImportService {
                     ),
                 )
             }
+            copyCompleted = true
             throw cancelled
-        } catch (cause: Exception) {
-            val isExpectedFailure = cause is GuardedImportTargetException ||
-                cause is DropTargetChangedException ||
-                cause is IOException ||
-                cause is SecurityException ||
-                cause is InvalidVirtualFileAccessException
-            if (!isExpectedFailure) {
-                runCatching { rollbackCreated(created, createdAssetsDirectory, hooks) }
-                    .onSuccess { rollback ->
-                        if (rollback.isNotEmpty()) {
-                            cause.addSuppressed(
-                                IllegalStateException(
-                                    "Image import failure cleanup left orphaned relative paths: ${rollback.joinToString(", ")}",
-                                ),
-                            )
-                        }
-                    }
-                    .onFailure { cleanupFailure -> cause.addSuppressed(cleanupFailure) }
-                throw cause
+        } catch (_: GuardedImportTargetException) {
+            handledFailure = rollbackAssetCopyFailure(
+                created,
+                createdAssetsDirectory,
+                hooks,
+                failure(NativeImageImportFailureCode.READ_ONLY, "The image insertion range became read-only."),
+            )
+        } catch (_: DropTargetChangedException) {
+            handledFailure = rollbackAssetCopyFailure(
+                created,
+                createdAssetsDirectory,
+                hooks,
+                staleDropFailure(),
+            )
+        } catch (_: IOException) {
+            handledFailure = rollbackAssetCopyFailure(created, createdAssetsDirectory, hooks, copyFailedResult())
+        } catch (_: SecurityException) {
+            handledFailure = rollbackAssetCopyFailure(created, createdAssetsDirectory, hooks, copyFailedResult())
+        } catch (_: InvalidVirtualFileAccessException) {
+            handledFailure = rollbackAssetCopyFailure(created, createdAssetsDirectory, hooks, copyFailedResult())
+        } finally {
+            if (!copyCompleted && handledFailure == null) {
+                rollbackCreated(created, createdAssetsDirectory, hooks)
             }
-            val rollback = rollbackCreated(created, createdAssetsDirectory, hooks)
-            return if (rollback.isEmpty()) {
-                when (cause) {
-                    is GuardedImportTargetException -> failure(NativeImageImportFailureCode.READ_ONLY, "The image insertion range became read-only.")
-                    is DropTargetChangedException -> staleDropFailure()
-                    else -> failure(NativeImageImportFailureCode.COPY_FAILED, "The image file could not be copied into the document assets directory.")
-                }
-            } else {
-                NativeImageImportResult.Failure(
-                    NativeImageImportFailureCode.ROLLBACK_FAILED,
-                    "Image import failed and one or more newly-created assets could not be removed.",
-                    rollback,
-                )
-            }
-        } catch (unexpected: Throwable) {
-            runCatching { rollbackCreated(created, createdAssetsDirectory, hooks) }
-                .onSuccess { rollback ->
-                    if (rollback.isNotEmpty()) {
-                        unexpected.addSuppressed(
-                            IllegalStateException(
-                                "Image import error cleanup left orphaned relative paths: ${rollback.joinToString(", ")}",
-                            ),
-                        )
-                    }
-                }
-                .onFailure { cleanupFailure -> unexpected.addSuppressed(cleanupFailure) }
-            throw unexpected
         }
+        if (handledFailure != null) return handledFailure
 
         // Revalidate exact final targets from VFS-visible bytes before source edit. Linked-in-place
         // assets continue through #147's full real-path containment resolver.
@@ -782,6 +764,29 @@ internal object NativeImageImportService {
         NativeImageImportFailureCode.SOURCE_CHANGED,
         "The Markdown document changed before the image drop could start. Drop the image again.",
     )
+
+    private fun copyFailedResult(): NativeImageImportResult.Failure = failure(
+        NativeImageImportFailureCode.COPY_FAILED,
+        "The image file could not be copied into the document assets directory.",
+    )
+
+    private fun rollbackAssetCopyFailure(
+        created: List<CreatedAsset>,
+        createdAssetsDirectory: VirtualFile?,
+        hooks: NativeImageImportTestHooks,
+        expectedFailure: NativeImageImportResult.Failure,
+    ): NativeImageImportResult.Failure {
+        val rollback = rollbackCreated(created, createdAssetsDirectory, hooks)
+        return if (rollback.isEmpty()) {
+            expectedFailure
+        } else {
+            NativeImageImportResult.Failure(
+                NativeImageImportFailureCode.ROLLBACK_FAILED,
+                "Image import failed and one or more newly-created assets could not be removed.",
+                rollback,
+            )
+        }
+    }
 
     /**
      * A clipboard file list grants a path, not immutable file contents. The selected identity is

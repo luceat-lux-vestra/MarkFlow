@@ -55,7 +55,7 @@ class NativeMarkdownEditTest : BasePlatformTestCase() {
     }
 
     fun testPreprocessorUsesCapturedActiveTransferableInsteadOfMatchingGlobalClipboard() {
-        myFixture.configureByText("bridge.md", "target")
+        myFixture.configureByText("bridge.md", TARGET_TEXT)
         val editor = ownedEditor()
         editor.caretModel.moveToOffset(0)
         val active = TestMarkdownTransferable(markdown = "**active**", plain = "same plain")
@@ -81,25 +81,25 @@ class NativeMarkdownEditTest : BasePlatformTestCase() {
     }
 
     fun testPreprocessorDeclinesUnownedMarkdownSiblingAndPlainTextWithoutLeavingBridgePayload() {
-        myFixture.configureByText("sibling.md", "target")
+        myFixture.configureByText("sibling.md", TARGET_TEXT)
         val ordinary = myFixture.editor
         val owned = ownedEditor()
         assertSame(ordinary.document, owned.document)
-        val transfer = TestMarkdownTransferable(markdown = "**rich**", plain = "ordinary")
+        val transfer = TestMarkdownTransferable(markdown = "**rich**", plain = ORDINARY_PLAIN)
         val processor = NativeMarkdownPastePreProcessor()
         try {
             NativePasteTransferableCapturePostProcessor().extractTransferableData(transfer)
-            assertEquals("ordinary", processor.preprocessOnPaste(project, myFixture.file, ordinary, "ordinary", null))
+            assertEquals(ORDINARY_PLAIN, processor.preprocessOnPaste(project, myFixture.file, ordinary, ORDINARY_PLAIN, null))
             assertNull(NativePasteTransferableBridge.take())
             NativePasteTransferableCapturePostProcessor().extractTransferableData(transfer)
-            assertEquals("**rich**", processor.preprocessOnPaste(project, myFixture.file, owned, "ordinary", null))
+            assertEquals("**rich**", processor.preprocessOnPaste(project, myFixture.file, owned, ORDINARY_PLAIN, null))
             assertNull(NativePasteTransferableBridge.take())
-            assertEquals("target", owned.document.text)
-            myFixture.configureByText("ordinary.txt", "plain")
+            assertEquals(TARGET_TEXT, owned.document.text)
+            myFixture.configureByText("ordinary.txt", PLAIN_TEXT)
             NativePasteTransferableCapturePostProcessor().extractTransferableData(transfer)
-            assertEquals("ordinary", processor.preprocessOnPaste(project, myFixture.file, myFixture.editor, "ordinary", null))
+            assertEquals(ORDINARY_PLAIN, processor.preprocessOnPaste(project, myFixture.file, myFixture.editor, ORDINARY_PLAIN, null))
             assertNull(NativePasteTransferableBridge.take())
-            assertEquals("plain", myFixture.editor.document.text)
+            assertEquals(PLAIN_TEXT, myFixture.editor.document.text)
         } finally {
             NativePasteTransferableBridge.clear()
         }
@@ -118,12 +118,12 @@ class NativeMarkdownEditTest : BasePlatformTestCase() {
 
         val oversizedMarkdown = TestMarkdownTransferable(
             markdown = "123456789",
-            plain = "plain",
+            plain = PLAIN_TEXT,
         )
         assertNull(
             NativeMarkdownClipboard.readMarkdownForPlatformText(
                 oversizedMarkdown,
-                platformText = "plain",
+                platformText = PLAIN_TEXT,
                 maxChars = 8,
             ),
         )
@@ -348,5 +348,11 @@ outside tail
             DataFlavor.stringFlavor -> plain
             else -> throw UnsupportedFlavorException(flavor)
         }
+    }
+
+    private companion object {
+        const val TARGET_TEXT = "target"
+        const val ORDINARY_PLAIN = "ordinary"
+        const val PLAIN_TEXT = "plain"
     }
 }
