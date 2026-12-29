@@ -17,9 +17,8 @@
     "vite": "^8.4.4"
   },
   "dependencies": {
-    "@mermaid-js/layout-elk": "13.0.0",
     "katex": "^0.19.1",
-    "mermaid": "13.0.0"
+    "mermaid": "12.4.1"
   },
   "overrides": {
     "mermaid": {

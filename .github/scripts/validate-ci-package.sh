@@ -12,10 +12,10 @@ scripts = sorted(root.rglob('*.js'))
 if not scripts:
     raise SystemExit('renderer build produced no JavaScript assets')
 
-# Mermaid 12 emitted ELK as elk-*.js; mermaid 13 + @mermaid-js/layout-elk emits it as adapter-*.js.
+# Mermaid 12's full ESM build emits ELK as a separate lazy chunk.
 # Keep the pre-v12 core tripwires unchanged and budget that upstream
 # optional payload independently rather than weakening core limits.
-elk_scripts = [path for path in scripts if path.name.startswith(( 'elk-', 'adapter-') )]
+elk_scripts = [path for path in scripts if path.name.startswith('elk-')]
 if len(elk_scripts) != 1:
     raise SystemExit(
         f'expected exactly one Mermaid ELK lazy chunk, found {[path.name for path in elk_scripts]}'
