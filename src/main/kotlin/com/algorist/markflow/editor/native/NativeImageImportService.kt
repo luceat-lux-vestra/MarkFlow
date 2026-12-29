@@ -19,6 +19,7 @@ import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Condition
 import com.intellij.openapi.util.TextRange
+import com.intellij.openapi.vfs.InvalidVirtualFileAccessException
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VFileProperty
 import com.intellij.openapi.vfs.VirtualFile
@@ -390,6 +391,25 @@ internal object NativeImageImportService {
             }
             throw cancelled
         } catch (cause: Exception) {
+            val isExpectedFailure = cause is GuardedImportTargetException ||
+                cause is DropTargetChangedException ||
+                cause is IOException ||
+                cause is SecurityException ||
+                cause is InvalidVirtualFileAccessException
+            if (!isExpectedFailure) {
+                runCatching { rollbackCreated(created, createdAssetsDirectory, hooks) }
+                    .onSuccess { rollback ->
+                        if (rollback.isNotEmpty()) {
+                            cause.addSuppressed(
+                                IllegalStateException(
+                                    "Image import failure cleanup left orphaned relative paths: ${rollback.joinToString(", ")}",
+                                ),
+                            )
+                        }
+                    }
+                    .onFailure { cleanupFailure -> cause.addSuppressed(cleanupFailure) }
+                throw cause
+            }
             val rollback = rollbackCreated(created, createdAssetsDirectory, hooks)
             return if (rollback.isEmpty()) {
                 when (cause) {
@@ -404,6 +424,19 @@ internal object NativeImageImportService {
                     rollback,
                 )
             }
+        } catch (unexpected: Throwable) {
+            runCatching { rollbackCreated(created, createdAssetsDirectory, hooks) }
+                .onSuccess { rollback ->
+                    if (rollback.isNotEmpty()) {
+                        unexpected.addSuppressed(
+                            IllegalStateException(
+                                "Image import error cleanup left orphaned relative paths: ${rollback.joinToString(", ")}",
+                            ),
+                        )
+                    }
+                }
+                .onFailure { cleanupFailure -> unexpected.addSuppressed(cleanupFailure) }
+            throw unexpected
         }
 
         // Revalidate exact final targets from VFS-visible bytes before source edit. Linked-in-place

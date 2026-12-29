@@ -795,14 +795,17 @@ internal object NativeImageImportProbe {
                     }
                     check(fixture.document.text == edited)
                     val inputs = listOf(NativeImageImportInput.LocalFile(source))
-                    fun proveStaleDropRejected(expectedSource: String) {
-                        val rejection = NativeImageImportService.importDrop(stale, inputs)
+                    fun proveStaleDropRejected(target: NativeImageDropTarget, expectedSource: String) {
+                        val rejection = NativeImageImportService.importDrop(target, inputs)
                         check(rejection is NativeImageImportResult.Failure && rejection.code == NativeImageImportFailureCode.SOURCE_CHANGED)
+                        check(handler.completeAcceptedDrop(target, files)) {
+                            "stale accepted drop must remain consumed rather than falling through to platform handlers"
+                        }
                         check(fixture.document.text == expectedSource && fixture.file.parent.findChild("assets") == null) {
                             "a stale accepted drop changed source or created assets"
                         }
                     }
-                    proveStaleDropRejected(edited)
+                    proveStaleDropRejected(stale, edited)
                     val undo = UndoManager.getInstance(project)
                     check(undo.isUndoAvailable(owned))
                     undo.undo(owned)
@@ -810,7 +813,11 @@ internal object NativeImageImportProbe {
                     check(stale.document.modificationSequence > stale.modificationSequence) {
                         "intervening drop edit/Undo did not advance the monotonic sequence"
                     }
-                    proveStaleDropRejected(before)
+                    proveStaleDropRejected(stale, before)
+                    owned.editor.caretModel.moveToOffset(insertion)
+                    val staleCaret = checkNotNull(NativeImageDropTarget.capture(owned.editor))
+                    owned.editor.caretModel.moveToOffset(0)
+                    proveStaleDropRejected(staleCaret, before)
                     owned.editor.caretModel.moveToOffset(insertion)
                     check(handler.handleDrop(FileDropEvent(project, transferable, files, owned.editor)))
                     check(fixture.document.text == "LEFT\n![dropped](assets/dropped.png)RIGHT\n") {
@@ -820,7 +827,7 @@ internal object NativeImageImportProbe {
                     undo.undo(owned)
                     check(fixture.document.text == before)
                 }
-                "handled=true platformCaretOffset=$insertion insertedAtResolvedCaret=true sameDocumentOtherEditorDelegates=true staleDropRejected=true editUndoDropRejected=true ownedDropUndo=true"
+                "handled=true platformCaretOffset=$insertion insertedAtResolvedCaret=true sameDocumentOtherEditorDelegates=true staleDropRejected=true staleCaretDropRejected=true editUndoDropRejected=true ownedDropUndo=true"
             }
         }
 

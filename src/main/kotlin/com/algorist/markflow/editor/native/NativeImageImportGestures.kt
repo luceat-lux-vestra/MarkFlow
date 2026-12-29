@@ -9,8 +9,8 @@ import com.intellij.openapi.actionSystem.AnAction
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.actionSystem.DataContext
+import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.EDT
-import com.intellij.openapi.application.readAction
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.FileDropEvent
 import com.intellij.openapi.editor.FileDropHandler
@@ -58,24 +58,45 @@ class NativeImageImportPasteProvider : PasteProvider {
             editor.caretModel.caretCount == 1 && isSupportedEditor(editor)
 }
 
-/** Coherent ownership and source coordinates captured under the drop preflight read action. */
+/** Coherent ownership, source identity, and caret coordinates captured under a read action. */
 internal data class NativeImageDropTarget(
     val editor: Editor,
     val document: DocumentEx,
     val modificationStamp: Long,
     val modificationSequence: Int,
+    val caretCount: Int,
     val insertionOffset: Int,
+    val selectionStart: Int,
+    val selectionEnd: Int,
 ) {
     // Undo can restore a Document's original stamp. The monotonic sequence also rejects an
-    // intervening edit followed by Undo, matching the existing clipboard target contract.
-    fun matches(): Boolean = NativeOwnedEditor.owns(editor) && editor.document === document &&
-        document.modificationStamp == modificationStamp && document.modificationSequence == modificationSequence
+    // intervening edit followed by Undo, and matching caret state rejects a moved caret or
+    // changed selection without a document edit, aligning with the clipboard target contract.
+    fun matches(): Boolean {
+        if (!NativeOwnedEditor.owns(editor) || editor.document !== document ||
+            document.modificationStamp != modificationStamp ||
+            document.modificationSequence != modificationSequence ||
+            editor.caretModel.caretCount != caretCount
+        ) return false
+        val caret = editor.caretModel.currentCaret
+        return caret.offset == insertionOffset &&
+            caret.selectionStart == selectionStart &&
+            caret.selectionEnd == selectionEnd
+    }
 
     companion object {
         fun capture(editor: Editor): NativeImageDropTarget? {
             val document = editor.document as? DocumentEx ?: return null
+            val caret = editor.caretModel.currentCaret
             return NativeImageDropTarget(
-                editor, document, document.modificationStamp, document.modificationSequence, editor.caretModel.offset,
+                editor = editor,
+                document = document,
+                modificationStamp = document.modificationStamp,
+                modificationSequence = document.modificationSequence,
+                caretCount = editor.caretModel.caretCount,
+                insertionOffset = caret.offset,
+                selectionStart = caret.selectionStart,
+                selectionEnd = caret.selectionEnd,
             )
         }
     }
@@ -85,18 +106,29 @@ internal data class NativeImageDropTarget(
 class NativeImageFileDropHandler : FileDropHandler {
     override suspend fun handleDrop(e: FileDropEvent): Boolean {
         val editor = e.editor ?: return false
-        if (!NativeOwnedEditor.owns(editor)) return false
         val droppedFiles = e.files.toList()
-        val target = readAction {
-            if (NativeOwnedEditor.owns(editor) && isSupportedEditor(editor) && droppedFiles.isNotEmpty() &&
-                droppedFiles.all { file -> NativeImageImportTransferable.isSupportedImageFilename(file.name) }
-            ) NativeImageDropTarget.capture(editor) else null
-        } ?: return false
-
+        if (droppedFiles.isEmpty() || droppedFiles.any { file -> !NativeImageImportTransferable.isSupportedImageFilename(file.name) }) {
+            return false
+        }
+        val app = ApplicationManager.getApplication()
+        if (app.isDispatchThread) {
+            val target = captureApplicableDropTarget(editor) ?: return false
+            return completeAcceptedDrop(target, droppedFiles)
+        }
         return withContext(Dispatchers.EDT) {
+            val target = captureApplicableDropTarget(editor) ?: return@withContext false
             completeAcceptedDrop(target, droppedFiles)
         }
     }
+
+    private fun captureApplicableDropTarget(editor: Editor): NativeImageDropTarget? =
+        ApplicationManager.getApplication().runReadAction<NativeImageDropTarget?, RuntimeException> {
+            if (NativeOwnedEditor.owns(editor) && isSupportedEditor(editor)) {
+                NativeImageDropTarget.capture(editor)
+            } else {
+                null
+            }
+        }
 
     internal fun completeAcceptedDrop(target: NativeImageDropTarget, droppedFiles: List<File>): Boolean {
         val editor = target.editor
