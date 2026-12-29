@@ -74,13 +74,15 @@ test(`pinned Mermaid ${mermaidVersion} renders thirty-seven detectors and three 
       "http://127.0.0.1:" + address.port + "/tests/mermaid-browser-acceptance.html"];
     if (process.getuid?.() === 0) args.unshift("--no-sandbox");
     const {stdout} = await promisify(execFile)(chrome, args, {timeout: 70000, maxBuffer: 8 * 1024 * 1024});
+    const observation = stdout.match(/<output id="markflow-mermaid-test-output"[^>]*>[\s\S]*?<\/output>/)?.[0];
     assert.match(stdout, /id="markflow-mermaid-test-output"[^>]*data-status="passed"/,
-      "Chromium Mermaid validation failed: " + stdout.slice(0, 5500));
+      "Chromium Mermaid validation failed: " + (observation ?? stdout.slice(0, 5500)));
     assert.ok(stdout.includes("PASS:" + allCaseIds.join(",")), "Missing complete browser validation proof: " + stdout.slice(0, 5500));
     assert.ok(
       stdout.includes("FAILURE_ISOLATION_PASS"),
       "Mermaid valid -> invalid -> valid failure-isolation proof is missing: " + stdout.slice(0, 5500),
     );
+    assert.ok(stdout.includes("GANTT_NATIVE_CAPTURE_PASS"), "Missing native Gantt capture proof: " + stdout.slice(0, 5500));
   } finally {
     await server.close();
     rmSync(profile, {recursive: true, force: true});

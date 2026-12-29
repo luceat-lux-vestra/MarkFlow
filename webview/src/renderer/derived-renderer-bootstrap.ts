@@ -132,9 +132,70 @@ const captureSvg = async (source: string, signal: AbortSignal): Promise<Presenta
     const dimensions = boundedDimensions(rawDimensions.width, rawDimensions.height);
     svg.setAttribute("width", String(dimensions.width));
     svg.setAttribute("height", String(dimensions.height));
+    await hideCollidingGanttDateLabels(svg, dimensions.width, signal);
 
     const serialized = new XMLSerializer().serializeToString(svg);
     return rasterizeSvg(serialized, dimensions.width, dimensions.height, signal);
+};
+
+// Mermaid 12.4.1 emits each Gantt time axis as a direct grid group with tick
+// text and lines. Keep the raw engine artifact, grid and task geometry intact:
+// suppress only horizontally colliding date text in the native raster copy.
+const ganttDateAxes = (svg: Element): SVGTextElement[][] =>
+    [...svg.querySelectorAll(":scope > g.grid")].map(
+        grid => [...grid.querySelectorAll<SVGTextElement>(":scope > g.tick > text")]
+    );
+
+const hideCollidingGanttDateLabels = async (
+    svg: Element, width: number, signal: AbortSignal
+): Promise<void> => {
+    if (svg.getAttribute("aria-roledescription") !== "gantt") return;
+    const axes = ganttDateAxes(svg);
+    if (axes.every(labels => labels.length < 2)) return;
+    throwIfCaptureAborted(signal);
+
+    // Measure the copy at its actual raster width with the same fonts and SVG
+    // styles. Opacity avoids painting while retaining each label's visibility
+    // for measurement; this copy never enters the host editor or raw result.
+    const wrapper = document.createElement("div");
+    wrapper.style.position = "fixed";
+    wrapper.style.left = "-100000px";
+    wrapper.style.top = "0";
+    wrapper.style.width = `${width}px`;
+    wrapper.style.opacity = "0";
+    wrapper.style.pointerEvents = "none";
+    const measured = document.importNode(svg, true);
+    wrapper.appendChild(measured);
+    document.body.appendChild(wrapper);
+    try {
+        // A synchronous geometry read forces CSS layout and discovers used
+        // fonts before readiness. The later label geometry reads force layout
+        // again; no animation frame is needed in an off-screen renderer.
+        measured.getBoundingClientRect();
+        await awaitSharedCaptureReadiness(document.fonts.ready, signal);
+        throwIfCaptureAborted(signal);
+        const liveAxes = ganttDateAxes(measured);
+        for (const [axisIndex, labels] of liveAxes.entries()) {
+            const intervals = labels.flatMap((label, index) => {
+                const style = getComputedStyle(label);
+                const {left, right} = label.getBoundingClientRect();
+                return style.visibility === "visible" && style.display !== "none" &&
+                    Number.isFinite(left) && Number.isFinite(right) && right > left
+                    ? [{index, left, right}] : [];
+            });
+            // Earliest-finishing interval scheduling retains a maximum number
+            // of non-overlapping labels without moving any tick. Each omitted
+            // interval intersects one retained interval.
+            intervals.sort((a, b) => a.right - b.right || a.index - b.index);
+            let lastRight = -Infinity;
+            for (const interval of intervals) {
+                if (interval.left >= lastRight) lastRight = interval.right;
+                else axes[axisIndex][interval.index].style.setProperty("visibility", "hidden", "important");
+            }
+        }
+    } finally {
+        wrapper.remove();
+    }
 };
 
 const measureSvgDimensions = async (svg: Element, signal: AbortSignal): Promise<{width: number; height: number}> => {
