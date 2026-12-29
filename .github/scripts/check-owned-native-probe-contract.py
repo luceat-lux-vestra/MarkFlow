@@ -111,8 +111,24 @@ def validate(workflow, helper):
                  'Build local primary package for native-only docs route', 'Upload local primary SDK package'):
         one(target[name], local_condition)
     for name, (validation_step, probe_name) in DIRECT_VALIDATORS.items():
-        one(step_blocks(jobs[name])[validation_step],
-            f'python3 -I .github/scripts/check-native-probe-evidence.py --probe {probe_name} --expected-ide-build "$NATIVE_EXPECTED_IDE_BUILD"')
+        job_steps = step_blocks(jobs[name])
+        pin_step = job_steps['Resolve and pin native evidence validator']
+        for token in (
+            'id: probe_validator',
+            'WORKFLOW_SHA: ${{ github.workflow_sha }}',
+            'contents/.github/scripts/check-native-probe-evidence.py?ref=$WORKFLOW_SHA',
+            'cp .github/scripts/check-native-probe-evidence.py "$validator"',
+            'sha256sum "$validator"',
+        ):
+            one(pin_step, token)
+        v_step = job_steps[validation_step]
+        for token in (
+            'VALIDATOR_PATH: ${{ steps.probe_validator.outputs.path }}',
+            'VALIDATOR_SHA256: ${{ steps.probe_validator.outputs.sha256 }}',
+            '[ "$(sha256sum "$VALIDATOR_PATH" | cut -d \' \' -f1)" = "$VALIDATOR_SHA256" ]',
+            f'python3 -I "$VALIDATOR_PATH" --probe {probe_name} --expected-ide-build "$NATIVE_EXPECTED_IDE_BUILD"',
+        ):
+            one(v_step, token)
     for name in ('derived_renderer', 'no_jcef_native_editing'):
         one(jobs[name], 'platform_version: 2026.3')
 
@@ -796,6 +812,7 @@ def main():
         (workflow.replace('[ "$(sha256sum "$PROBE_MARKER_VALIDATOR" | cut -d \' \' -f1)" = "$PROBE_MARKER_VALIDATOR_SHA256" ]', 'true', 1), helper),
         (workflow.replace('".github/scripts/owned_native_evidence_markers.py",', '"other.py",', 1), helper),
         (workflow.replace('".github/scripts/check-native-probe-evidence.py",', '"other.py",', 1), helper),
+        (workflow.replace('contents/.github/scripts/check-native-probe-evidence.py?ref=$WORKFLOW_SHA', 'contents/.github/scripts/check-native-probe-evidence.py?ref=main', 1), helper),
         (workflow.replace('--probe native-host-resources --expected-ide-build "$NATIVE_EXPECTED_IDE_BUILD"', '--probe native-host-resources', 1), helper),
         (workflow, helper.replace("'automaticRefresh=true', 'saveReopen=true', 'sourceStable=true',", "'sourceStable=true',", 1)),
         (workflow, helper.replace("'outOfRangeCaretSelectionClamped=true', 'outOfRangeScrollClamped=true',", "'outOfRangeCaretSelectionClamped=true',", 1)),

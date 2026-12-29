@@ -256,7 +256,7 @@ def core_claim_evidence(root: Path) -> list[str]:
     expected = []
     for index, (claim, line) in enumerate(zip(CORE_CLAIMS, ledger)):
         if index:
-            expected.append(r"MARKFLOW_CORE_SWITCH claim=" + re.escape(claim) + r" elapsed_ms=(?:0|[1-9][0-9]*)")
+            expected.append(r"MARKFLOW_CORE_SWITCH claim=" + re.escape(claim) + r" elapsed_ms=([0-9]+)")
         expected.append(r"MARKFLOW_CORE_CLAIM claim=" + re.escape(claim) + r" phase=begin")
         elapsed = re.fullmatch(r"claim=" + re.escape(claim) + r" elapsed_ms=([0-9]+)", line)
         if elapsed is None or not _parse_bounded_elapsed_ms(elapsed.group(1)):
@@ -272,10 +272,14 @@ def core_claim_evidence(root: Path) -> list[str]:
             any(not launches[0] < index < exits[0] for index, _ in markers)):
         return ["shared Core Smoke markers outside the actual IDE lifecycle"]
     actual = [line for _, line in markers]
-    if len(ledger) != len(CORE_CLAIMS) or len(actual) != len(expected) or any(
-        re.fullmatch(pattern, line) is None for pattern, line in zip(expected, actual)
-    ):
+    if len(ledger) != len(CORE_CLAIMS) or len(actual) != len(expected):
         return ["shared Core Smoke actual claim/switch markers mismatch"]
+    for pattern, line in zip(expected, actual):
+        match = re.fullmatch(pattern, line)
+        if match is None:
+            return ["shared Core Smoke actual claim/switch markers mismatch"]
+        if match.groups() and not _parse_bounded_elapsed_ms(match.group(1)):
+            return ["shared Core Smoke switch elapsed_ms out of bounds"]
     return []
 
 
@@ -343,17 +347,21 @@ def analyze(root: Path, required_suites: set[str] | None = None, *,
         suite_failures = _parse_count(suite.attrib.get("failures"))
         suite_errors = _parse_count(suite.attrib.get("errors"))
         suite_skipped = _parse_count(suite.attrib.get("skipped"))
-        if any(v is None for v in (suite_tests, suite_failures, suite_errors, suite_skipped)):
+        if suite_tests is None or suite_failures is None or suite_errors is None or suite_skipped is None:
             parse_errors.append(f"{path}: invalid JUnit integer counts")
             continue
-        assert suite_tests is not None and suite_failures is not None
-        assert suite_errors is not None and suite_skipped is not None
         if suite_tests < 1:
             parse_errors.append(f"{path}: suite executed zero tests")
             continue
         cases = suite.findall("testcase")
         if len(cases) != suite_tests:
             parse_errors.append(f"{path}: testcase count mismatch ({len(cases)} != {suite_tests})")
+            continue
+        if any(
+            case.attrib.get("classname") != expected_suite or not (case.attrib.get("name") or "").strip()
+            for case in cases
+        ):
+            parse_errors.append(f"{path}: testcase identity mismatch for suite {expected_suite}")
             continue
         hidden_bad = sum(
             1 for case in cases
@@ -825,6 +833,7 @@ def self_test() -> None:
                         original_xml.replace("exited on its own", "was killed"),
                         original_xml.replace(CORE_TEST, "wrongTest()"),
                         original_xml.replace("MARKFLOW_CORE_SWITCH claim=production-persistence", "MARKFLOW_CORE_SWITCH claim=reference-definition"),
+                        original_xml.replace("MARKFLOW_CORE_SWITCH claim=production-persistence elapsed_ms=1", "MARKFLOW_CORE_SWITCH claim=production-persistence elapsed_ms=99999999"),
                         original_xml.replace("phase=body-complete elapsed_ms=1", "phase=body-complete elapsed_ms=2", 1),
                         original_xml.replace("</system-out>", original_xml.split("<system-out>", 1)[1].split("</system-out>", 1)[0] + "</system-out>")):
             xml.write_text(altered, encoding="utf-8")
@@ -880,6 +889,8 @@ def self_test() -> None:
             ("negative-failures", valid_xml.replace('failures="0"', 'failures="-1"')),
             ("alpha-tests", valid_xml.replace('tests="1"', 'tests="abc"')),
             ("testcase-count-mismatch", valid_xml.replace('tests="1"', 'tests="2"')),
+            ("testcase-classname-mismatch", valid_xml.replace(f'classname="{next(iter(shard))}"', 'classname="other.Suite"', 1)),
+            ("testcase-empty-name", valid_xml.replace('name="syntheticCase()"', 'name=""', 1)),
         ):
             xml_path.write_text(bad_xml, encoding="utf-8")
             bad = analyze(root, required_suites=shard)

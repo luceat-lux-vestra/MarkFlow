@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
 import sys
 import tempfile
@@ -64,10 +63,19 @@ def _read_utf8_regular(path: Path, label: str) -> str:
         raise EvidenceError(f"{label} unreadable UTF-8 file: {path}: {exc}") from exc
 
 
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise EvidenceError(f"duplicate JSON object key: {key!r}")
+        obj[key] = value
+    return obj
+
+
 def _load_json_object(path: Path, label: str) -> dict[str, Any]:
     raw = _read_utf8_regular(path, label)
     try:
-        data = json.loads(raw)
+        data = json.loads(raw, object_pairs_hook=_reject_duplicate_json_keys)
     except json.JSONDecodeError as exc:
         raise EvidenceError(f"{label} invalid JSON: {path}: {exc}") from exc
     if not isinstance(data, dict):
@@ -107,7 +115,9 @@ def _validate_exact_fields(
     verdict = data.get("verdict")
     if type(verdict) is not str or verdict != "PASS":
         raise EvidenceError(f"{spec.label} verdict is not PASS: {verdict!r}")
-    if spec.check_ide_build and expected_ide_build is not None:
+    if spec.check_ide_build:
+        if not expected_ide_build:
+            raise EvidenceError(f"{spec.label} requires non-empty expected IDE build")
         ide_build = data.get("ideBuild")
         if type(ide_build) is not str or ide_build != expected_ide_build:
             raise EvidenceError(
@@ -242,17 +252,43 @@ def _collect_sandbox_logs(root: Path, *, allow_missing: bool) -> list[Path]:
     return logs
 
 
+def _validate_lifecycle_counters(data: dict[str, Any], by_id: dict[str, dict[str, str]]) -> None:
+    case_id = "repeated-create-dispose"
+    tokens = _parse_kv_tokens(by_id[case_id]["detail"], case_id)
+    for key in ("cycles", "baseline", "final"):
+        if key not in tokens:
+            raise EvidenceError(f"derived renderer {case_id} missing token {key}")
+    cycles = _parse_non_neg_int(tokens["cycles"], case_id, "cycles")
+    baseline = _parse_non_neg_int(tokens["baseline"], case_id, "baseline")
+    final = _parse_non_neg_int(tokens["final"], case_id, "final")
+    if cycles < 1:
+        raise EvidenceError(f"derived renderer {case_id} cycles must be >= 1, got {cycles}")
+    if baseline != data["baselineLiveInstances"] or final != data["finalLiveInstances"]:
+        raise EvidenceError(
+            f"derived renderer {case_id} counters ({baseline}/{final}) contradict report "
+            f"({data['baselineLiveInstances']}/{data['finalLiveInstances']})"
+        )
+
+
+def _require_log_records(lines: list[str], log: Path, *, allow_empty: bool) -> None:
+    if allow_empty:
+        return
+    if not any(LOG_START_RE.match(line) for line in lines):
+        raise EvidenceError(f"sandbox idea.log contains no timestamped records: {log}")
+
+
 def validate_derived_renderer_logs(root: Path, *, allow_missing: bool = False) -> str:
     logs = _collect_sandbox_logs(root, allow_missing=allow_missing)
     warnings = 0
     for log in logs:
         lines = _read_utf8_regular(log, "sandbox idea.log").splitlines()
+        _require_log_records(lines, log, allow_empty=allow_missing)
         for index, line in enumerate(lines):
             if JCEF_SHUTDOWN_MARKER not in line:
                 continue
             warnings += 1
             block = [line]
-            for following in lines[index + 1 : index + 30]:
+            for following in lines[index + 1:]:
                 if LOG_START_RE.match(following):
                     break
                 block.append(following)
@@ -266,6 +302,7 @@ def validate_no_jcef_logs(root: Path, *, allow_missing: bool = False) -> str:
     logs = _collect_sandbox_logs(root, allow_missing=allow_missing)
     for log in logs:
         content = _read_utf8_regular(log, "sandbox idea.log")
+        _require_log_records(content.splitlines(), log, allow_empty=allow_missing)
         if CLASS_LOAD_FAIL_RE.search(content):
             raise EvidenceError(f"Hidden MarkFlow/JCEF class-loading failure detected in {log}")
     return f"No-JCEF class-loading log check PASS: logs={len(logs)}"
@@ -859,6 +896,7 @@ def validate_probe(
     if probe == "derived-renderer":
         data, by_id = _validate_report(root, DERIVED_RENDERER_SPEC, expected_ide_build)
         _validate_pixel_budgets(by_id)
+        _validate_lifecycle_counters(data, by_id)
         lines.append(f"Derived renderer evidence PASS on IDE {data.get('ideBuild')}")
         lines.append(validate_derived_renderer_logs(root, allow_missing=False))
     elif probe == "derived-renderer-logs":
@@ -928,6 +966,8 @@ def _synthetic_report(spec: ReportSpec, ide_build: str = "IU-263.7307.200") -> d
             parts.append("presentation=image/png:2896x2896")
         elif cid == "katex-raster-pixel-budget":
             parts.append("presentation=image/png:2894x2898")
+        elif cid == "repeated-create-dispose":
+            parts.append("cycles=3 baseline=0 final=0")
         cases.append({"id": cid, "outcome": "PASS", "detail": " ".join(parts) or "ok=true"})
     payload: dict[str, Any] = {"schemaVersion": spec.schema_version, "verdict": "PASS", "cases": cases}
     if spec.check_ide_build:
@@ -959,6 +999,13 @@ def _write_all_positive(root: Path) -> None:
     _write_log(root)
 
 
+def _case_by_id(data: dict[str, Any], case_id: str) -> dict[str, Any]:
+    for entry in data["cases"]:
+        if entry["id"] == case_id:
+            return entry
+    raise AssertionError(f"case missing in synthetic report: {case_id}")
+
+
 def self_test() -> None:
     build = "IU-263.7307.200"
     probes = (
@@ -980,10 +1027,11 @@ def self_test() -> None:
         ("missing-case", "derived-renderer", lambda d: d["cases"].pop()),
         ("dup-case", "derived-renderer", lambda d: d["cases"].append(dict(d["cases"][0]))),
         ("failed-case", "derived-renderer", lambda d: d["cases"][0].update({"outcome": "FAIL"})),
-        ("over-budget", "derived-renderer", lambda d: d["cases"][[c["id"] for c in d["cases"]].index("runtime-create-latency")].update({"detail": "elapsedMs=15001"})),
-        ("neg-elapsed", "derived-renderer", lambda d: d["cases"][[c["id"] for c in d["cases"]].index("runtime-create-latency")].update({"detail": "elapsedMs=-1"})),
-        ("dup-elapsed", "derived-renderer", lambda d: d["cases"][[c["id"] for c in d["cases"]].index("runtime-create-latency")].update({"detail": "elapsedMs=10 elapsedMs=99999"})),
-        ("bad-pixel-mermaid", "derived-renderer", lambda d: d["cases"][[c["id"] for c in d["cases"]].index("mermaid-raster-pixel-budget")].update({"detail": "presentation=image/png:2894x2898 elapsedMs=10"})),
+        ("over-budget", "derived-renderer", lambda d: _case_by_id(d, "runtime-create-latency").update({"detail": "elapsedMs=15001"})),
+        ("neg-elapsed", "derived-renderer", lambda d: _case_by_id(d, "runtime-create-latency").update({"detail": "elapsedMs=-1"})),
+        ("dup-elapsed", "derived-renderer", lambda d: _case_by_id(d, "runtime-create-latency").update({"detail": "elapsedMs=10 elapsedMs=99999"})),
+        ("bad-pixel-mermaid", "derived-renderer", lambda d: _case_by_id(d, "mermaid-raster-pixel-budget").update({"detail": "presentation=image/png:2894x2898 elapsedMs=10"})),
+        ("lifecycle-contradicts-counter", "derived-renderer", lambda d: _case_by_id(d, "repeated-create-dispose").update({"detail": "cycles=3 baseline=0 final=2 elapsedMs=10 resourceOwners=0 serverRunning=false extractedRoot=false tempRoot=false"})),
     ]
     for label, probe, mutate in negatives:
         with tempfile.TemporaryDirectory(prefix=f"markflow-neg-{label}-") as tmp:
@@ -995,30 +1043,37 @@ def self_test() -> None:
             _write_json(root, spec.rel_path, data)
             _assert_rejected(probe, root, label)
 
-    # Token spoofing, duplicate keys, missing positive int, and duplicate hardening IDs.
+    # Token spoofing, duplicate keys/members, missing build pin, and duplicate hardening IDs.
     with tempfile.TemporaryDirectory(prefix="markflow-neg-tokens-") as tmp:
         root = Path(tmp)
         _write_all_positive(root)
+        # Missing expected_ide_build on report probe must fail closed.
+        _assert_rejected("native-editing", root, "missing-expected-ide-build", build="")
+        # Duplicate JSON members (top-level and nested case object).
+        dup_top = root / NO_JCEF_NATIVE_EDITING_SPEC.rel_path
+        valid_no_jcef = json.dumps(_synthetic_report(NO_JCEF_NATIVE_EDITING_SPEC))
+        dup_top.write_text(valid_no_jcef.replace('"verdict": "PASS"', '"verdict": "FAIL", "verdict": "PASS"', 1), encoding="utf-8")
+        _assert_rejected("no-jcef-native-editing", root, "duplicate-json-verdict")
+        dup_top.write_text(valid_no_jcef.replace('"outcome": "PASS"', '"outcome": "FAIL", "outcome": "PASS"', 1), encoding="utf-8")
+        _assert_rejected("no-jcef-native-editing", root, "duplicate-json-case-outcome")
+        dup_top.write_text(valid_no_jcef, encoding="utf-8")
         # Substring spoof: editors=01 instead of editors=0
         data = _synthetic_report(NO_JCEF_NATIVE_EDITING_SPEC)
-        idx = [c["id"] for c in data["cases"]].index("final-native-lifecycle")
-        data["cases"][idx]["detail"] = "editors=01 ownedControllers=0 ownedFileEditors=0"
+        _case_by_id(data, "final-native-lifecycle")["detail"] = "editors=01 ownedControllers=0 ownedFileEditors=0"
         _write_json(root, NO_JCEF_NATIVE_EDITING_SPEC.rel_path, data)
         _assert_rejected("no-jcef-native-editing", root, "prefix-spoof-editors-01")
         # Duplicate contradictory token: editors=0 editors=2
-        data["cases"][idx]["detail"] = "editors=0 editors=2 ownedControllers=0 ownedFileEditors=0"
+        _case_by_id(data, "final-native-lifecycle")["detail"] = "editors=0 editors=2 ownedControllers=0 ownedFileEditors=0"
         _write_json(root, NO_JCEF_NATIVE_EDITING_SPEC.rel_path, data)
         _assert_rejected("no-jcef-native-editing", root, "contradictory-editors")
         # ownedProvider empty/false
         edit = _synthetic_report(NATIVE_EDITING_SPEC)
-        pidx = [c["id"] for c in edit["cases"]].index("owned-file-editor-provider-boundary")
-        edit["cases"][pidx]["detail"] = "ownedProvider= policy=PLACE_BEFORE_DEFAULT_EDITOR legacyBrowserProvider=false"
+        _case_by_id(edit, "owned-file-editor-provider-boundary")["detail"] = "ownedProvider= policy=PLACE_BEFORE_DEFAULT_EDITOR legacyBrowserProvider=false"
         _write_json(root, NATIVE_EDITING_SPEC.rel_path, edit)
         _assert_rejected("native-editing", root, "empty-owned-provider")
         # blocked=0 in native-projection parity
         proj_p = _synthetic_report(NATIVE_PROJECTION_PARITY_SPEC)
-        bidx = [c["id"] for c in proj_p["cases"]].index("raw-html-hostile-degraded-runtime")
-        proj_p["cases"][bidx]["detail"] = "blocked=0 exactSourceFallback=true sourceStable=true"
+        _case_by_id(proj_p, "raw-html-hostile-degraded-runtime")["detail"] = "blocked=0 exactSourceFallback=true sourceStable=true"
         _write_json(root, NATIVE_PROJECTION_PARITY_SPEC.rel_path, proj_p)
         _assert_rejected("native-projection", root, "blocked-zero")
         # Duplicate case ID in gesture-hardening.json
@@ -1026,14 +1081,14 @@ def self_test() -> None:
         gest["cases"].append(dict(gest["cases"][0]))
         _write_json(root, IMAGE_GESTURE_SPEC.rel_path, gest)
         _assert_rejected("native-image-import", root, "gesture-dup-id")
+        # Restore valid gesture fixture before isolating the leak-marker negative control.
+        _write_json(root, IMAGE_GESTURE_SPEC.rel_path, _synthetic_report(IMAGE_GESTURE_SPEC))
         # Substring leak=false inside not_leak=false
         img = _synthetic_report(NATIVE_IMAGE_IMPORT_SPEC)
-        fidx = [c["id"] for c in img["cases"]].index("final-lifecycle-stability")
-        img["cases"][fidx]["detail"] = "editors=2 not_leak=false"
+        _case_by_id(img, "final-lifecycle-stability")["detail"] = "editors=2 not_leak=false"
         _write_json(root, NATIVE_IMAGE_IMPORT_SPEC.rel_path, img)
         _assert_rejected("native-image-import", root, "substring-leak-false")
-        # Reset gesture/img, check wrong jcefSupported
-        _write_json(root, IMAGE_GESTURE_SPEC.rel_path, _synthetic_report(IMAGE_GESTURE_SPEC))
+        # Reset image report, check wrong jcefSupported
         _write_json(root, NATIVE_IMAGE_IMPORT_SPEC.rel_path, _synthetic_report(NATIVE_IMAGE_IMPORT_SPEC))
         ndp = _synthetic_report(NATIVE_DERIVED_PRESENTATION_SPEC)
         ndp["jcefSupported"] = False
@@ -1046,12 +1101,12 @@ def self_test() -> None:
         bad_path.write_text("{broken", encoding="utf-8")
         _assert_rejected("no-jcef-native-editing", root, "broken-json")
         target = root / "real.json"
-        target.write_text(json.dumps(_synthetic_report(NO_JCEF_NATIVE_EDITING_SPEC)), encoding="utf-8")
+        target.write_text(valid_no_jcef, encoding="utf-8")
         bad_path.unlink()
         bad_path.symlink_to(target)
         _assert_rejected("no-jcef-native-editing", root, "symlink-json")
 
-    # Log negative controls: missing, unreadable UTF-8, unsupported rotation, MarkFlow stack/load fail.
+    # Log negative controls: missing, empty, unreadable UTF-8, unsupported rotation, MarkFlow stack (>30 lines) & load fail.
     with tempfile.TemporaryDirectory(prefix="markflow-neg-logs-") as tmp:
         root = Path(tmp)
         _write_all_positive(root)
@@ -1059,19 +1114,25 @@ def self_test() -> None:
         log.unlink()
         _assert_rejected("derived-renderer-logs", root, "missing-log-strict")
         _assert_rejected("no-jcef-logs", root, "missing-no-jcef-log-strict")
-        assert validate_probe("no-jcef-logs", root, build, allow_missing_logs=True)
+        if not validate_probe("no-jcef-logs", root, build, allow_missing_logs=True):
+            raise AssertionError("allow_missing_logs=True should accept absent logs")
+        log.write_text("", encoding="utf-8")
+        _assert_rejected("derived-renderer-logs", root, "empty-derived-log-strict")
+        _assert_rejected("no-jcef-logs", root, "empty-no-jcef-log-strict")
         log.write_bytes(b"\xff\xfeinvalid")
         _assert_rejected("derived-renderer-logs", root, "non-utf8-log")
         _assert_rejected("no-jcef-logs", root, "non-utf8-no-jcef-log")
         log.write_text("2026-01-01 INFO ok\n", encoding="utf-8")
         rotated = log.with_name("idea.log.1")
+        padding = "".join(f"  at com.intellij.Framework.step{i}(Framework.java:{i})\n" for i in range(35))
         rotated.write_text(
             f"2026-01-01 WARN - {JCEF_SHUTDOWN_MARKER}\n"
-            "  at com.algorist.markflow.Foo.bar(Foo.kt:1)\n",
+            + padding
+            + "  at com.algorist.markflow.Foo.bar(Foo.kt:1)\n",
             encoding="utf-8",
         )
-        _assert_rejected("derived-renderer-logs", root, "rotated-markflow-shutdown-warning")
-        rotated.write_text("PluginException in com.algorist.markflow\n", encoding="utf-8")
+        _assert_rejected("derived-renderer-logs", root, "rotated-markflow-shutdown-warning-past-line-30")
+        rotated.write_text("2026-01-01 ERROR PluginException in com.algorist.markflow\n", encoding="utf-8")
         _assert_rejected("no-jcef-logs", root, "rotated-no-jcef-class-load-fail")
         rotated.unlink()
         bad_rot = log.with_name("idea.log.bak")
@@ -1099,6 +1160,8 @@ def main() -> int:
         return 0
     if not args.probe:
         parser.error("--probe is required unless --self-test is given")
+    if args.probe not in ("derived-renderer-logs", "no-jcef-logs") and not args.expected_ide_build:
+        parser.error("--expected-ide-build is required for report probes")
 
     try:
         output = validate_probe(

@@ -315,6 +315,26 @@ jobs:
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
           [ "$(git rev-parse HEAD)" = "$SOURCE_SHA" ]
 
+
+      - name: Resolve and pin native evidence validator
+        id: probe_validator
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          validator="$(mktemp "$RUNNER_TEMP/markflow-native-evidence-validator.XXXXXX")"
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            [[ "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]
+            gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/.github/scripts/check-native-probe-evidence.py?ref=$WORKFLOW_SHA" > "$validator"
+          else
+            [ "$GITHUB_EVENT_NAME" = pull_request ] || [ "$GITHUB_EVENT_NAME" = push ]
+            cp .github/scripts/check-native-probe-evidence.py "$validator"
+          fi
+          [ -s "$validator" ]
+          printf 'path=%s\n' "$validator" >> "$GITHUB_OUTPUT"
+          printf 'sha256=%s\n' "$(sha256sum "$validator" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
       - name: Record dispatched validation target
         if: ${{ github.event_name == 'workflow_dispatch' }}
         env:
@@ -378,17 +398,27 @@ jobs:
 
       - name: Validate evidence completeness
         shell: bash
+        env:
+          VALIDATOR_PATH: ${{ steps.probe_validator.outputs.path }}
+          VALIDATOR_SHA256: ${{ steps.probe_validator.outputs.sha256 }}
         run: |
           set -euo pipefail
-          python3 -I .github/scripts/check-native-probe-evidence.py --probe derived-renderer --expected-ide-build "$NATIVE_EXPECTED_IDE_BUILD"
-
+          [[ "${VALIDATOR_SHA256:?}" =~ ^[0-9a-f]{64}$ ]]
+          [[ -f "${VALIDATOR_PATH:?}" && ! -L "$VALIDATOR_PATH" ]]
+          [ "$(sha256sum "$VALIDATOR_PATH" | cut -d ' ' -f1)" = "$VALIDATOR_SHA256" ]
+          python3 -I "$VALIDATOR_PATH" --probe derived-renderer --expected-ide-build "$NATIVE_EXPECTED_IDE_BUILD"
       - name: Classify retained JCEF shutdown diagnostics
         if: ${{ always() }}
         shell: bash
+        env:
+          VALIDATOR_PATH: ${{ steps.probe_validator.outputs.path }}
+          VALIDATOR_SHA256: ${{ steps.probe_validator.outputs.sha256 }}
         run: |
           set -euo pipefail
-          python3 -I .github/scripts/check-native-probe-evidence.py --probe derived-renderer-logs --expected-ide-build "$NATIVE_EXPECTED_IDE_BUILD" --allow-missing-logs
-
+          [[ "${VALIDATOR_SHA256:?}" =~ ^[0-9a-f]{64}$ ]]
+          [[ -f "${VALIDATOR_PATH:?}" && ! -L "$VALIDATOR_PATH" ]]
+          [ "$(sha256sum "$VALIDATOR_PATH" | cut -d ' ' -f1)" = "$VALIDATOR_SHA256" ]
+          python3 -I "$VALIDATOR_PATH" --probe derived-renderer-logs --allow-missing-logs
       - name: Upload renderer evidence
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -428,6 +458,26 @@ jobs:
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
           [ "$(git rev-parse HEAD)" = "$SOURCE_SHA" ]
 
+
+      - name: Resolve and pin native evidence validator
+        id: probe_validator
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          validator="$(mktemp "$RUNNER_TEMP/markflow-native-evidence-validator.XXXXXX")"
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            [[ "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]
+            gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/.github/scripts/check-native-probe-evidence.py?ref=$WORKFLOW_SHA" > "$validator"
+          else
+            [ "$GITHUB_EVENT_NAME" = pull_request ] || [ "$GITHUB_EVENT_NAME" = push ]
+            cp .github/scripts/check-native-probe-evidence.py "$validator"
+          fi
+          [ -s "$validator" ]
+          printf 'path=%s\n' "$validator" >> "$GITHUB_OUTPUT"
+          printf 'sha256=%s\n' "$(sha256sum "$validator" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
       - name: Setup Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
@@ -484,10 +534,15 @@ jobs:
 
       - name: Validate native derived presentation evidence completeness
         shell: bash
+        env:
+          VALIDATOR_PATH: ${{ steps.probe_validator.outputs.path }}
+          VALIDATOR_SHA256: ${{ steps.probe_validator.outputs.sha256 }}
         run: |
           set -euo pipefail
-          python3 -I .github/scripts/check-native-probe-evidence.py --probe native-derived-presentation --expected-ide-build "$NATIVE_EXPECTED_IDE_BUILD"
-
+          [[ "${VALIDATOR_SHA256:?}" =~ ^[0-9a-f]{64}$ ]]
+          [[ -f "${VALIDATOR_PATH:?}" && ! -L "$VALIDATOR_PATH" ]]
+          [ "$(sha256sum "$VALIDATOR_PATH" | cut -d ' ' -f1)" = "$VALIDATOR_SHA256" ]
+          python3 -I "$VALIDATOR_PATH" --probe native-derived-presentation --expected-ide-build "$NATIVE_EXPECTED_IDE_BUILD"
       - name: Upload native derived presentation evidence
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -525,6 +580,26 @@ jobs:
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
           [ "$(git rev-parse HEAD)" = "$SOURCE_SHA" ]
 
+
+      - name: Resolve and pin native evidence validator
+        id: probe_validator
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          validator="$(mktemp "$RUNNER_TEMP/markflow-native-evidence-validator.XXXXXX")"
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            [[ "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]
+            gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/.github/scripts/check-native-probe-evidence.py?ref=$WORKFLOW_SHA" > "$validator"
+          else
+            [ "$GITHUB_EVENT_NAME" = pull_request ] || [ "$GITHUB_EVENT_NAME" = push ]
+            cp .github/scripts/check-native-probe-evidence.py "$validator"
+          fi
+          [ -s "$validator" ]
+          printf 'path=%s\n' "$validator" >> "$GITHUB_OUTPUT"
+          printf 'sha256=%s\n' "$(sha256sum "$validator" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
       - name: Setup Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
@@ -595,10 +670,15 @@ jobs:
 
       - name: Validate native editing evidence completeness
         shell: bash
+        env:
+          VALIDATOR_PATH: ${{ steps.probe_validator.outputs.path }}
+          VALIDATOR_SHA256: ${{ steps.probe_validator.outputs.sha256 }}
         run: |
           set -euo pipefail
-          python3 -I .github/scripts/check-native-probe-evidence.py --probe native-editing --expected-ide-build "$NATIVE_EXPECTED_IDE_BUILD"
-
+          [[ "${VALIDATOR_SHA256:?}" =~ ^[0-9a-f]{64}$ ]]
+          [[ -f "${VALIDATOR_PATH:?}" && ! -L "$VALIDATOR_PATH" ]]
+          [ "$(sha256sum "$VALIDATOR_PATH" | cut -d ' ' -f1)" = "$VALIDATOR_SHA256" ]
+          python3 -I "$VALIDATOR_PATH" --probe native-editing --expected-ide-build "$NATIVE_EXPECTED_IDE_BUILD"
       - name: Upload native editing evidence
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -814,6 +894,26 @@ jobs:
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
           [ "$(git rev-parse HEAD)" = "$SOURCE_SHA" ]
 
+
+      - name: Resolve and pin native evidence validator
+        id: probe_validator
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          validator="$(mktemp "$RUNNER_TEMP/markflow-native-evidence-validator.XXXXXX")"
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            [[ "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]
+            gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/.github/scripts/check-native-probe-evidence.py?ref=$WORKFLOW_SHA" > "$validator"
+          else
+            [ "$GITHUB_EVENT_NAME" = pull_request ] || [ "$GITHUB_EVENT_NAME" = push ]
+            cp .github/scripts/check-native-probe-evidence.py "$validator"
+          fi
+          [ -s "$validator" ]
+          printf 'path=%s\n' "$validator" >> "$GITHUB_OUTPUT"
+          printf 'sha256=%s\n' "$(sha256sum "$validator" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
       - name: Setup Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
@@ -883,10 +983,15 @@ jobs:
 
       - name: Validate native host resources evidence completeness
         shell: bash
+        env:
+          VALIDATOR_PATH: ${{ steps.probe_validator.outputs.path }}
+          VALIDATOR_SHA256: ${{ steps.probe_validator.outputs.sha256 }}
         run: |
           set -euo pipefail
-          python3 -I .github/scripts/check-native-probe-evidence.py --probe native-host-resources --expected-ide-build "$NATIVE_EXPECTED_IDE_BUILD"
-
+          [[ "${VALIDATOR_SHA256:?}" =~ ^[0-9a-f]{64}$ ]]
+          [[ -f "${VALIDATOR_PATH:?}" && ! -L "$VALIDATOR_PATH" ]]
+          [ "$(sha256sum "$VALIDATOR_PATH" | cut -d ' ' -f1)" = "$VALIDATOR_SHA256" ]
+          python3 -I "$VALIDATOR_PATH" --probe native-host-resources --expected-ide-build "$NATIVE_EXPECTED_IDE_BUILD"
       - name: Upload native host resources evidence
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -924,6 +1029,26 @@ jobs:
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
           [ "$(git rev-parse HEAD)" = "$SOURCE_SHA" ]
 
+
+      - name: Resolve and pin native evidence validator
+        id: probe_validator
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          validator="$(mktemp "$RUNNER_TEMP/markflow-native-evidence-validator.XXXXXX")"
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            [[ "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]
+            gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/.github/scripts/check-native-probe-evidence.py?ref=$WORKFLOW_SHA" > "$validator"
+          else
+            [ "$GITHUB_EVENT_NAME" = pull_request ] || [ "$GITHUB_EVENT_NAME" = push ]
+            cp .github/scripts/check-native-probe-evidence.py "$validator"
+          fi
+          [ -s "$validator" ]
+          printf 'path=%s\n' "$validator" >> "$GITHUB_OUTPUT"
+          printf 'sha256=%s\n' "$(sha256sum "$validator" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
       - name: Setup Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
@@ -1007,10 +1132,15 @@ jobs:
 
       - name: Validate native image import evidence completeness
         shell: bash
+        env:
+          VALIDATOR_PATH: ${{ steps.probe_validator.outputs.path }}
+          VALIDATOR_SHA256: ${{ steps.probe_validator.outputs.sha256 }}
         run: |
           set -euo pipefail
-          python3 -I .github/scripts/check-native-probe-evidence.py --probe native-image-import --expected-ide-build "$NATIVE_EXPECTED_IDE_BUILD"
-
+          [[ "${VALIDATOR_SHA256:?}" =~ ^[0-9a-f]{64}$ ]]
+          [[ -f "${VALIDATOR_PATH:?}" && ! -L "$VALIDATOR_PATH" ]]
+          [ "$(sha256sum "$VALIDATOR_PATH" | cut -d ' ' -f1)" = "$VALIDATOR_SHA256" ]
+          python3 -I "$VALIDATOR_PATH" --probe native-image-import --expected-ide-build "$NATIVE_EXPECTED_IDE_BUILD"
       - name: Upload native image import evidence
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -1053,6 +1183,26 @@ jobs:
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
           [ "$(git rev-parse HEAD)" = "$SOURCE_SHA" ]
 
+
+      - name: Resolve and pin native evidence validator
+        id: probe_validator
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          validator="$(mktemp "$RUNNER_TEMP/markflow-native-evidence-validator.XXXXXX")"
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            [[ "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]
+            gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/.github/scripts/check-native-probe-evidence.py?ref=$WORKFLOW_SHA" > "$validator"
+          else
+            [ "$GITHUB_EVENT_NAME" = pull_request ] || [ "$GITHUB_EVENT_NAME" = push ]
+            cp .github/scripts/check-native-probe-evidence.py "$validator"
+          fi
+          [ -s "$validator" ]
+          printf 'path=%s\n' "$validator" >> "$GITHUB_OUTPUT"
+          printf 'sha256=%s\n' "$(sha256sum "$validator" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
       - name: Setup Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
@@ -1107,10 +1257,15 @@ jobs:
 
       - name: Validate native projection evidence completeness
         shell: bash
+        env:
+          VALIDATOR_PATH: ${{ steps.probe_validator.outputs.path }}
+          VALIDATOR_SHA256: ${{ steps.probe_validator.outputs.sha256 }}
         run: |
           set -euo pipefail
-          python3 -I .github/scripts/check-native-probe-evidence.py --probe native-projection --expected-ide-build "$NATIVE_EXPECTED_IDE_BUILD"
-
+          [[ "${VALIDATOR_SHA256:?}" =~ ^[0-9a-f]{64}$ ]]
+          [[ -f "${VALIDATOR_PATH:?}" && ! -L "$VALIDATOR_PATH" ]]
+          [ "$(sha256sum "$VALIDATOR_PATH" | cut -d ' ' -f1)" = "$VALIDATOR_SHA256" ]
+          python3 -I "$VALIDATOR_PATH" --probe native-projection --expected-ide-build "$NATIVE_EXPECTED_IDE_BUILD"
       - name: Upload native projection evidence
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -1155,6 +1310,26 @@ jobs:
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
           [ "$(git rev-parse HEAD)" = "$SOURCE_SHA" ]
 
+
+      - name: Resolve and pin native evidence validator
+        id: probe_validator
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          validator="$(mktemp "$RUNNER_TEMP/markflow-native-evidence-validator.XXXXXX")"
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            [[ "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]
+            gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/.github/scripts/check-native-probe-evidence.py?ref=$WORKFLOW_SHA" > "$validator"
+          else
+            [ "$GITHUB_EVENT_NAME" = pull_request ] || [ "$GITHUB_EVENT_NAME" = push ]
+            cp .github/scripts/check-native-probe-evidence.py "$validator"
+          fi
+          [ -s "$validator" ]
+          printf 'path=%s\n' "$validator" >> "$GITHUB_OUTPUT"
+          printf 'sha256=%s\n' "$(sha256sum "$validator" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
       - name: Setup Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
@@ -1210,17 +1385,27 @@ jobs:
 
       - name: Validate no-JCEF evidence completeness
         shell: bash
+        env:
+          VALIDATOR_PATH: ${{ steps.probe_validator.outputs.path }}
+          VALIDATOR_SHA256: ${{ steps.probe_validator.outputs.sha256 }}
         run: |
           set -euo pipefail
-          python3 -I .github/scripts/check-native-probe-evidence.py --probe no-jcef-native-editing --expected-ide-build "$NATIVE_EXPECTED_IDE_BUILD"
-
+          [[ "${VALIDATOR_SHA256:?}" =~ ^[0-9a-f]{64}$ ]]
+          [[ -f "${VALIDATOR_PATH:?}" && ! -L "$VALIDATOR_PATH" ]]
+          [ "$(sha256sum "$VALIDATOR_PATH" | cut -d ' ' -f1)" = "$VALIDATOR_SHA256" ]
+          python3 -I "$VALIDATOR_PATH" --probe no-jcef-native-editing --expected-ide-build "$NATIVE_EXPECTED_IDE_BUILD"
       - name: Reject hidden MarkFlow/JCEF class-loading failures
         if: ${{ always() }}
         shell: bash
+        env:
+          VALIDATOR_PATH: ${{ steps.probe_validator.outputs.path }}
+          VALIDATOR_SHA256: ${{ steps.probe_validator.outputs.sha256 }}
         run: |
           set -euo pipefail
-          python3 -I .github/scripts/check-native-probe-evidence.py --probe no-jcef-logs --expected-ide-build "$NATIVE_EXPECTED_IDE_BUILD" --allow-missing-logs
-
+          [[ "${VALIDATOR_SHA256:?}" =~ ^[0-9a-f]{64}$ ]]
+          [[ -f "${VALIDATOR_PATH:?}" && ! -L "$VALIDATOR_PATH" ]]
+          [ "$(sha256sum "$VALIDATOR_PATH" | cut -d ' ' -f1)" = "$VALIDATOR_SHA256" ]
+          python3 -I "$VALIDATOR_PATH" --probe no-jcef-logs --allow-missing-logs
       - name: Upload no-JCEF evidence
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
