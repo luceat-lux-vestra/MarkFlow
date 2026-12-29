@@ -133,7 +133,9 @@ class MarkFlowSettingsService : PersistentStateComponent<MarkFlowSettingsState> 
     /**
      * Normalize the legacy persisted font-family preference retained for `markflow.xml`
      * compatibility. Trim whitespace only; the active settings UI does not expose a body-font
-     * override because ordinary native Markdown follows IntelliJ Editor Font settings.
+     * override because Markdown body text, code blocks, and tables follow IntelliJ Editor Font
+     * settings (headings scale from the editor font size using the IDE UI label font, and raw
+     * HTML previews use the Swing UI text-area font).
      */
     private fun normalizeFontFamily(raw: String): String {
         return raw.trim()

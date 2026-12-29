@@ -34,9 +34,10 @@ data class MarkFlowSettingsState(
     companion object {
         /**
          * Legacy persisted font-family field retained for `markflow.xml` and runtime payload
-         * compatibility. Ordinary native Markdown text and headings follow the active IntelliJ
-         * editor font; this field is not currently exposed in the settings UI or consumed by
-         * native or derived renderers.
+         * compatibility. Ordinary Markdown body text, code blocks, and tables follow the active
+         * IntelliJ editor font (headings scale from the editor font size using the IDE UI label
+         * font, and raw HTML previews use the Swing UI text-area font); this field is not
+         * exposed in the settings UI or consumed by native or derived renderers.
          */
         const val DEFAULT_FONT_FAMILY = ""
 

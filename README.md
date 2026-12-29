@@ -53,11 +53,11 @@ You can configure these in `Settings > Tools > MarkFlow`.
 
 Current options include:
 
-- **Native Editor:** Ordinary Markdown body text, headings, code blocks, tables, raw HTML previews, and KaTeX text color follow IntelliJ IDEA's active Editor Font and Color Scheme settings.
+- **Native Editor:** Markdown body text, code blocks, and tables follow IntelliJ IDEA's active Editor Font and Color Scheme settings; headings scale from the editor font size using the IDE UI label font, KaTeX text color follows the editor foreground, and raw HTML previews use the Swing UI text-area font.
 - **Mermaid:** Diagram theme (`IDE_SYNC` follows the active IDE palette; `LIGHT`/`DARK` override Mermaid diagrams and diagram cards only), Diagram size mode, Diagram zoom (%), Error display behavior
 - **KaTeX:** Math font size (px), Display density
 
-Legacy persisted `fontFamily` values are preserved for `markflow.xml` compatibility without exposing an unconsumed body-font control. Browser-era `previewOnlyByDefault`, `idleEvictAfterMs`, and user-selectable Mermaid security-level settings are removed. Legacy persisted values are ignored and are not written again; Mermaid rendering is fail-closed at `securityLevel: strict`.
+Legacy persisted `fontFamily` values are retained in `markflow.xml` and preserved when applying settings without exposing an unconsumed body-font control. Separately, removed browser-era settings (`previewOnlyByDefault`, `idleEvictAfterMs`, and user-selectable Mermaid security level) are ignored on load and are not written again; Mermaid rendering is fail-closed at `securityLevel: strict`.
 
 MarkFlow compiles, runs unit tests, and pins its maintained full-product Starter/Driver acceptance to **IntelliJ IDEA 2026.3 / IU-263.7307.200**. The plugin declares minimum build **263** (IDEA 2026.3); 2026.2 and earlier are outside this release's compatibility range. Plugin Verifier independently checks the packaged artifact against the stable 263 host. The reviewed #339 raster goldens originated on 2026.2.3 and remain historical reference pixels; 2026.3 visual acceptance requires its own exact environment identity and real 263 revalidation rather than relabeling those files. The bundled **Web Browser (JCEF)** plugin (`com.intellij.modules.jcef`) is optional renderer infrastructure and never gates Markdown source editing.
 

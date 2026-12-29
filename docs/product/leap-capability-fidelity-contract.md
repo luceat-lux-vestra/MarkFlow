@@ -194,7 +194,7 @@ presentation state while observing the same authoritative IntelliJ `Document`.
 
 The following are product/user settings in the maintained renderer contract:
 
-- native editor typography and color palette authority (ordinary Markdown body text, headings, code blocks, tables, raw HTML previews, and KaTeX text color follow IntelliJ Editor Font and Color Scheme settings);
+- native editor typography and color palette authority (Markdown body text, code blocks, and tables follow IntelliJ Editor Font and Color Scheme settings; headings scale from the editor font size using the IDE UI label font, KaTeX text color follows the editor foreground, and raw HTML previews use the Swing UI text-area font);
 - Mermaid diagram theme (`IDE_SYNC` palette integration or explicit `LIGHT`/`DARK` override for Mermaid diagrams and cards only);
 - Mermaid size/zoom/error-display behavior;
 - KaTeX math font size (px) and display density;

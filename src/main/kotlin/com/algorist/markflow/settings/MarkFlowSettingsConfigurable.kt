@@ -4,6 +4,7 @@ import com.intellij.application.options.EditorFontsConstants
 import com.intellij.openapi.options.Configurable
 import com.intellij.openapi.ui.ComboBox
 import com.intellij.openapi.diagnostic.Logger
+import com.intellij.openapi.util.text.StringUtil
 import com.intellij.util.ui.JBUI
 import java.awt.GridBagConstraints
 import java.awt.GridBagLayout
@@ -171,7 +172,7 @@ class MarkFlowSettingsConfigurable : Configurable {
     }
 
     private fun addNote(root: JPanel, row: Int, text: String): Int {
-        val note = JLabel(text).apply {
+        val note = JLabel("<html><div style='width: ${NOTE_MAX_WIDTH_PX}px'>${StringUtil.escapeXmlEntities(text)}</div></html>").apply {
             foreground = JBUI.CurrentTheme.ContextHelp.FOREGROUND
             font = JBUI.Fonts.smallFont()
         }
@@ -189,9 +190,11 @@ class MarkFlowSettingsConfigurable : Configurable {
 
     private fun addRow(root: JPanel, row: Int, labelText: String, input: JComponent, tooltip: String? = null): Int {
         val label = JLabel(labelText)
+        label.labelFor = input
         if (!tooltip.isNullOrBlank()) {
             label.toolTipText = tooltip
             input.toolTipText = tooltip
+            input.accessibleContext.accessibleDescription = tooltip
         }
         val labelConstraints = GridBagConstraints().apply {
             gridx = 0
@@ -268,6 +271,7 @@ class MarkFlowSettingsConfigurable : Configurable {
         private const val ROW_LEFT_INDENT = 14
         private const val INPUT_LEFT_INDENT = 8
         private const val LABEL_RIGHT_GAP = 12
+        private const val NOTE_MAX_WIDTH_PX = 420
 
         private const val DEFAULT_ZOOM_PERCENT = 100
         private const val ZOOM_MIN = 50
