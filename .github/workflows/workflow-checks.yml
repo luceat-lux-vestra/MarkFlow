@@ -88,6 +88,7 @@ jobs:
         run: |
           set -euo pipefail
           bash .github/scripts/run-full-differential-with-watchdog.sh --self-test
+          python3 -I .github/scripts/check-native-probe-evidence.py --self-test
           python3 .github/scripts/check-starter-driver-diagnostics.py --self-test
           python3 .github/scripts/targeted-e2e-selection.py --self-test
           python3 .github/scripts/targeted-e2e-selection.py --root . --self-test

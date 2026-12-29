@@ -58,13 +58,31 @@ MARKFLOW_MARKER = "com.algorist.markflow."
 MARKFLOW_FRAME = re.compile(r"(?m)^\s*at\s+com\.algorist\.markflow\.")
 LOG_RECORD_START = re.compile(r"^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2},\d{3}\s+\[")
 LIFECYCLE_TOKENS = ("AlreadyDisposedException", "ConcurrentModificationException")
+NON_NEG_INT_RE = re.compile(r"0|[1-9]\d*")
+ROTATION_NAME_RE = re.compile(r"idea\.log(?:\.([1-9]\d*))?")
+HEX40_RE = re.compile(r"[0-9a-f]{40}")
+HEX64_RE = re.compile(r"[0-9a-f]{64}")
+MAX_ELAPSED_MS = 3_600_000
 
 
-def _read(path: Path) -> str:
+def _read_strict(path: Path) -> tuple[str | None, str | None]:
+    if path.is_symlink() or not path.is_file():
+        return None, "missing or not a regular file"
     try:
-        return path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return ""
+        return path.read_text(encoding="utf-8"), None
+    except (OSError, UnicodeError) as exc:
+        return None, str(exc)
+
+
+def _parse_count(raw: str | None) -> int | None:
+    if raw is None or NON_NEG_INT_RE.fullmatch(raw) is None:
+        return None
+    return int(raw)
+
+
+def _parse_bounded_elapsed_ms(raw: str) -> bool:
+    parsed = _parse_count(raw)
+    return parsed is not None and parsed <= MAX_ELAPSED_MS
 
 
 def _suite_name(path: Path) -> str:
@@ -102,7 +120,14 @@ def ordinary_result(root: Path, source_head: str | None, plugin_sha: str | None,
                     claims: tuple[str, ...] = ORDINARY_CLAIMS,
                     schema: str = "markflow-starter-shared-ordinary/v1",
                     label: str = "shared ordinary Markdown") -> list[str]:
-    lines = _read(root / result_file).splitlines()
+    if source_head is not None and HEX40_RE.fullmatch(source_head) is None:
+        return [f"{label} invalid source HEAD format"]
+    if plugin_sha is not None and HEX64_RE.fullmatch(plugin_sha) is None:
+        return [f"{label} invalid plugin digest format"]
+    content, err = _read_strict(root / result_file)
+    if err is not None or content is None:
+        return [f"{label} result missing or unreadable"]
+    lines = content.splitlines()
     if len(lines) != 6 + len(claims):
         return [f"{label} result missing or incomplete"]
     expected = (
@@ -119,9 +144,10 @@ def ordinary_result(root: Path, source_head: str | None, plugin_sha: str | None,
         return [f"{label} source HEAD mismatch"]
     if plugin_sha is not None and lines[2] != "plugin_sha256=" + plugin_sha:
         return [f"{label} plugin digest mismatch"]
-    if any(re.fullmatch(r"claim=" + re.escape(claim) + r" elapsed_ms=[0-9]+", line) is None
-           for claim, line in zip(claims, lines[6:])):
-        return [f"{label} claim inventory mismatch"]
+    for claim, line in zip(claims, lines[6:]):
+        match = re.fullmatch(r"claim=" + re.escape(claim) + r" elapsed_ms=([0-9]+)", line)
+        if match is None or not _parse_bounded_elapsed_ms(match.group(1)):
+            return [f"{label} claim inventory mismatch"]
     return []
 
 
@@ -223,14 +249,17 @@ def core_claim_evidence(root: Path) -> list[str]:
         output = suite.findtext("system-out") or ""
     except (ET.ParseError, OSError):
         return ["shared Core Smoke claim stdout missing"]
-    ledger = _read(root / "shared-core-result.txt").splitlines()[6:]
+    ledger_content, ledger_err = _read_strict(root / "shared-core-result.txt")
+    if ledger_err is not None or ledger_content is None:
+        return ["shared Core Smoke claim ledger unreadable"]
+    ledger = ledger_content.splitlines()[6:]
     expected = []
     for index, (claim, line) in enumerate(zip(CORE_CLAIMS, ledger)):
         if index:
-            expected.append(r"MARKFLOW_CORE_SWITCH claim=" + re.escape(claim) + r" elapsed_ms=[0-9]+")
+            expected.append(r"MARKFLOW_CORE_SWITCH claim=" + re.escape(claim) + r" elapsed_ms=([0-9]+)")
         expected.append(r"MARKFLOW_CORE_CLAIM claim=" + re.escape(claim) + r" phase=begin")
         elapsed = re.fullmatch(r"claim=" + re.escape(claim) + r" elapsed_ms=([0-9]+)", line)
-        if elapsed is None:
+        if elapsed is None or not _parse_bounded_elapsed_ms(elapsed.group(1)):
             return ["shared Core Smoke claim ledger invalid"]
         expected.append(r"MARKFLOW_CORE_CLAIM claim=" + re.escape(claim) +
                         r" phase=body-complete elapsed_ms=" + elapsed.group(1))
@@ -243,10 +272,14 @@ def core_claim_evidence(root: Path) -> list[str]:
             any(not launches[0] < index < exits[0] for index, _ in markers)):
         return ["shared Core Smoke markers outside the actual IDE lifecycle"]
     actual = [line for _, line in markers]
-    if len(ledger) != len(CORE_CLAIMS) or len(actual) != len(expected) or any(
-        re.fullmatch(pattern, line) is None for pattern, line in zip(expected, actual)
-    ):
+    if len(ledger) != len(CORE_CLAIMS) or len(actual) != len(expected):
         return ["shared Core Smoke actual claim/switch markers mismatch"]
+    for pattern, line in zip(expected, actual):
+        match = re.fullmatch(pattern, line)
+        if match is None:
+            return ["shared Core Smoke actual claim/switch markers mismatch"]
+        if match.groups() and not _parse_bounded_elapsed_ms(match.group(1)):
+            return ["shared Core Smoke switch elapsed_ms out of bounds"]
     return []
 
 
@@ -291,26 +324,77 @@ def analyze(root: Path, required_suites: set[str] | None = None, *,
     parse_errors: list[str] = []
 
     for path in junit_files:
+        if path.is_symlink() or not path.is_file():
+            parse_errors.append(f"{path}: not a regular file")
+            continue
         try:
             suite = ET.parse(path).getroot()
         except (ET.ParseError, OSError) as failure:
             parse_errors.append(f"{path}: {failure}")
             continue
-        discovered.add(_suite_name(path))
-        tests += int(suite.attrib.get("tests", "0"))
-        failures += int(suite.attrib.get("failures", "0"))
-        errors += int(suite.attrib.get("errors", "0"))
-        skipped += int(suite.attrib.get("skipped", "0"))
+        if suite.tag != "testsuite":
+            parse_errors.append(f"{path}: unexpected root tag {suite.tag!r}")
+            continue
+        expected_suite = _suite_name(path)
+        actual_suite = suite.attrib.get("name")
+        if actual_suite != expected_suite:
+            parse_errors.append(f"{path}: suite name mismatch ({actual_suite!r} != {expected_suite!r})")
+            continue
+        if expected_suite in discovered:
+            parse_errors.append(f"{path}: duplicate suite {expected_suite}")
+            continue
+        suite_tests = _parse_count(suite.attrib.get("tests"))
+        suite_failures = _parse_count(suite.attrib.get("failures"))
+        suite_errors = _parse_count(suite.attrib.get("errors"))
+        suite_skipped = _parse_count(suite.attrib.get("skipped"))
+        if suite_tests is None or suite_failures is None or suite_errors is None or suite_skipped is None:
+            parse_errors.append(f"{path}: invalid JUnit integer counts")
+            continue
+        if suite_tests < 1:
+            parse_errors.append(f"{path}: suite executed zero tests")
+            continue
+        cases = suite.findall("testcase")
+        if len(cases) != suite_tests:
+            parse_errors.append(f"{path}: testcase count mismatch ({len(cases)} != {suite_tests})")
+            continue
+        if any(
+            case.attrib.get("classname") != expected_suite or not (case.attrib.get("name") or "").strip()
+            for case in cases
+        ):
+            parse_errors.append(f"{path}: testcase identity mismatch for suite {expected_suite}")
+            continue
+        hidden_bad = sum(
+            1 for case in cases
+            if any(case.find(tag) is not None for tag in ("failure", "error", "skipped"))
+        )
+        if hidden_bad and (suite_failures + suite_errors + suite_skipped) == 0:
+            parse_errors.append(f"{path}: testcase contains failure/error/skipped element with zero header count")
+            continue
+        discovered.add(expected_suite)
+        tests += suite_tests
+        failures += suite_failures
+        errors += suite_errors
+        skipped += suite_skipped
 
     missing_suites = sorted(required_suites - discovered)
 
     error_dirs = sorted(root.glob("logs/**/errors/error-*"))
     captures = []
     markflow_captures = []
+    unreadable_error_captures: list[str] = []
     for directory in error_dirs:
-        message = _read(directory / "message.txt").strip()
-        stacktrace = _read(directory / "stacktrace.txt")
-        active_test = _read(directory / "activeTestName.txt").strip()
+        msg_raw, msg_err = _read_strict(directory / "message.txt")
+        stk_raw, stk_err = _read_strict(directory / "stacktrace.txt")
+        act_raw, act_err = _read_strict(directory / "activeTestName.txt")
+        if any(err is not None for err in (msg_err, stk_err, act_err)):
+            # Only flag unreadable when the file exists or is a symlink; optional capture fields may be absent.
+            for fname, ferr in (("message.txt", msg_err), ("stacktrace.txt", stk_err), ("activeTestName.txt", act_err)):
+                candidate = directory / fname
+                if ferr is not None and (candidate.exists() or candidate.is_symlink()):
+                    unreadable_error_captures.append(f"{candidate.relative_to(root)}: {ferr}")
+        message = (msg_raw or "").strip()
+        stacktrace = stk_raw or ""
+        active_test = (act_raw or "").strip()
         combined = f"{message}\n{stacktrace}"
         classification = "markflow" if _has_markflow_frame(combined) else "platform-only"
         entry = {
@@ -323,15 +407,49 @@ def analyze(root: Path, required_suites: set[str] | None = None, *,
         if classification == "markflow":
             markflow_captures.append(entry)
 
-    idea_logs = sorted(root.glob("logs/**/idea.log"))
+    all_log_candidates = sorted(
+        p for p in root.glob("logs/**/idea.log*") if p.is_file() or p.is_symlink()
+    )
+    unreadable_logs: list[str] = []
+    unsupported_rotations: list[str] = []
+    empty_logs: list[str] = []
+    logs_by_dir: dict[Path, list[tuple[int, Path]]] = {}
+    for candidate in all_log_candidates:
+        if candidate.is_symlink():
+            unreadable_logs.append(f"{candidate.relative_to(root)}: symlink forbidden")
+            continue
+        rot_match = ROTATION_NAME_RE.fullmatch(candidate.name)
+        if rot_match is None:
+            unsupported_rotations.append(str(candidate.relative_to(root)))
+            continue
+        logs_by_dir.setdefault(candidate.parent, []).append((int(rot_match.group(1) or 0), candidate))
+
+    missing_primary_logs = [
+        str(directory.relative_to(root))
+        for directory, entries in sorted(logs_by_dir.items())
+        if not any(index == 0 for index, _ in entries)
+    ]
+    idea_logs: list[Path] = []
+    for directory in sorted(logs_by_dir):
+        for _, path in sorted(logs_by_dir[directory], reverse=True):
+            idea_logs.append(path)
+
     correlated = []
     platform_only_lifecycle = []
     markflow_error_windows = []
     markflow_load_failures = []
 
     for path in idea_logs:
-        lines = _read(path).splitlines()
-        for record_start, record_lines in _log_records(lines):
+        raw, err = _read_strict(path)
+        if err is not None or raw is None:
+            unreadable_logs.append(f"{path.relative_to(root)}: {err}")
+            continue
+        lines = raw.splitlines()
+        records = _log_records(lines)
+        if not records:
+            empty_logs.append(str(path.relative_to(root)))
+            continue
+        for record_start, record_lines in records:
             headline = record_lines[0]
             record = "\n".join(record_lines)
 
@@ -402,6 +520,16 @@ def analyze(root: Path, required_suites: set[str] | None = None, *,
         reasons.append("Starter/Driver suite not fully passing")
     if not idea_logs:
         reasons.append("IDE logs missing")
+    if missing_primary_logs:
+        reasons.append("primary idea.log missing")
+    if unsupported_rotations:
+        reasons.append("unsupported IDE log rotation")
+    if unreadable_logs:
+        reasons.append("unreadable IDE log")
+    if empty_logs:
+        reasons.append("IDE log contains no parsed records")
+    if unreadable_error_captures:
+        reasons.append("unreadable IDE error capture")
     if markflow_captures:
         reasons.append("IDE error capture contains MarkFlow frame")
     if correlated:
@@ -428,6 +556,10 @@ def analyze(root: Path, required_suites: set[str] | None = None, *,
         },
         "ide": {
             "ideaLogs": len(idea_logs),
+            "unreadableLogs": unreadable_logs,
+            "unsupportedRotations": unsupported_rotations,
+            "emptyLogs": empty_logs,
+            "unreadableErrorCaptures": unreadable_error_captures,
             "sharedOrdinaryProcess": ordinary_process,
             "sharedCoreProcess": core_process,
             "errorCaptures": len(captures),
@@ -488,7 +620,7 @@ def _write_required_suites(
                 "2026-01-01 06:00:01,000 [   1001] INFO - #c.i.p.i.b.AppStarter - --- IDE SHUTDOWN ---\n",
                 encoding="utf-8",
             )
-        if suite in {SHARED_CORE_SUITE, HEADING_SUITE}:
+        elif suite in {SHARED_CORE_SUITE, HEADING_SUITE}:
             context, test_name, pid = (
                 (CORE_CONTEXT, CORE_TEST, "2345") if suite == SHARED_CORE_SUITE else
                 (HEADING_CONTEXT, HEADING_TEST, "3456")
@@ -514,6 +646,8 @@ def _write_required_suites(
                 "2026-01-01 06:00:01,000 [   1001] INFO - #c.i.p.i.b.AppStarter - --- IDE SHUTDOWN ---\n",
                 encoding="utf-8",
             )
+        else:
+            ET.SubElement(xml, "testcase", name="syntheticCase()", classname=suite)
         ET.ElementTree(xml).write(result_dir / f"TEST-{suite}.xml", encoding="utf-8")
 
 
@@ -699,6 +833,7 @@ def self_test() -> None:
                         original_xml.replace("exited on its own", "was killed"),
                         original_xml.replace(CORE_TEST, "wrongTest()"),
                         original_xml.replace("MARKFLOW_CORE_SWITCH claim=production-persistence", "MARKFLOW_CORE_SWITCH claim=reference-definition"),
+                        original_xml.replace("MARKFLOW_CORE_SWITCH claim=production-persistence elapsed_ms=1", "MARKFLOW_CORE_SWITCH claim=production-persistence elapsed_ms=99999999"),
                         original_xml.replace("phase=body-complete elapsed_ms=1", "phase=body-complete elapsed_ms=2", 1),
                         original_xml.replace("</system-out>", original_xml.split("<system-out>", 1)[1].split("</system-out>", 1)[0] + "</system-out>")):
             xml.write_text(altered, encoding="utf-8")
@@ -735,6 +870,69 @@ def self_test() -> None:
         _write_required_suites(root, required_suites=required)
         _write_platform_log(root)
         assert analyze(root, required)["verdict"] == "PASS"
+
+    # #738 typed JUnit XML, empty/unreadable/rotated logs, and error capture negative controls.
+    with tempfile.TemporaryDirectory(prefix="markflow-starter-typed-negatives-") as temp:
+        root = Path(temp)
+        shard = {"com.algorist.markflow.e2e.MarkFlowStarterFullProductJourneyTest"}
+        _write_required_suites(root, required_suites=shard)
+        log = _write_platform_log(root)
+        xml_path = root / "test-results" / f"TEST-{next(iter(shard))}.xml"
+        valid_xml = xml_path.read_text(encoding="utf-8")
+        valid_log = log.read_text(encoding="utf-8")
+
+        for label, bad_xml in (
+            ("wrong-root", "<testsuites name='x'/>"),
+            ("suite-name-mismatch", valid_xml.replace(f'name="{next(iter(shard))}"', 'name="wrong.Suite"', 1)),
+            ("zero-tests", valid_xml.replace('tests="1"', 'tests="0"')),
+            ("negative-tests", valid_xml.replace('tests="1"', 'tests="-1"')),
+            ("negative-failures", valid_xml.replace('failures="0"', 'failures="-1"')),
+            ("alpha-tests", valid_xml.replace('tests="1"', 'tests="abc"')),
+            ("testcase-count-mismatch", valid_xml.replace('tests="1"', 'tests="2"')),
+            ("testcase-classname-mismatch", valid_xml.replace(f'classname="{next(iter(shard))}"', 'classname="other.Suite"', 1)),
+            ("testcase-empty-name", valid_xml.replace('name="syntheticCase()"', 'name=""', 1)),
+        ):
+            xml_path.write_text(bad_xml, encoding="utf-8")
+            bad = analyze(root, required_suites=shard)
+            assert bad["verdict"] == "FAIL", f"{label} unexpectedly passed: {bad}"
+        # Explicit hidden <error> and <skipped> testcase child checks.
+        for child_tag in ("failure", "error", "skipped"):
+            hidden = f'<testsuite name="{next(iter(shard))}" tests="1" failures="0" errors="0" skipped="0"><testcase name="t()" classname="{next(iter(shard))}"><{child_tag}/></testcase></testsuite>'
+            xml_path.write_text(hidden, encoding="utf-8")
+            assert analyze(root, required_suites=shard)["verdict"] == "FAIL", f"hidden {child_tag} passed"
+        xml_path.write_text(valid_xml, encoding="utf-8")
+        assert analyze(root, required_suites=shard)["verdict"] == "PASS"
+
+        # Empty 0-byte idea.log must fail closed.
+        log.write_text("", encoding="utf-8")
+        assert analyze(root, required_suites=shard)["verdict"] == "FAIL"
+        # Non-UTF-8 idea.log must fail closed.
+        log.write_bytes(b"\xff\xfeinvalid")
+        assert analyze(root, required_suites=shard)["verdict"] == "FAIL"
+        log.write_text(valid_log, encoding="utf-8")
+
+        # Rotated idea.log.1 containing MarkFlow ERROR / PluginException must fail closed.
+        rotated = log.with_name("idea.log.1")
+        rotated.write_text(
+            "2026-01-01 00:00:00,000 [      1] ERROR - #MarkFlow - MarkFlow rotated failure\n"
+            "java.lang.IllegalStateException\n"
+            "at com.algorist.markflow.editor.native.NativePresentationController.refresh(NativePresentationController.kt:1)\n",
+            encoding="utf-8",
+        )
+        assert analyze(root, required_suites=shard)["verdict"] == "FAIL"
+        rotated.unlink()
+
+        # Unsupported rotation filename must fail closed.
+        unsupported = log.with_name("idea.log.bak")
+        unsupported.write_text(valid_log, encoding="utf-8")
+        assert analyze(root, required_suites=shard)["verdict"] == "FAIL"
+        unsupported.unlink()
+
+        # Unreadable error capture file must fail closed.
+        err_dir = log.parent / "errors" / "error-1"
+        err_dir.mkdir(parents=True, exist_ok=True)
+        (err_dir / "stacktrace.txt").write_bytes(b"\xff\xfeinvalid")
+        assert analyze(root, required_suites=shard)["verdict"] == "FAIL"
 
     print("starter-driver diagnostics self-test passed")
 
