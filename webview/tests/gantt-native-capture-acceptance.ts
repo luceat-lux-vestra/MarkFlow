@@ -22,9 +22,11 @@ const ambientPageCss = `
     }`;
 
 type Dimensions = Readonly<{width: number; height: number}>;
-type LabelObservation = Readonly<{text: string | null; left: number; right: number; visible: boolean}>;
+type LabelObservation = Readonly<{text: string | null; left: number; right: number; visible: boolean; fontFamily: string}>;
 type GanttObservation = Readonly<{original: LabelObservation[][]; shown: LabelObservation[][]}>;
 type CaptureRunner = (name: string, source: string, width: number, pageCss?: string) => Promise<GanttObservation>;
+type NativeGanttObservation = GanttObservation & Readonly<{capturedSvg: string; dimensions: Dimensions}>;
+type NativeCaptureRunner = (name: string, source: string, width: number, pageCss?: string) => Promise<NativeGanttObservation>;
 type RenderBase64 = (encoded: string) => void;
 
 type CaptureResponse = {
@@ -66,7 +68,8 @@ const observeLabel = (label: SVGTextElement): LabelObservation => {
     return {
         text: label.textContent,
         left, right,
-        visible: style.visibility === "visible" && style.display !== "none"
+        visible: style.visibility === "visible" && style.display !== "none",
+        fontFamily: style.fontFamily
     };
 };
 
@@ -183,7 +186,7 @@ const validateCaptureResult = (result: CaptureResponse, name: string, capturedCo
 
 const createCaptureRunner = (
     host: CaptureTestWindow, render: RenderBase64, capturedSources: string[]
-): CaptureRunner => {
+): NativeCaptureRunner => {
     let sequence = 0;
     return async (name, source, width, pageCss) => {
         const requestId = `gantt-capture-${++sequence}`;
@@ -192,11 +195,12 @@ const createCaptureRunner = (
         const dimensions = validateCaptureResult(result, name, capturedSources.length - before);
         check(capturedSources.length === before + 1, `${name}: expected exactly one SVG image input`);
         const raw = parseSvg(result.content);
-        const captured = parseSvg(capturedSources[before]);
+        const capturedSvg = capturedSources[before];
+        const captured = parseSvg(capturedSvg);
         const original = measure(raw, dimensions);
         const shown = measure(captured, dimensions);
         verifyOnlyLabelsChanged(raw, captured, name);
-        return {original, shown};
+        return {original, shown, capturedSvg, dimensions};
     };
 };
 
@@ -211,6 +215,8 @@ const verifyNarrowAxis = (original: LabelObservation[], shown: LabelObservation[
 };
 
 const verifyWideAxis = (original: LabelObservation[], shown: LabelObservation[], name: string): void => {
+    check(original.length > 0 && shown.length === original.length,
+        `${name}: wide date axis is empty or incomplete`);
     check(!collisions(original), `${name}: wide fixture itself has colliding date labels`);
     check(shown.every(label => label.visible), `${name}: wide resize did not restore readable date labels`);
 };
@@ -228,11 +234,13 @@ const verifyResizeCycle = async (
     const wide = await run(name, source, 1000);
     const narrowedAgain = await run(name, source, 350);
     for (const observation of [narrow, wide, narrowedAgain]) {
-        check(observation.original.length === axisCount, `${name}: expected bottom and configured top axis count`);
-    }
-    if (dailyDates) {
-        check(narrow.original.every(labels => labels.map(label => label.text).join() === dailyDates.join()),
-            "Explicit daily tick interval or axis format changed");
+        check(observation.original.length === axisCount && observation.shown.length === axisCount,
+            `${name}: expected bottom and configured top axis count`);
+        if (dailyDates) {
+            check([...observation.original, ...observation.shown].every(
+                labels => labels.map(label => label.text).join() === dailyDates.join()),
+                `${name}: explicit daily tick interval or axis format changed`);
+        }
     }
     for (const [axis, labels] of narrow.original.entries()) {
         verifyNarrowAxis(labels, narrow.shown[axis], name);
@@ -240,6 +248,47 @@ const verifyResizeCycle = async (
         verifyRepeatAxis(narrow.shown[axis], narrowedAgain.shown[axis], name);
     }
     return narrow;
+};
+
+// Verify the real acceptance oracle rejects malformed observations, not only
+// that the current renderer happens to produce complete axes.
+const verifyResizeOracle = async (): Promise<void> => {
+    const dates = ["2026/04/04", "2026/04/05"];
+    const label = (text: string, left: number, right: number, visible: boolean): LabelObservation =>
+        ({text, left, right, visible, fontFamily: "sans-serif"});
+    const narrow: GanttObservation = {
+        original: [[label(dates[0], 0, 10, true), label(dates[1], 5, 15, true)]],
+        shown: [[label(dates[0], 0, 10, true), label(dates[1], 5, 15, false)]]
+    };
+    const complete = [label(dates[0], 0, 10, true), label(dates[1], 20, 30, true)];
+    const runCycle = (wide: LabelObservation[], expectedDates?: string[], shown = wide) => {
+        const observations = [narrow, {original: [wide], shown: [shown]}, narrow];
+        return verifyResizeCycle(async () => {
+            const next = observations.shift();
+            check(next, "Unexpected additional oracle capture");
+            return next;
+        }, "oracle", "unused", 1, expectedDates);
+    };
+    await runCycle(complete);
+    await runCycle(complete, dates);
+    const cases = [
+        {name: "empty default", wide: [], error: "wide date axis is empty or incomplete"},
+        {name: "missing shown", wide: complete, shown: [], error: "wide date axis is empty or incomplete"},
+        {name: "empty daily", wide: [], dates, error: "explicit daily tick interval or axis format changed"},
+        {name: "truncated daily", wide: complete.slice(0, 1), dates, error: "explicit daily tick interval or axis format changed"},
+        {name: "wrong daily", wide: [label("WRONG", 0, 10, true), complete[1]], dates,
+            error: "explicit daily tick interval or axis format changed"}
+    ];
+    for (const invalid of cases) {
+        let rejected = false;
+        try {
+            await runCycle(invalid.wide, invalid.dates, invalid.shown);
+        } catch (error) {
+            check(error instanceof Error && error.message.includes(invalid.error), `Unexpected oracle failure: ${error}`);
+            rejected = true;
+        }
+        check(rejected, `Wide resize oracle accepted ${invalid.name} date labels`);
+    }
 };
 
 const verifyAmbientStyleIsolation = async (
@@ -252,6 +301,144 @@ const verifyAmbientStyleIsolation = async (
         "Ambient test changed the raw Mermaid date geometry");
     check(JSON.stringify(ambient.shown) === JSON.stringify(narrow.shown),
         "Ambient page styles leaked into native date measurement");
+};
+
+const standaloneDatePixels = async (
+    svg: Element, {width, height}: Dimensions, axisIndex: number, labelIndex: number
+): Promise<Readonly<{left: number; right: number}>> => {
+    // Inspect actual standalone Image-decoder ink rather than DOM/page font
+    // geometry. Only this diagnostic copy is tinted and other ink suppressed.
+    const copy = svg.cloneNode(true) as SVGElement;
+    const target = axisLabels(copy)[axisIndex][labelIndex];
+    copy.style.setProperty("visibility", "hidden", "important");
+    target.style.setProperty("visibility", "visible", "important");
+    target.style.setProperty("fill", "#ff00ff", "important");
+    target.style.setProperty("stroke", "none", "important");
+    const image = new Image();
+    image.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(new XMLSerializer().serializeToString(copy))}`;
+    await image.decode();
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const context = canvas.getContext("2d");
+    check(context, "Standalone label pixel oracle canvas unavailable");
+    context.drawImage(image, 0, 0, width, height);
+    const pixels = context.getImageData(0, 0, width, height).data;
+    let left = width;
+    let right = -1;
+    for (let i = 0; i < pixels.length; i += 4) {
+        if (pixels[i] > 170 && pixels[i + 1] < 80 && pixels[i + 2] > 170 && pixels[i + 3] > 100) {
+            const x = (i / 4) % width;
+            left = Math.min(left, x);
+            right = Math.max(right, x);
+        }
+    }
+    check(right >= left, "Standalone date label produced no measurable ink");
+    return {left, right};
+};
+
+const measurePageFont = (font: string): number => {
+    const canvas = document.createElement("canvas");
+    const context = canvas.getContext("2d");
+    check(context, "Page font witness canvas unavailable");
+    context.font = `10px ${font}`;
+    return context.measureText("2026/04/04").width;
+};
+
+const pageStyles = () => [...document.styleSheets, ...document.adoptedStyleSheets]
+    .map(style => ({style, disabled: style.disabled}));
+
+const verifyStyleState = (states: ReturnType<typeof pageStyles>, name: string): void => {
+    check(states.every(({style, disabled}) => style.disabled === disabled),
+        `${name}: stylesheet enabled/disabled state changed after capture`);
+};
+
+const verifyStyleSuspensionException = async (
+    host: CaptureTestWindow, render: RenderBase64, capturedSources: string[]
+): Promise<void> => {
+    const styles = pageStyles();
+    const enabled = styles.filter(({disabled}) => !disabled);
+    check(enabled.length > 0, "Expected active document stylesheet for suspension failure witness");
+    const original = Element.prototype.getBoundingClientRect;
+    let reached = false;
+    let suspended = false;
+    Element.prototype.getBoundingClientRect = function () {
+        if (this.localName === "text" && this.getRootNode() instanceof ShadowRoot) {
+            reached = true;
+            suspended = enabled.every(({style}) => style.disabled);
+            throw new Error("intentional test-only Gantt geometry failure");
+        }
+        return original.call(this);
+    };
+    const before = capturedSources.length;
+    try {
+        const failed = await requestNativeCapture(host, render, "gantt-style-exception", "style-exception", customGantt, 650);
+        check(reached && suspended, "Did not exercise geometry failure during document stylesheet suspension");
+        check(failed.status === "success" && failed.presentationMediaType === null &&
+            failed.presentationContentBase64 === null && capturedSources.length === before,
+            "Geometry exception did not preserve the raw artifact and suppress the failed capture");
+        verifyStyleState(styles, "geometry exception");
+    } finally {
+        Element.prototype.getBoundingClientRect = original;
+    }
+};
+
+const verifyStandaloneAxes = async (capture: NativeGanttObservation, font: string): Promise<void> => {
+    const svg = parseSvg(capture.capturedSvg);
+    for (const [axisIndex, axis] of axisLabels(svg).entries()) {
+        const pixels: Readonly<{left: number; right: number}>[] = [];
+        for (const labelIndex of axis.keys()) {
+            pixels.push(await standaloneDatePixels(svg, capture.dimensions, axisIndex, labelIndex));
+        }
+        pixels.sort((a, b) => a.left - b.left);
+        check(pixels.every((label, index) => index === 0 || pixels[index - 1].right < label.left),
+            `${font}: standalone pixel date labels overlap`);
+    }
+};
+
+const verifyStandaloneFontCapture = async (run: NativeCaptureRunner, font: string, dates: string[]): Promise<void> => {
+    await document.fonts.load(`10px ${font}`);
+    check([...document.fonts].some(face => face.family === font && face.status === "loaded"),
+        `Page-only ${font} was not loaded for the actual witness`);
+    const before = measurePageFont(font);
+    const sheets = pageStyles();
+    const source = customGantt.replace("config:\n", `config:\n  fontFamily: ${font}\n`);
+    const capture = await run(font, source, 650);
+    verifyStyleState(sheets, font);
+    check(measurePageFont(font) === before, `${font}: page font state changed after capture`);
+    check(capture.original.length === 2 && capture.shown.length === 2 &&
+        [...capture.original, ...capture.shown].every(labels => labels.map(label => label.text).join() === dates.join()),
+        `${font}: explicit bottom/top date sequence changed`);
+    check([...capture.original, ...capture.shown].every(labels => labels.every(label => label.fontFamily === font)),
+        `${font}: Mermaid did not honor the page-only font override on its date axis`);
+    check(capture.shown.every(labels => labels.every(label => label.visible)),
+        `${font}: readable standalone date labels suppressed`);
+    await verifyStandaloneAxes(capture, font);
+};
+
+const verifyPageFontIsolation = async (
+    run: NativeCaptureRunner, dates: string[], host: CaptureTestWindow, render: RenderBase64,
+    capturedSources: string[]
+): Promise<void> => {
+    const sentinel = document.createElement("style");
+    sentinel.textContent = "body { color: magenta }";
+    document.head.appendChild(sentinel);
+    const sheet = sentinel.sheet;
+    check(sheet, "Disabled stylesheet sentinel absent");
+    sheet.disabled = true;
+    const previousAdopted = [...document.adoptedStyleSheets];
+    const adopted = new CSSStyleSheet();
+    adopted.replaceSync(".markflow-unused-test-class { color: green }");
+    document.adoptedStyleSheets = [...previousAdopted, adopted];
+    try {
+        await verifyStyleSuspensionException(host, render, capturedSources);
+        for (const font of ["KaTeX_Main", "KaTeX_Typewriter"]) {
+            await verifyStandaloneFontCapture(run, font, dates);
+        }
+    } finally {
+        document.adoptedStyleSheets = previousAdopted;
+        sentinel.remove();
+    }
 };
 
 /**
@@ -284,6 +471,8 @@ export const verifyGanttNativeCapture = async (maintainedSource: string): Promis
         await verifyAmbientStyleIsolation(run, maintainedSource, narrow);
         const days = Array.from({length: 11}, (_, i) => `2026/04/${String(i + 4).padStart(2, "0")}`);
         await verifyResizeCycle(run, "custom", customGantt, 2, days);
+        await verifyResizeOracle();
+        await verifyPageFontIsolation(run, days, host, render, capturedSources);
         const otherDiagram = await run("non-gantt", "flowchart LR\nA --> B", 350);
         check(otherDiagram.original.length === 0 && otherDiagram.shown.length === 0,
             "Non-Gantt control unexpectedly had a date axis");

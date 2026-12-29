@@ -153,6 +153,21 @@ const hideCollidingAxisDateLabels = (original: SVGTextElement[], measured: SVGTe
     }
 };
 
+// CSS-connected page fonts remain available even in a closed shadow tree,
+// unlike the standalone SVG image. Suspend only enabled document-level
+// styles during the synchronous geometry read. No await occurs while styles
+// are suspended; the SVG's own shadow styles remain active.
+const withoutDocumentStyles = (measure: () => void): void => {
+    const enabled = [...new Set([...document.styleSheets, ...document.adoptedStyleSheets])]
+        .filter(sheet => !sheet.disabled);
+    try {
+        for (const sheet of enabled) sheet.disabled = true;
+        measure();
+    } finally {
+        for (const sheet of enabled) sheet.disabled = false;
+    }
+};
+
 const withGanttDateMeasurement = async (
     svg: Element, width: number, signal: AbortSignal, apply: (measured: Element) => void
 ): Promise<void> => {
@@ -177,7 +192,7 @@ const withGanttDateMeasurement = async (
         measured.getBoundingClientRect();
         await awaitSharedCaptureReadiness(document.fonts.ready, signal);
         throwIfCaptureAborted(signal);
-        apply(measured);
+        withoutDocumentStyles(() => apply(measured));
     } finally {
         wrapper.remove();
     }
