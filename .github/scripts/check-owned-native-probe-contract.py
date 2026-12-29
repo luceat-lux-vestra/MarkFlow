@@ -11,8 +11,13 @@ from pathlib import Path
 
 # Resolve the exact repository sibling even when Python uses isolated mode.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from owned_native_evidence_markers import (validate_marker_case, validate_report,
-                                           SCOPED_SCREEN_READER_STAGES, IMMEDIATE_WRAP_STAGE, JCEF_LATE_STAGES)
+from owned_native_evidence_markers import (
+    IMMEDIATE_WRAP_STAGE,
+    JCEF_LATE_STAGES,
+    SCOPED_SCREEN_READER_STAGES,
+    validate_marker_case,
+    validate_report,
+)
 
 DIRECT = {
     "derived_renderer": "primary",
@@ -614,6 +619,110 @@ def validate_screen_reader_evidence():
     return common + initial, jcef, absent
 
 
+def _build_cli_marker_report(table, literal, common, screen_reader, expect_jcef: bool, marker: str):
+    report = {'expectJcef': expect_jcef, 'cases': [
+        {'id': 'empty-ragged-table-editor-lifecycle', 'outcome': 'PASS', 'detail': ' '.join(table)},
+        {'id': 'literal-code-editor-lifecycle', 'outcome': 'PASS', 'detail': ' '.join(literal)},
+        {'id': 'screen-reader-transition-two-editors', 'outcome': 'PASS',
+         'detail': ' '.join(screen_reader[0] + (screen_reader[1] if expect_jcef else screen_reader[2]))},
+        {'id': 'derived-runtime-completion-recovery', 'outcome': 'PASS', 'detail': ' '.join(common + (marker,))},
+    ]}
+    rows = [{'stage': name, 'reached': True} for name in SCOPED_SCREEN_READER_STAGES]
+    next(row for row in rows if row['stage'] == 'lease soft wrap ON scoped caret and source geometry')['detail'] = (
+        'initialFormerFoldSoftWrapComplete=false hiddenWrapLines=0')
+    rows.append({'stage': IMMEDIATE_WRAP_STAGE, 'reached': False})
+    after = None
+    off = None
+    if expect_jcef:
+        rows += [{'stage': name, 'reached': True} for name in JCEF_LATE_STAGES]
+        by_stage = {row['stage']: row for row in rows}
+        before = [{'caret': index, 'staleRejected': 0, 'requests': 2} for index in (1, 2)]
+        after = [{'caret': index, 'staleRejected': 1, 'foldingEnabled': False,
+                  'sourceStatus': {'textExact': True, 'noCollapsedOffsets': True},
+                  'pending': 0, 'decoded': 0, 'derivedFolds': 0, 'derivedInlays': 0} for index in (1, 2)]
+        off = [{'caret': index, 'foldingEnabled': True, 'decoded': 2, 'derivedFolds': 2,
+                'derivedInlays': 2, 'requests': 4} for index in (1, 2)]
+        by_stage['late decode ON before release']['observations'] = before
+        by_stage['actual late decode rejected while ON']['observations'] = after
+        by_stage['actual held decode exact rejection acknowledgments']['observations'] = copy.deepcopy(after)
+        by_stage['actual held decode exact rejection acknowledgments']['detail'] = (
+            'released=true staleRejected=true, released=true staleRejected=true')
+        by_stage['late decode OFF rich']['observations'] = off
+    report['screenReaderCheckpoints'] = rows
+    return report, after, off
+
+
+def _assert_cli_checkpoint_rejections(run, report, mode: str, expect_jcef: bool, after, off) -> int:
+    rejected = 0
+    broken = copy.deepcopy(report)
+    screen_case = next(row for row in broken['cases'] if row['id'] == 'screen-reader-transition-two-editors')
+    screen_case['detail'] += ' pendingNotApplicableNoJcef=false'
+    run(broken, mode, should_pass=False)
+    rejected += 1
+    for name in SCOPED_SCREEN_READER_STAGES + (JCEF_LATE_STAGES if expect_jcef else ()):
+        for mutation in ('missing', 'duplicate', 'false'):
+            broken = copy.deepcopy(report)
+            checkpoints = broken['screenReaderCheckpoints']
+            witness = next(row for row in checkpoints if row['stage'] == name)
+            if mutation == 'missing':
+                checkpoints.remove(witness)
+            elif mutation == 'duplicate':
+                checkpoints.append(copy.deepcopy(witness))
+            else:
+                witness['reached'] = False
+            run(broken, mode, should_pass=False)
+            rejected += 1
+    broken = copy.deepcopy(report)
+    next(row for row in broken['screenReaderCheckpoints'] if row['stage'] == IMMEDIATE_WRAP_STAGE)['reached'] = True
+    run(broken, mode, should_pass=False)
+    rejected += 1
+    screen_case = next(row for row in broken['cases'] if row['id'] == 'screen-reader-transition-two-editors')
+    screen_case['detail'] = screen_case['detail'].replace('initialFormerFoldSoftWrapComplete=false',
+                                                         'initialFormerFoldSoftWrapComplete=true')
+    run(broken, mode, should_pass=False)
+    rejected += 1
+    next(row for row in broken['screenReaderCheckpoints'] if row['stage'] ==
+         'lease soft wrap ON scoped caret and source geometry')['detail'] = 'initialFormerFoldSoftWrapComplete=true hiddenWrapLines=16'
+    run(broken, mode, should_pass=True)
+    if expect_jcef:
+        for name, field, value in (
+            ('actual held decode exact rejection acknowledgments', 'detail', 'released=true staleRejected=false, released=true staleRejected=true'),
+            ('actual late decode rejected while ON', 'observations', after[:1]),
+            ('late decode OFF rich', 'observations', [dict(row, requests=2) for row in off]),
+        ):
+            broken = copy.deepcopy(report)
+            next(row for row in broken['screenReaderCheckpoints'] if row['stage'] == name)[field] = value
+            run(broken, mode, should_pass=False)
+            rejected += 1
+    return rejected
+
+
+def _assert_cli_case_mutations(run, report, mode: str, common, wrong: str) -> int:
+    rejected = 0
+    for mutation in ('missing-case', 'duplicate-case', 'non-string-detail', 'failed-case', 'missing-marker', 'opposite-mode'):
+        broken = copy.deepcopy(report)
+        if mutation == 'missing-case':
+            broken['cases'].pop()
+        elif mutation == 'duplicate-case':
+            broken['cases'].append(broken['cases'][-1])
+        elif mutation == 'non-string-detail':
+            broken['cases'][-1]['detail'] = ['not an evidence detail string']
+        elif mutation == 'failed-case':
+            broken['cases'][-1]['outcome'] = 'FAIL'
+        elif mutation == 'missing-marker':
+            broken['cases'][-1]['detail'] = ' '.join(common)
+        else:
+            broken['cases'][-1]['detail'] += ' ' + wrong
+        result = run(broken, mode, should_pass=False)
+        if mutation in ('failed-case', 'missing-marker'):
+            row = broken['cases'][-1]
+            require(f"case {row['id']}: outcome={row['outcome']} detail={row['detail']}" in result.stdout,
+                    'rejected marker proof omitted its original case detail')
+            require('markers PASS' not in result.stdout, 'rejected marker proof reported success')
+        rejected += 1
+    return rejected
+
+
 def validate_marker_report_cli(table, literal, common, screen_reader):
     # The actual pinned runtime entry point must consume a complete report and
     # fail closed as a process. Fixtures use data only, never executable text.
@@ -650,101 +759,14 @@ def validate_marker_report_cli(table, literal, common, screen_reader):
             (True, 'true', 'jcefArtifacts=2', 'noJcefSourceFallback=true'),
             (False, 'false', 'noJcefSourceFallback=true', 'jcefArtifacts=2'),
         ):
-            report = {'expectJcef': expect_jcef, 'cases': [
-                {'id': 'empty-ragged-table-editor-lifecycle', 'outcome': 'PASS', 'detail': ' '.join(table)},
-                {'id': 'literal-code-editor-lifecycle', 'outcome': 'PASS', 'detail': ' '.join(literal)},
-                {'id': 'screen-reader-transition-two-editors', 'outcome': 'PASS',
-                 'detail': ' '.join(screen_reader[0] + (screen_reader[1] if expect_jcef else screen_reader[2]))},
-                {'id': 'derived-runtime-completion-recovery', 'outcome': 'PASS', 'detail': ' '.join(common + (marker,))},
-            ]}
-            rows = [{'stage': name, 'reached': True} for name in SCOPED_SCREEN_READER_STAGES]
-            next(row for row in rows if row['stage'] == 'lease soft wrap ON scoped caret and source geometry')['detail'] = (
-                'initialFormerFoldSoftWrapComplete=false hiddenWrapLines=0')
-            rows.append({'stage': IMMEDIATE_WRAP_STAGE, 'reached': False})
-            if expect_jcef:
-                rows += [{'stage': name, 'reached': True} for name in JCEF_LATE_STAGES]
-                by_stage = {row['stage']: row for row in rows}
-                before = [{'caret': index, 'staleRejected': 0, 'requests': 2} for index in (1, 2)]
-                after = [{'caret': index, 'staleRejected': 1, 'foldingEnabled': False,
-                          'sourceStatus': {'textExact': True, 'noCollapsedOffsets': True},
-                          'pending': 0, 'decoded': 0, 'derivedFolds': 0, 'derivedInlays': 0} for index in (1, 2)]
-                off = [{'caret': index, 'foldingEnabled': True, 'decoded': 2, 'derivedFolds': 2,
-                        'derivedInlays': 2, 'requests': 4} for index in (1, 2)]
-                by_stage['late decode ON before release']['observations'] = before
-                by_stage['actual late decode rejected while ON']['observations'] = after
-                by_stage['actual held decode exact rejection acknowledgments']['observations'] = copy.deepcopy(after)
-                by_stage['actual held decode exact rejection acknowledgments']['detail'] = (
-                    'released=true staleRejected=true, released=true staleRejected=true')
-                by_stage['late decode OFF rich']['observations'] = off
-            report['screenReaderCheckpoints'] = rows
+            report, after, off = _build_cli_marker_report(table, literal, common, screen_reader, expect_jcef, marker)
             validate_report(report, expect_jcef)
             run(report, mode, should_pass=True)
-            broken = copy.deepcopy(report)
-            screen_case = next(row for row in broken['cases'] if row['id'] == 'screen-reader-transition-two-editors')
-            screen_case['detail'] += ' pendingNotApplicableNoJcef=false'
-            run(broken, mode, should_pass=False)
-            rejected += 1
-            # Test actual checkpoint gate rather than only optimistic summary tokens.
-            for name in SCOPED_SCREEN_READER_STAGES + (JCEF_LATE_STAGES if expect_jcef else ()):
-                for mutation in ('missing', 'duplicate', 'false'):
-                    broken = copy.deepcopy(report)
-                    checkpoints = broken['screenReaderCheckpoints']
-                    witness = next(row for row in checkpoints if row['stage'] == name)
-                    if mutation == 'missing':
-                        checkpoints.remove(witness)
-                    elif mutation == 'duplicate':
-                        checkpoints.append(copy.deepcopy(witness))
-                    else:
-                        witness['reached'] = False
-                    run(broken, mode, should_pass=False)
-                    rejected += 1
-            broken = copy.deepcopy(report)
-            next(row for row in broken['screenReaderCheckpoints'] if row['stage'] == IMMEDIATE_WRAP_STAGE)['reached'] = True
-            run(broken, mode, should_pass=False)
-            rejected += 1
-            screen_case = next(row for row in broken['cases'] if row['id'] == 'screen-reader-transition-two-editors')
-            screen_case['detail'] = screen_case['detail'].replace('initialFormerFoldSoftWrapComplete=false',
-                                                                 'initialFormerFoldSoftWrapComplete=true')
-            # Strict observation cannot claim improvement unless its scoped detail agrees.
-            run(broken, mode, should_pass=False)
-            rejected += 1
-            next(row for row in broken['screenReaderCheckpoints'] if row['stage'] ==
-                 'lease soft wrap ON scoped caret and source geometry')['detail'] = 'initialFormerFoldSoftWrapComplete=true hiddenWrapLines=16'
-            run(broken, mode, should_pass=True)
-            if expect_jcef:
-                for name, field, value in (
-                    ('actual held decode exact rejection acknowledgments', 'detail', 'released=true staleRejected=false, released=true staleRejected=true'),
-                    ('actual late decode rejected while ON', 'observations', after[:1]),
-                    ('late decode OFF rich', 'observations', [dict(row, requests=2) for row in off]),
-                ):
-                    broken = copy.deepcopy(report)
-                    next(row for row in broken['screenReaderCheckpoints'] if row['stage'] == name)[field] = value
-                    run(broken, mode, should_pass=False)
-                    rejected += 1
+            rejected += _assert_cli_checkpoint_rejections(run, report, mode, expect_jcef, after, off)
             run(report, 'false' if expect_jcef else 'true', should_pass=False)
             run(report, 'invalid', should_pass=False)
             rejected += 2
-            for mutation in ('missing-case', 'duplicate-case', 'non-string-detail', 'failed-case', 'missing-marker', 'opposite-mode'):
-                broken = copy.deepcopy(report)
-                if mutation == 'missing-case':
-                    broken['cases'].pop()
-                elif mutation == 'duplicate-case':
-                    broken['cases'].append(broken['cases'][-1])
-                elif mutation == 'non-string-detail':
-                    broken['cases'][-1]['detail'] = ['not an evidence detail string']
-                elif mutation == 'failed-case':
-                    broken['cases'][-1]['outcome'] = 'FAIL'
-                elif mutation == 'missing-marker':
-                    broken['cases'][-1]['detail'] = ' '.join(common)
-                else:
-                    broken['cases'][-1]['detail'] += ' ' + wrong
-                result = run(broken, mode, should_pass=False)
-                if mutation in ('failed-case', 'missing-marker'):
-                    row = broken['cases'][-1]
-                    require(f"case {row['id']}: outcome={row['outcome']} detail={row['detail']}" in result.stdout,
-                            'rejected marker proof omitted its original case detail')
-                    require('markers PASS' not in result.stdout, 'rejected marker proof reported success')
-                rejected += 1
+            rejected += _assert_cli_case_mutations(run, report, mode, common, wrong)
         evidence.write_text('{malformed', encoding='utf-8')
         invalid = subprocess.run([sys.executable, '-I', str(validator), str(evidence), 'true'],
                                  cwd=tmp, capture_output=True, text=True, check=False)

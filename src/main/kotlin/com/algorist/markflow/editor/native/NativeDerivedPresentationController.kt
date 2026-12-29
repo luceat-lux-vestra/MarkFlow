@@ -266,46 +266,16 @@ internal class NativeDerivedPresentationController(
         val richEnabled = runCatching(richPresentationEnabled).getOrDefault(false)
         val presentationWidth = currentPresentationWidth()
         if (presentationWidth != lastRequestedPresentationWidth) mermaidDecodeGeneration++
-        val hasDecodedMermaid = currentDerived.any { projection ->
-            projection.kind == NativeDerivedProjectionKind.MERMAID &&
-                ProjectionKey.of(projection) in decoded
-        }
-        val mermaidCarryCompatible =
-            !hasDecodedMermaid ||
-                (presentationWidth != null && presentationWidth == lastRequestedPresentationWidth)
-        val canCarryDecoded =
-            plan.status == ProjectionPlanStatus.READY &&
-                richEnabled &&
-                currentPlanIdentity?.configGeneration == plan.identity.configGeneration &&
-                mermaidCarryCompatible
+        val canCarryDecoded = canCarryDecodedForPlan(plan, richEnabled, presentationWidth)
 
-        try {
-            cancelPending()
-        } catch (failure: Throwable) {
-            // A postponed replacement must not retain stale derived presentation
-            // after cancellation/control flow interrupted its generation handoff.
-            val cleanup = runCatching { revokeForSource() }.exceptionOrNull()
-            throw if (cleanup == null) failure else combineNativePresentationFailures(failure, cleanup)
-        }
-        val carriedKeys = if (canCarryDecoded) {
-            carryForwardStableDecoded(nextDerived)
-        } else {
-            clearOwnedPresentation()
-            clearErrorPresentation()
-            decoded.clear()
-            errorMessages.clear()
-            emptySet()
-        }
+        cancelPendingOrRevoke()
+        val carriedKeys = reconcileCarriedPresentation(canCarryDecoded, nextDerived)
 
         currentPlanIdentity = plan.identity
         currentPlan = plan
         currentDerived = nextDerived
         lastPlanCarriedArtifacts = carriedKeys.size
-        val carriedMermaid = currentDerived.any { projection ->
-            projection.kind == NativeDerivedProjectionKind.MERMAID &&
-                ProjectionKey.of(projection) in carriedKeys
-        }
-        if (!carriedMermaid) {
+        if (!hasCarriedMermaid(carriedKeys)) {
             lastRequestedPresentationWidth = null
         }
 
@@ -314,22 +284,74 @@ internal class NativeDerivedPresentationController(
             accessibilityFallbacks += currentDerived.size
             return
         }
+        scheduleMissingDerivedRenders(plan, carriedKeys, presentationWidth)
+    }
 
+    private fun canCarryDecodedForPlan(
+        plan: NativeProjectionPlan,
+        richEnabled: Boolean,
+        presentationWidth: Int?,
+    ): Boolean {
+        val hasDecodedMermaid = currentDerived.any { projection ->
+            projection.kind == NativeDerivedProjectionKind.MERMAID &&
+                ProjectionKey.of(projection) in decoded
+        }
+        val mermaidCarryCompatible =
+            !hasDecodedMermaid ||
+                (presentationWidth != null && presentationWidth == lastRequestedPresentationWidth)
+        return plan.status == ProjectionPlanStatus.READY &&
+            richEnabled &&
+            currentPlanIdentity?.configGeneration == plan.identity.configGeneration &&
+            mermaidCarryCompatible
+    }
+
+    private fun cancelPendingOrRevoke() {
+        try {
+            cancelPending()
+        } catch (failure: Throwable) {
+            // A postponed replacement must not retain stale derived presentation
+            // after cancellation/control flow interrupted its generation handoff.
+            val cleanup = runCatching { revokeForSource() }.exceptionOrNull()
+            throw if (cleanup == null) failure else combineNativePresentationFailures(failure, cleanup)
+        }
+    }
+
+    private fun reconcileCarriedPresentation(
+        canCarryDecoded: Boolean,
+        nextDerived: List<NativeDerivedProjection>,
+    ): Set<ProjectionKey> {
+        if (canCarryDecoded) return carryForwardStableDecoded(nextDerived)
+        clearOwnedPresentation()
+        clearErrorPresentation()
+        decoded.clear()
+        errorMessages.clear()
+        return emptySet()
+    }
+
+    private fun hasCarriedMermaid(carriedKeys: Set<ProjectionKey>): Boolean =
+        currentDerived.any { projection ->
+            projection.kind == NativeDerivedProjectionKind.MERMAID &&
+                ProjectionKey.of(projection) in carriedKeys
+        }
+
+    private fun scheduleMissingDerivedRenders(
+        plan: NativeProjectionPlan,
+        carriedKeys: Set<ProjectionKey>,
+        presentationWidth: Int?,
+    ) {
         val projectionsToRender = currentDerived.filter { ProjectionKey.of(it) !in carriedKeys }
         if (projectionsToRender.isEmpty()) {
             refreshActivity(plan)
             return
         }
-
         val selectedRuntime = runtimeForRequest() ?: run {
-                rendererFailures += projectionsToRender.size
-                return
-            }
+            rendererFailures += projectionsToRender.size
+            return
+        }
         val settings = runCatching(settingsProvider).getOrElse {
             rendererFailures += projectionsToRender.size
             return
         }
-
         projectionsToRender.forEach { projection ->
             // Reserve the exact derived source range while it is still expanded. This keeps exact
             // Markdown visible while rendering is pending, but prevents later platform Markdown

@@ -144,42 +144,38 @@ internal class NativeRawHtmlPresentationController(
     private fun onRenderResult(requestId: Long, result: NativeRawHtmlRenderResult) {
         val expected = pending.remove(requestId) ?: return
         if (disposed || editor.isDisposed) return
-        if (
-            !runCatching(richPresentationEnabled).getOrDefault(false) ||
-            expected.generation != generation ||
-            currentIdentity != expected.identity ||
-            !matchesDocument(expected.identity)
-        ) {
+        if (isStaleRenderResult(expected)) {
             staleResultsRejected += 1
             return
         }
-
         when (result) {
-            is NativeRawHtmlRenderResult.Blocked -> {
-                blockedPreviews += 1
-                return
-            }
-            is NativeRawHtmlRenderResult.Failure -> {
-                rendererFailures += 1
-                return
-            }
-            is NativeRawHtmlRenderResult.Success -> {
-                val image = result.image
-                if (
-                    image.width <= 0 || image.height <= 0 ||
-                    image.width > NativeSwingRawHtmlRenderer.MAX_WIDTH ||
-                    image.height > NativeSwingRawHtmlRenderer.MAX_HEIGHT ||
-                    image.width.toLong() * image.height.toLong() > NativeSwingRawHtmlRenderer.MAX_PIXELS
-                ) {
-                    rendererFailures += 1
-                    return
-                }
-                val key = ProjectionKey.of(expected.projection)
-                artifacts[key] = image
-                if (!isActive(expected.projection)) {
-                    installIfCurrent(expected.identity, expected.projection, image)
-                }
-            }
+            is NativeRawHtmlRenderResult.Blocked -> blockedPreviews += 1
+            is NativeRawHtmlRenderResult.Failure -> rendererFailures += 1
+            is NativeRawHtmlRenderResult.Success -> handleRenderedImage(expected, result.image)
+        }
+    }
+
+    private fun isStaleRenderResult(expected: PendingRequest): Boolean =
+        !runCatching(richPresentationEnabled).getOrDefault(false) ||
+            expected.generation != generation ||
+            currentIdentity != expected.identity ||
+            !matchesDocument(expected.identity)
+
+    private fun isValidArtifactBounds(image: BufferedImage): Boolean =
+        image.width > 0 && image.height > 0 &&
+            image.width <= NativeSwingRawHtmlRenderer.MAX_WIDTH &&
+            image.height <= NativeSwingRawHtmlRenderer.MAX_HEIGHT &&
+            image.width.toLong() * image.height.toLong() <= NativeSwingRawHtmlRenderer.MAX_PIXELS
+
+    private fun handleRenderedImage(expected: PendingRequest, image: BufferedImage) {
+        if (!isValidArtifactBounds(image)) {
+            rendererFailures += 1
+            return
+        }
+        val key = ProjectionKey.of(expected.projection)
+        artifacts[key] = image
+        if (!isActive(expected.projection)) {
+            installIfCurrent(expected.identity, expected.projection, image)
         }
     }
 

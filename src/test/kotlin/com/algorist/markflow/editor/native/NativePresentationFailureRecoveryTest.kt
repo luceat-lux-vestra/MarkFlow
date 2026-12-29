@@ -202,49 +202,23 @@ class NativePresentationFailureRecoveryTest : BasePlatformTestCase() {
     fun testNestedOffDuringAcquireCannotRestoreBeforePersistentOwnedCleanup() =
         verifyPersistentOwnedFoldFailure(nestedOffDuringAcquire = true)
 
-    private fun verifyPersistentOwnedFoldFailure(nestedOffDuringAcquire: Boolean) {
-        val source = """# Heading
-
-Text with **strong** and [^one].
-
-> Quoted source
-
-- ordinary list
-
-```kotlin
-plainCode()
-```
-
-    indentedCode()
-
-| a | b |
-| --- | --- |
-| 1 | 2 |
-
-[^one]: Definition.
-
-Foreign body line.
-
-Tail
-"""
-        myFixture.configureByText("owned-fold-recovery.md", source)
-        val editor = myFixture.editor as EditorEx
-        val model = editor.foldingModel as FoldingModelEx
-        val previousMode = ScreenReader.isActive()
-        val caret = source.indexOf("Tail") + 1
-        editor.caretModel.moveToOffset(caret)
-        editor.selectionModel.removeSelection()
-        val stamp = editor.document.modificationStamp
-        var owner: NativePresentationController? = null
+    private class PersistentFoldLeaseHarness(
+        val editor: EditorEx,
+        val model: FoldingModelEx,
+        val nestedOffDuringAcquire: Boolean,
+    ) {
         var injectNestedOff = false
         var nestedOffDelivered = false
         val foldingWrites = mutableListOf<Boolean>()
-        val lease = if (!nestedOffDuringAcquire) {
-            checkNotNull(OwnedScreenReaderFoldingLease.forOwnedEditor(editor))
-        } else {
+        val lease: OwnedScreenReaderFoldingLease = createLease()
+
+        private fun createLease(): OwnedScreenReaderFoldingLease {
+            if (!nestedOffDuringAcquire) {
+                return checkNotNull(OwnedScreenReaderFoldingLease.forOwnedEditor(editor))
+            }
             // The actual pinned editor model and maintained geometry operations.
             // Only the synchronous global OFF notification is deliberately injected.
-            OwnedScreenReaderFoldingLease(
+            return OwnedScreenReaderFoldingLease(
                 readEnabled = { model.isFoldingEnabled },
                 writeEnabled = { enabled ->
                     model.setFoldingEnabled(enabled)
@@ -280,6 +254,82 @@ Tail
                 },
             )
         }
+    }
+
+    private fun installForeignFold(model: FoldingModelEx, source: String): Triple<FoldRegion, Int, Int> {
+        val foreignStart = source.indexOf("Foreign body")
+        val foreignEnd = foreignStart + "Foreign body".length
+        var foreign: FoldRegion? = null
+        model.runBatchFoldingOperationDoNotCollapseCaret {
+            foreign = model.addFoldRegion(foreignStart, foreignEnd, "foreign witness")
+            checkNotNull(foreign).isExpanded = false
+        }
+        return Triple(checkNotNull(foreign), foreignStart, foreignEnd)
+    }
+
+    private fun assertPersistentCleanupIncomplete(
+        controller: NativePresentationController,
+        model: FoldingModelEx,
+        retained: List<FoldRegion>,
+        source: String,
+        stamp: Long,
+        caret: Int,
+        editor: EditorEx,
+    ) {
+        val incomplete = controller.evidenceSnapshot()
+        assertEquals("ordinary highlighters must retire despite fold failure", 0, incomplete.ownedHighlighters)
+        assertEquals(0, incomplete.headingInlays)
+        assertEquals(0, incomplete.blockQuoteInlays)
+        assertEquals(0, incomplete.fencedCodeInlays)
+        assertEquals(0, incomplete.indentedCodeInlays)
+        assertEquals(0, incomplete.listInlays)
+        assertEquals(0, incomplete.footnoteInlays)
+        assertEquals(0, incomplete.footnoteHighlighters)
+        assertEquals(0, controller.tableEvidenceSnapshot().ownedInlays)
+        val stillRetained = retained.filter { it.isValid }
+        assertTrue("persistent interruption must leave an actual owned reference to retry", stillRetained.isNotEmpty())
+        assertTrue(stillRetained.all { !model.isOffsetCollapsed(it.startOffset + 1) })
+        assertEquals(source, editor.document.text)
+        assertEquals(stamp, editor.document.modificationStamp)
+        assertEquals(caret, editor.caretModel.offset)
+    }
+
+    private fun verifyPersistentOwnedFoldFailure(nestedOffDuringAcquire: Boolean) {
+        val source = """# Heading
+
+Text with **strong** and [^one].
+
+> Quoted source
+
+- ordinary list
+
+```kotlin
+plainCode()
+```
+
+    indentedCode()
+
+| a | b |
+| --- | --- |
+| 1 | 2 |
+
+[^one]: Definition.
+
+Foreign body line.
+
+Tail
+"""
+        myFixture.configureByText("owned-fold-recovery.md", source)
+        val editor = myFixture.editor as EditorEx
+        val model = editor.foldingModel as FoldingModelEx
+        val previousMode = ScreenReader.isActive()
+        val caret = source.indexOf("Tail") + 1
+        editor.caretModel.moveToOffset(caret)
+        editor.selectionModel.removeSelection()
+        val stamp = editor.document.modificationStamp
+        var owner: NativePresentationController? = null
+        val harness = PersistentFoldLeaseHarness(editor, model, nestedOffDuringAcquire)
+        val lease = harness.lease
         val listenerLifetime = Disposer.newDisposable("persistent exact owned fold failure")
         Disposer.register(testRootDisposable, listenerLifetime)
         var listenerDisposed = false
@@ -287,13 +337,8 @@ Tail
         var ownedBefore: List<FoldRegion> = emptyList()
         try {
             ScreenReader.setActive(false)
-            val foreignStart = source.indexOf("Foreign body")
-            val foreignEnd = foreignStart + "Foreign body".length
-            model.runBatchFoldingOperationDoNotCollapseCaret {
-                foreign = model.addFoldRegion(foreignStart, foreignEnd, "foreign witness")
-                checkNotNull(foreign).isExpanded = false
-            }
-            val foreignRegion = checkNotNull(foreign)
+            val (foreignRegion, foreignStart, foreignEnd) = installForeignFold(model, source)
+            foreign = foreignRegion
             val prior = model.allFoldRegions.toList()
             var plans = 0
             val controller = NativePresentationController(
@@ -324,7 +369,7 @@ Tail
             var removalAttempts = 0
             model.addListener(object : FoldingListener {
                 override fun onFoldProcessingStart() {
-                    if (nestedOffDuringAcquire && !nestedOffDelivered) return
+                    if (nestedOffDuringAcquire && !harness.nestedOffDelivered) return
                     if (Thread.currentThread().stackTrace.none {
                             it.className == "com.intellij.openapi.editor.impl.FoldingModelImpl" &&
                                 it.methodName == "removeFoldRegion"
@@ -336,13 +381,13 @@ Tail
                     throw failure
                 }
             }, listenerLifetime)
-            injectNestedOff = nestedOffDuringAcquire
+            harness.injectNestedOff = nestedOffDuringAcquire
             val onFailure = runCatching { ScreenReader.setActive(true) }.exceptionOrNull()
             assertSame(checkNotNull(interrupted), onFailure)
             if (nestedOffDuringAcquire) {
-                assertTrue("the real geometry callback must deliver the nested OFF", nestedOffDelivered)
+                assertTrue("the real geometry callback must deliver the nested OFF", harness.nestedOffDelivered)
                 assertFalse(ScreenReader.isActive())
-                assertEquals("no enabled folding write before actual source cleanup", listOf(false), foldingWrites)
+                assertEquals("no enabled folding write before actual source cleanup", listOf(false), harness.foldingWrites)
             }
             assertTrue(removalAttempts > 0)
             val onAttempts = removalAttempts
@@ -372,30 +417,15 @@ Tail
             assertFalse(model.isFoldingEnabled)
             assertTrue(lease.sourceVisibilityRequired)
             assertEquals(1, plans)
-            if (nestedOffDuringAcquire) assertEquals(listOf(false), foldingWrites)
-            val incomplete = controller.evidenceSnapshot()
-            assertEquals("ordinary highlighters must retire despite fold failure", 0, incomplete.ownedHighlighters)
-            assertEquals(0, incomplete.headingInlays)
-            assertEquals(0, incomplete.blockQuoteInlays)
-            assertEquals(0, incomplete.fencedCodeInlays)
-            assertEquals(0, incomplete.indentedCodeInlays)
-            assertEquals(0, incomplete.listInlays)
-            assertEquals(0, incomplete.footnoteInlays)
-            assertEquals(0, incomplete.footnoteHighlighters)
-            assertEquals(0, controller.tableEvidenceSnapshot().ownedInlays)
-            val stillRetained = retained.filter { it.isValid }
-            assertTrue("persistent interruption must leave an actual owned reference to retry", stillRetained.isNotEmpty())
-            assertTrue(stillRetained.all { !model.isOffsetCollapsed(it.startOffset + 1) })
-            assertEquals(source, editor.document.text)
-            assertEquals(stamp, editor.document.modificationStamp)
-            assertEquals(caret, editor.caretModel.offset)
+            if (nestedOffDuringAcquire) assertEquals(listOf(false), harness.foldingWrites)
+            assertPersistentCleanupIncomplete(controller, model, retained, source, stamp, caret, editor)
 
             Disposer.dispose(listenerLifetime)
             listenerDisposed = true
             assertEquals(ProjectionApplyResult.APPLIED, controller.refreshDeferredAccessibility())
             assertTrue(model.isFoldingEnabled)
             assertFalse(lease.sourceVisibilityRequired)
-            if (nestedOffDuringAcquire) assertEquals(listOf(false, true), foldingWrites)
+            if (nestedOffDuringAcquire) assertEquals(listOf(false, true), harness.foldingWrites)
             assertTrue("fresh rich presentation must not reuse any interrupted old owner fold",
                 ownedBefore.none { it.isValid })
             assertEquals(2, plans)
