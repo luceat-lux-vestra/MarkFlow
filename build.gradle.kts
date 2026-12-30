@@ -383,6 +383,8 @@ changelog {
 tasks.named<Test>("test") {
     systemProperty("ide.browser.jcef.enabled", "false")
     systemProperty("ide.browser.jcef.testMode.enabled", "true")
+    inputs.file(layout.projectDirectory.file("src/integrationTest/resources/projects/markdown-smoke/VISUAL-TYPOGRAPHY.md"))
+        .withPathSensitivity(PathSensitivity.RELATIVE)
 }
 
 val isFastCi = providers.gradleProperty("fastCi").orNull == "true"
