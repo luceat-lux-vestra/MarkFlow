@@ -48,6 +48,8 @@ internal object NativeVisualAcceptanceE2EBridge {
     private const val PLATFORM_MARKDOWN_TABLE_INLAY_KEY_NAME = "MarkdownDisableTableInlaysKey"
     private const val PLATFORM_MARKDOWN_CODE_FENCE_BACKGROUND_KEY_NAME = "MARKDOWN_CODE_FENCE_BACKGROUND"
     private const val PLATFORM_MARKDOWN_BLOCK_QUOTE_KEY_NAME = "MARKDOWN_BLOCK_QUOTE"
+    private const val PLATFORM_MARKDOWN_CODE_SPAN_KEY_NAME = "MARKDOWN_CODE_SPAN"
+    private const val PLATFORM_MARKDOWN_EXPLICIT_LINK_KEY_NAME = "MARKDOWN_EXPLICIT_LINK"
     private var platformMarkdownTableInlayListenerInstalled = false
     private val platformMarkdownTableInlayKey: Key<Boolean> by lazy {
         Class.forName(
@@ -415,6 +417,7 @@ internal object NativeVisualAcceptanceE2EBridge {
         val derived = controller.derivedEvidenceSnapshot()
         val rawHtml = controller.rawHtmlEvidenceSnapshot()
         val linkSemantic = linkSemanticEvidence(editor, controller)
+        val platformTypography = platformTypographyHighlightingEvidence(editor, controller)
         val platformFenceBackground = platformFenceBackgroundEvidence(editor, controller)
         val platformQuoteBackground = platformQuoteBackgroundEvidence(editor, controller)
 
@@ -430,6 +433,11 @@ internal object NativeVisualAcceptanceE2EBridge {
             "linkExactRangeTargets=${linkSemantic.exactRangeTargets}",
             "linkMaintainedAttributes=${linkSemantic.maintainedAttributes}",
             "linkSemanticReady=${linkSemantic.ready}",
+            "platformCodeSpanModels=${platformTypography.inlineCodeModels}",
+            "platformCodeSpanCovered=${platformTypography.inlineCodeCovered}",
+            "platformExplicitLinkModels=${platformTypography.explicitLinkModels}",
+            "platformExplicitLinkCovered=${platformTypography.explicitLinkCovered}",
+            "platformTypographyHighlightingReady=${platformTypography.ready}",
             "blockquoteInlays=${ordinary.blockQuoteInlays}",
             "platformQuoteBackgroundModels=${platformQuoteBackground.models}",
             "platformQuoteBackgroundModelStartOffset=${platformQuoteBackground.modelStartOffset}",
@@ -537,6 +545,67 @@ internal object NativeVisualAcceptanceE2EBridge {
         )
     }
 
+    internal fun platformTypographyHighlightingEvidence(
+        editor: Editor,
+        controller: NativePresentationController,
+    ): VisualPlatformTypographyHighlightingEvidence {
+        val source = editor.document.immutableCharSequence.toString()
+        val plan = controller.currentPlan?.takeIf { it.identity.source == source }
+        val inlineCodes = plan?.projections
+            ?.filter { it.kind == NativeProjectionKind.INLINE_CODE }
+            .orEmpty()
+        val links = plan?.projections
+            ?.filter { it.kind == NativeProjectionKind.LINK }
+            .orEmpty()
+        val codeSpanRanges = mutableListOf<ProjectionRange>()
+        val explicitLinkRanges = mutableListOf<ProjectionRange>()
+        if (inlineCodes.isNotEmpty() || links.isNotEmpty()) {
+            // IDEA 263 MarkdownHighlightingAnnotator asynchronously paints MARKDOWN_CODE_SPAN
+            // (#080808 on #F4F7F9) and MARKDOWN_EXPLICIT_LINK (inherited bold weight under
+            // MarkFlow's layer+1 link overlay). Observe existing document markup only; never
+            // mutate source, markup, or presentation.
+            DocumentMarkupModel.forDocument(editor.document, editor.project, false)
+                ?.allHighlighters.orEmpty()
+                .forEach { highlighter ->
+                    if (!highlighter.isValid ||
+                        highlighter.layer != HighlighterLayer.ADDITIONAL_SYNTAX ||
+                        highlighter.targetArea != HighlighterTargetArea.EXACT_RANGE ||
+                        highlighter.startOffset < 0 ||
+                        highlighter.endOffset <= highlighter.startOffset ||
+                        highlighter.endOffset > source.length
+                    ) {
+                        return@forEach
+                    }
+                    val key = highlighter.textAttributesKey ?: return@forEach
+                    val expected = editor.colorsScheme.getAttributes(key) ?: return@forEach
+                    val actual = highlighter.getTextAttributes(editor.colorsScheme) ?: return@forEach
+                    when (key.externalName) {
+                        PLATFORM_MARKDOWN_CODE_SPAN_KEY_NAME -> {
+                            if (expected.backgroundColor != null &&
+                                expected.foregroundColor != null &&
+                                actual.backgroundColor == expected.backgroundColor &&
+                                actual.foregroundColor == expected.foregroundColor
+                            ) {
+                                codeSpanRanges += ProjectionRange(highlighter.startOffset, highlighter.endOffset)
+                            }
+                        }
+                        PLATFORM_MARKDOWN_EXPLICIT_LINK_KEY_NAME -> {
+                            if (actual.fontType == expected.fontType) {
+                                explicitLinkRanges += ProjectionRange(highlighter.startOffset, highlighter.endOffset)
+                            }
+                        }
+                    }
+                }
+        }
+        return visualPlatformTypographyHighlightingReadiness(
+            source = source,
+            inlineCodes = inlineCodes,
+            links = links,
+            codeSpanRanges = codeSpanRanges,
+            explicitLinkRanges = explicitLinkRanges,
+        )
+    }
+
     private fun platformQuoteBackgroundEvidence(
         editor: Editor,
         controller: NativePresentationController,
@@ -637,6 +706,71 @@ internal object NativeVisualAcceptanceE2EBridge {
     }
 
     private fun format(value: Double): String = String.format(Locale.ROOT, "%.3f", value)
+}
+
+/** Readiness for platform Markdown inline-code and explicit-link highlighting in typography. */
+internal data class VisualPlatformTypographyHighlightingEvidence(
+    val inlineCodeModels: Int,
+    val inlineCodeCovered: Int,
+    val explicitLinkModels: Int,
+    val explicitLinkCovered: Int,
+    val ready: Int,
+)
+
+internal fun inlineCodeVisibleContentRange(
+    projection: NativeProjection,
+    source: String,
+): ProjectionRange? {
+    if (projection.kind != NativeProjectionKind.INLINE_CODE) return null
+    if (!projection.sourceRange.isInside(source)) return null
+    if (projection.syntaxRanges.size != 2) return null
+    val open = projection.syntaxRanges[0]
+    val close = projection.syntaxRanges[1]
+    if (open.startOffset != projection.sourceRange.startOffset) return null
+    if (close.endOffset != projection.sourceRange.endOffset) return null
+    if (open.endOffset >= close.startOffset) return null
+    return ProjectionRange(open.endOffset, close.startOffset)
+}
+
+private fun isContiguouslyCoveredWithin(
+    target: ProjectionRange,
+    ranges: List<ProjectionRange>,
+): Boolean {
+    val contained = ranges
+        .filter { it.startOffset >= target.startOffset && it.endOffset <= target.endOffset }
+        .sortedWith(compareBy<ProjectionRange> { it.startOffset }.thenBy { it.endOffset })
+    var cursor = target.startOffset
+    for (range in contained) {
+        if (range.startOffset > cursor) return false
+        cursor = maxOf(cursor, range.endOffset)
+    }
+    return cursor == target.endOffset
+}
+
+internal fun visualPlatformTypographyHighlightingReadiness(
+    source: String,
+    inlineCodes: List<NativeProjection>,
+    links: List<NativeProjection>,
+    codeSpanRanges: List<ProjectionRange>,
+    explicitLinkRanges: List<ProjectionRange>,
+): VisualPlatformTypographyHighlightingEvidence {
+    val inlineCodeContentRanges = inlineCodes.mapNotNull { inlineCodeVisibleContentRange(it, source) }
+    val linkContentRanges = links.mapNotNull { it.contentRanges.singleOrNull()?.takeIf { r -> r.isInside(source) } }
+    val inlineCodeCovered = inlineCodeContentRanges.count { isContiguouslyCoveredWithin(it, codeSpanRanges) }
+    val explicitLinkCovered = linkContentRanges.count { isContiguouslyCoveredWithin(it, explicitLinkRanges) }
+    val ready = inlineCodes.isNotEmpty() &&
+        inlineCodeContentRanges.size == inlineCodes.size &&
+        inlineCodeCovered == inlineCodes.size &&
+        links.isNotEmpty() &&
+        linkContentRanges.size == links.size &&
+        explicitLinkCovered == links.size
+    return VisualPlatformTypographyHighlightingEvidence(
+        inlineCodeModels = inlineCodes.size,
+        inlineCodeCovered = inlineCodeCovered,
+        explicitLinkModels = links.size,
+        explicitLinkCovered = explicitLinkCovered,
+        ready = if (ready) 1 else 0,
+    )
 }
 
 /** Readiness for the single-line blockquote in the structure visual fixture. */

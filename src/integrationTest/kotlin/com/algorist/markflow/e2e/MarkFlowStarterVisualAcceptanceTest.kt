@@ -514,7 +514,16 @@ class MarkFlowStarterVisualAcceptanceTest {
                     evidence.getValue("linkDeterministicLayers") == 1 &&
                     evidence.getValue("linkExactRangeTargets") == 1 &&
                     evidence.getValue("linkMaintainedAttributes") == 1 &&
-                    evidence.getValue("linkSemanticReady") == 1
+                    evidence.getValue("linkSemanticReady") == 1 &&
+                    // IDEA 263 MarkdownHighlightingAnnotator asynchronously supplies
+                    // MARKDOWN_CODE_SPAN (#080808 on #F4F7F9) and MARKDOWN_EXPLICIT_LINK
+                    // (inherited bold weight under MarkFlow's layer+1 link overlay); wait
+                    // for both before capturing typography so capture cannot race daemon startup.
+                    evidence.getValue("platformCodeSpanModels") == 1 &&
+                    evidence.getValue("platformCodeSpanCovered") == 1 &&
+                    evidence.getValue("platformExplicitLinkModels") == 1 &&
+                    evidence.getValue("platformExplicitLinkCovered") == 1 &&
+                    evidence.getValue("platformTypographyHighlightingReady") == 1
             },
             VisualCase("structure", "VISUAL-STRUCTURE.md") { evidence ->
                 evidence.getValue("blockquoteInlays") >= 1 &&
