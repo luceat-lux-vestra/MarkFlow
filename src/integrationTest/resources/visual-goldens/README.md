@@ -130,3 +130,27 @@ Fresh applicable exact-HEAD CI is mandatory on the consolidated candidate.
 Only the versioned structure raster is replaced. Other goldens, comparator,
 tolerance, environment authority and source/runtime assertions are unchanged.
 This is not release approval.
+
+## #757 Mermaid 13.0.0 default theme candidate
+
+Reviewed exact visual artifact `18154334444`, Build `52544553796`,
+visual job `162572240394`, capture source `da748adc5104e84464e999ac0b091b9ffde24624`.
+
+- ZIP/archive SHA-256: `bb422a458bc09eaa175cb35f512cf4dbd2d20d53cb8c59e91fe330728fb49944`
+- Plugin SHA-256: `8d10b5534bdb6d3220fa1ae35d03d8a00340483404b9429048299e7ac8f7bfdb`
+- SVG SHA-256: `0cf1e80b04bc6d6dcf8b8e9a946aa84c2940c1b8c5e2c0da26d0fdbcfa207475`
+- IDEA IU-263.7307.200; 1200x760, Islands Light, Inter 13, scale 1.0
+- Ubuntu 26 ARM64, ubuntu26-arm64/20261213.214.1
+- Liberation Sans SHA-256: `075e71be4c58beda172ecb574a799308f04c3d054c6a5b7434954d3b0f1b28d8`
+- Fontconfig 2.17.1, FreeType 2.14.2+dfsg-1ubuntu0.2; native EGL confirmed.
+
+Differing-pixel counts using the unchanged comparator: code 0, structure 46,
+resources 96, typography 36, derived 36871; limit 183 per case.
+
+The owner selected Option 2 for #757: adopt Mermaid 13.0.0's default theme
+styling (`redux` style: 2px borders, 4px drop shadows, thicker arrowheads)
+while removing the deprecated `look` configuration key and keeping
+`layout: dagre` explicit. Only the versioned 2026.3 `derived.svg` raster is
+replaced. All other goldens, comparator, tolerance, environment authority,
+and source/runtime assertions remain unchanged. Fresh exact-HEAD
+`run-full-e2e` CI is mandatory. This is not release approval.

@@ -229,8 +229,8 @@ def _validate_pixel_budgets(by_id: dict[str, dict[str, str]]) -> None:
         width, height = int(match.group(1)), int(match.group(2))
         if not (1 <= width <= 4096 and 1 <= height <= 4096 and PIXEL_MIN <= width * height <= PIXEL_MAX):
             raise EvidenceError(f"{case_id} outside near-cap raster interval: {presentation}")
-        if case_id == "mermaid-raster-pixel-budget" and (width, height) != (2896, 2896):
-            raise EvidenceError(f"{case_id} did not round square inward: {presentation}")
+        if case_id == "mermaid-raster-pixel-budget" and (width, height) != (2896, 2895):
+            raise EvidenceError(f"{case_id} did not round 4097x4096 inward to 2896x2895: {presentation}")
 
 
 def _collect_sandbox_logs(root: Path, *, allow_missing: bool) -> list[Path]:
@@ -963,7 +963,7 @@ def _synthetic_report(spec: ReportSpec, ide_build: str = "IU-263.7307.200") -> d
             if bcid == cid:
                 parts.append(f"{bk}={min(100, budget)}")
         if cid == "mermaid-raster-pixel-budget":
-            parts.append("presentation=image/png:2896x2896")
+            parts.append("presentation=image/png:2896x2895")
         elif cid == "katex-raster-pixel-budget":
             parts.append("presentation=image/png:2894x2898")
         elif cid == "repeated-create-dispose":
@@ -1030,7 +1030,7 @@ def self_test() -> None:
         ("over-budget", "derived-renderer", lambda d: _case_by_id(d, "runtime-create-latency").update({"detail": "elapsedMs=15001"})),
         ("neg-elapsed", "derived-renderer", lambda d: _case_by_id(d, "runtime-create-latency").update({"detail": "elapsedMs=-1"})),
         ("dup-elapsed", "derived-renderer", lambda d: _case_by_id(d, "runtime-create-latency").update({"detail": "elapsedMs=10 elapsedMs=99999"})),
-        ("bad-pixel-mermaid", "derived-renderer", lambda d: _case_by_id(d, "mermaid-raster-pixel-budget").update({"detail": "presentation=image/png:2894x2898 elapsedMs=10"})),
+        ("bad-pixel-mermaid", "derived-renderer", lambda d: _case_by_id(d, "mermaid-raster-pixel-budget").update({"detail": "presentation=image/png:2896x2896 elapsedMs=10"})),
         ("lifecycle-contradicts-counter", "derived-renderer", lambda d: _case_by_id(d, "repeated-create-dispose").update({"detail": "cycles=3 baseline=0 final=2 elapsedMs=10 resourceOwners=0 serverRunning=false extractedRoot=false tempRoot=false"})),
     ]
     for label, probe, mutate in negatives:

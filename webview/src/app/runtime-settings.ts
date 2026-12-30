@@ -100,7 +100,6 @@ export const createMermaidPreviewConfig = (
     return {
         startOnLoad: false,
         layout: "dagre" as const,
-        look: "classic" as const,
         theme,
         themeVariables,
         securityLevel: "strict" as const,

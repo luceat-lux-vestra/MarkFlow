@@ -58,7 +58,7 @@ The renderer migration completed by extracting one editor-independent service, a
 
 The resulting invariants are:
 
-- The Mermaid and KaTeX versions pinned in `webview/package.json` are the retained production renderer engines unless a separate accepted renderer decision replaces them; Mermaid 12 must keep the approved classic look and Dagre layout explicit rather than inheriting upstream defaults;
+- The Mermaid and KaTeX versions pinned in `webview/package.json` are the retained production renderer engines unless a separate accepted renderer decision replaces them; Mermaid 13 keeps `layout: dagre` explicit and adopts the approved Mermaid 13 default theme styling (the upstream `look` option was removed);
 - there is one production renderer engine per capability and no browser-editor adapter/session authority;
 - TypeScript/Vite/Node are renderer-only build/runtime dependencies;
 - JCEF is an optional isolated renderer backend and never gates typing, save, undo/redo, settings, or exact-source fallback;

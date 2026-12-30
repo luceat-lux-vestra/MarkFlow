@@ -115,7 +115,7 @@ const captureForNativePresentation = async (
     throw new Error("unsupported native presentation artifact");
 };
 
-// Mermaid 12.4.1 emits each Gantt time axis as a direct grid group with tick
+// Mermaid 13.0.0 emits each Gantt time axis as a direct grid group with tick
 // text and lines. Keep the raw engine artifact, grid and task geometry intact:
 // suppress only horizontally colliding date text in the native raster copy.
 const ganttDateAxes = (svg: Element): SVGTextElement[][] =>

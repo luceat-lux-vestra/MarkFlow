@@ -1165,7 +1165,7 @@ internal data class NativeMermaidSurfacePalette(
 /**
  * Resolve the host-painted Mermaid diagram surface palette for #555.
  *
- * Mermaid 12 emits a transparent `<svg>` root and `captureSvg()` preserves alpha when rasterizing
+ * Mermaid 13 emits a transparent `<svg>` root and `captureSvg()` preserves alpha when rasterizing
  * to PNG. Painting the diagram surface in the native host inlay keeps corners/borders crisp across
  * DPI and zoom levels while guaranteeing contrast for `LIGHT`, `DARK`, and `IDE_SYNC` modes.
  *
