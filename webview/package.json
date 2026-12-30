@@ -18,7 +18,7 @@
   },
   "dependencies": {
     "@mermaid-js/layout-elk": "13.0.0",
-    "katex": "^0.19.1",
+    "katex": "^0.19.4",
     "mermaid": "13.0.0"
   },
   "overrides": {
