@@ -12,6 +12,9 @@ import com.intellij.openapi.editor.event.DocumentEvent
 import com.intellij.openapi.editor.event.DocumentListener
 import com.intellij.openapi.editor.event.SelectionEvent
 import com.intellij.openapi.editor.event.SelectionListener
+import com.intellij.openapi.editor.event.VisibleAreaEvent
+import com.intellij.openapi.editor.event.VisibleAreaListener
+import com.intellij.openapi.editor.ex.EditorEx
 import com.intellij.openapi.editor.markup.TextAttributes
 import com.intellij.util.ui.accessibility.ScreenReader
 import java.awt.Graphics
@@ -19,6 +22,7 @@ import java.awt.Graphics2D
 import java.awt.Rectangle
 import java.awt.RenderingHints
 import java.awt.image.BufferedImage
+import java.beans.PropertyChangeListener
 import java.util.LinkedHashMap
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
@@ -62,6 +66,29 @@ internal class NativeRawHtmlPresentationController(
     private var rendererFailures = 0L
     private var staleResultsRejected = 0L
     private var accessibilityFallbacks = 0L
+    private var lastVisibleAreaWidth = editor.scrollingModel.visibleArea.width
+
+    private val visibleAreaListener = object : VisibleAreaListener {
+        override fun visibleAreaChanged(event: VisibleAreaEvent) {
+            if (disposed || editor.isDisposed) return
+            val width = event.newRectangle.width
+            if (width == lastVisibleAreaWidth) return
+            lastVisibleAreaWidth = width
+            updateOwnedPresentationGeometry()
+        }
+    }
+
+    private val fontListener = PropertyChangeListener {
+        if (disposed || editor.isDisposed) return@PropertyChangeListener
+        ApplicationManager.getApplication().invokeLater { updateOwnedPresentationGeometry() }
+    }
+
+    private val editorFontListener = PropertyChangeListener { event ->
+        if (event.propertyName != EditorEx.PROP_FONT_SIZE_2D || disposed || editor.isDisposed) {
+            return@PropertyChangeListener
+        }
+        ApplicationManager.getApplication().invokeLater { updateOwnedPresentationGeometry() }
+    }
 
     private val documentListener = object : DocumentListener {
         override fun documentChanged(event: DocumentEvent) {
@@ -84,6 +111,16 @@ internal class NativeRawHtmlPresentationController(
         editor.document.addDocumentListener(documentListener, this)
         editor.caretModel.addCaretListener(caretListener, this)
         editor.selectionModel.addSelectionListener(selectionListener, this)
+        editor.scrollingModel.addVisibleAreaListener(visibleAreaListener)
+        editor.contentComponent.addPropertyChangeListener("font", fontListener)
+        (editor as? EditorEx)?.addPropertyChangeListener(editorFontListener)
+    }
+
+    private fun updateOwnedPresentationGeometry() {
+        if (disposed || editor.isDisposed) return
+        owned.values.forEach { presentation ->
+            if (presentation.inlay.isValid) presentation.inlay.update()
+        }
     }
 
     fun revokeForSource() {
@@ -327,7 +364,12 @@ internal class NativeRawHtmlPresentationController(
         artifacts.clear()
         currentProjections = emptyList()
         currentIdentity = null
-        clearOwnedPresentation()
+        completeNativePresentationDisposal(
+            { editor.scrollingModel.removeVisibleAreaListener(visibleAreaListener) },
+            { editor.contentComponent.removePropertyChangeListener("font", fontListener) },
+            { (editor as? EditorEx)?.removePropertyChangeListener(editorFontListener) },
+            { clearOwnedPresentation() },
+        )
     }
 
     private fun onEdt(action: () -> Unit) {
@@ -371,6 +413,8 @@ private class NativeRawHtmlRasterInlayRenderer(
     private val block: Boolean,
     private val image: BufferedImage,
 ) : EditorCustomElementRenderer {
+    private val layoutPolicy = editorSchemeLayoutPolicy(editor)
+
     override fun calcWidthInPixels(inlay: Inlay<*>): Int = dimensions().first
 
     override fun calcHeightInPixels(inlay: Inlay<*>): Int = dimensions().second
@@ -396,7 +440,7 @@ private class NativeRawHtmlRasterInlayRenderer(
     }
 
     private fun dimensions(): Pair<Int, Int> {
-        val viewportWidth = max(1, editor.scrollingModel.visibleArea.width - 24)
+        val viewportWidth = layoutPolicy.blockContentWidth { image.width }
         val maxHeight = if (block) 1024 else max(1, editor.lineHeight)
         val widthScale = if (block) min(1.0, viewportWidth.toDouble() / image.width.toDouble()) else 1.0
         val heightScale = min(1.0, maxHeight.toDouble() / image.height.toDouble())

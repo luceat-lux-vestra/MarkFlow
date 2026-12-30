@@ -1048,8 +1048,8 @@ class NativeDerivedPresentationControllerTest : BasePlatformTestCase() {
         editor.caretModel.moveToOffset(2)
         val viewport = editor.scrollingModel.visibleArea.width
         assertEquals("test must exercise a measured production viewport", 900, viewport)
-        val chromeInset = mermaidChromeInset(mermaidLayoutPolicy(editor))
-        val expectedWidth = viewport - 24 - 2 * chromeInset
+        val policy = mermaidLayoutPolicy(editor)
+        val expectedWidth = viewport - 2 * policy.blockViewportInset() - 2 * mermaidChromeInset(policy)
         val runtime = DeferredRuntime()
         val controller = NativeDerivedPresentationController(
             editor = editor,
@@ -1074,7 +1074,8 @@ class NativeDerivedPresentationControllerTest : BasePlatformTestCase() {
             zoomableEditor.setFontSize(originalFontSize + 12f)
             assertEquals("font-only change must preserve the measured viewport", viewport,
                 editor.scrollingModel.visibleArea.width)
-            val resizedWidth = viewport - 24 - 2 * mermaidChromeInset(mermaidLayoutPolicy(editor))
+            val resizedPolicy = mermaidLayoutPolicy(editor)
+            val resizedWidth = viewport - 2 * resizedPolicy.blockViewportInset() - 2 * mermaidChromeInset(resizedPolicy)
             assertTrue("fixture must change the card content width", resizedWidth < expectedWidth)
 
             UIUtil.dispatchAllInvocationEvents()
@@ -1631,18 +1632,19 @@ class NativeDerivedPresentationControllerTest : BasePlatformTestCase() {
     }
 
     fun testMermaidInlayLayoutReservesCardChromeAndMatchesPresentationWidth() {
+        val viewportInset = 12
         val chromeInset = 18
         val visibleAreaWidth = 900
-        val requestedWidth = mermaidPresentationAvailableWidth(visibleAreaWidth, chromeInset)
-        // 900 - 24 (viewport inset) - 36 (chrome * 2) = 840
+        val requestedWidth = mermaidPresentationAvailableWidth(visibleAreaWidth, viewportInset, chromeInset)
+        // 900 - 24 (viewport inset * 2) - 36 (chrome * 2) = 840
         assertEquals(840, requestedWidth)
-        assertNull(mermaidPresentationAvailableWidth(0, chromeInset))
+        assertNull(mermaidPresentationAvailableWidth(0, viewportInset, chromeInset))
 
         val layout = calculateNativeDerivedInlayLayout(
             kind = NativeDerivedProjectionKind.MERMAID,
             imageWidth = 1000,
             imageHeight = 400,
-            availableWidth = visibleAreaWidth - 24,
+            availableWidth = visibleAreaWidth - viewportInset * 2,
             lineHeight = 20,
             compactInset = 6,
             mermaidChromeInset = chromeInset,
@@ -1654,6 +1656,89 @@ class NativeDerivedPresentationControllerTest : BasePlatformTestCase() {
         assertEquals(layout.drawHeight + chromeInset * 2, layout.inlayHeight)
         assertEquals(chromeInset, layout.drawXOffset)
         assertEquals(chromeInset, layout.drawYOffset)
+    }
+
+    fun testDetachedMermaidRasterUsesIntrinsicWidthWithoutViewportCollapse() {
+        myFixture.configureByText("detached-mermaid.md", "```mermaid\ngraph TD\n  A --> B\n```\n")
+        val editor = myFixture.editor
+        editor.contentComponent.setSize(0, 0)
+        assertEquals(0, editor.scrollingModel.visibleArea.width)
+        assertEquals(0, editor.contentComponent.width)
+        val projection = NativeDerivedProjectionPlanner.plan(plan(1L))
+            .single { it.kind == NativeDerivedProjectionKind.MERMAID }
+        val diagram = BufferedImage(320, 120, BufferedImage.TYPE_INT_ARGB)
+        val chromeInset = mermaidChromeInset(mermaidLayoutPolicy(editor))
+        val renderer = NativeRasterInlayRenderer(
+            editor = editor,
+            projection = projection,
+            image = diagram,
+            settingsProvider = { runtimeSettings() },
+        )
+        val inlay = editor.inlayModel.addBlockElement(
+            projection.sourceRange.endOffset,
+            true,
+            true,
+            0,
+            renderer,
+        )
+        try {
+            editor.contentComponent.setSize(0, 0)
+            assertEquals(diagram.width + chromeInset * 2, renderer.calcWidthInPixels(inlay!!))
+            assertEquals(diagram.height + chromeInset * 2, renderer.calcHeightInPixels(inlay))
+        } finally {
+            inlay?.dispose()
+        }
+    }
+
+    fun testDerivedErrorInlayUsesSharedChromeAndUpdatesOnFontChange() {
+        val source = representativeSource()
+        myFixture.configureByText("mermaid-error-chrome.md", source)
+        val editor = myFixture.editor as com.intellij.openapi.editor.impl.EditorImpl
+        editor.caretModel.moveToOffset(source.indexOf("Plain body") + 2)
+        val stamp = editor.document.modificationStamp
+        val originalFontSize = editor.colorsScheme.editorFontSize2D
+        val controller = NativeDerivedPresentationController(
+            editor = editor,
+            runtime = FailingRuntime(),
+            settingsProvider = { runtimeSettings(mermaidErrorDisplay = "INLINE_ERROR_BOX") },
+            richPresentationEnabled = { true },
+        )
+        Disposer.register(testRootDisposable, controller)
+        try {
+            fun activeErrorInlay() = editor.inlayModel.getBlockElementsInRange(0, editor.document.textLength)
+                .single { it.renderer.javaClass.name.endsWith(".NativeDerivedErrorInlayRenderer") }
+
+            editor.scrollPane.viewport.setSize(1200, 300)
+            controller.applyPlan(plan(configGeneration = 1L))
+            val initialInlay = activeErrorInlay()
+            val initialPolicy = editorSchemeLayoutPolicy(editor)
+            val initialChrome = initialPolicy.errorBannerChrome()
+            val expectedText = "Mermaid: Diagram syntax error"
+            val initialMetrics = editor.contentComponent.getFontMetrics(
+                editor.colorsScheme.getFont(com.intellij.openapi.editor.colors.EditorFontType.PLAIN),
+            )
+            val initialIntrinsic = initialChrome.intrinsicWidth(initialMetrics.stringWidth(expectedText))
+            assertEquals(initialIntrinsic, initialInlay.widthInPixels)
+            assertEquals(initialChrome.height, initialInlay.heightInPixels)
+
+            editor.scrollPane.viewport.setSize(120, 300)
+            UIUtil.dispatchAllInvocationEvents()
+            val narrowAvailable = initialPolicy.availableContentWidth(initialChrome.viewportInset) { initialIntrinsic }
+            assertTrue("narrow viewport fixture must bound error banner", narrowAvailable < initialIntrinsic)
+            assertEquals(narrowAvailable, activeErrorInlay().widthInPixels)
+
+            editor.scrollPane.viewport.setSize(1200, 300)
+            editor.setFontSize(originalFontSize + 10f)
+            UIUtil.dispatchAllInvocationEvents()
+            val enlargedChrome = editorSchemeLayoutPolicy(editor).errorBannerChrome()
+            assertTrue(enlargedChrome.height > initialChrome.height)
+            assertEquals(enlargedChrome.height, activeErrorInlay().heightInPixels)
+            assertEquals(source, editor.document.text)
+            assertEquals(stamp, editor.document.modificationStamp)
+        } finally {
+            editor.setFontSize(originalFontSize)
+            Disposer.dispose(controller)
+        }
     }
 
     fun testMermaidInlayPaintDrawsOpaqueCardAndPreservesCallerGraphicsHints() {

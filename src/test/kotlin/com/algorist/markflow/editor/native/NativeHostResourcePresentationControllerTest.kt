@@ -354,6 +354,69 @@ class NativeHostResourcePresentationControllerTest : BasePlatformTestCase() {
         assertEquals(102 to 1024, calculateNativeLocalImageDimensions(1000, 10_000, 2000))
     }
 
+    fun testLocalImageInlayUsesSharedViewportInsetReflowsAndCleansUpListeners() {
+        val source = "before\n\n![alt](wide.png)\n\nafter\n"
+        myFixture.configureByText("wide-local-image.md", source)
+        val editor = myFixture.editor as com.intellij.openapi.editor.impl.EditorImpl
+        editor.caretModel.moveToOffset(0)
+        val stamp = editor.document.modificationStamp
+        val originalFontSize = editor.colorsScheme.editorFontSize2D
+        val image = BufferedImage(600, 200, BufferedImage.TYPE_INT_ARGB)
+        val host = NativeHostResourcePresentationController(
+            editor = editor,
+            documentPathProvider = { Path.of("test.md") },
+            imageResolver = { _, _ ->
+                NativeLocalImageResult.Success(NativeLocalImageArtifact(image, "image/png"))
+            },
+            richPresentationEnabled = { true },
+        )
+        try {
+            val plan = NativeMarkdownProjectionPlanner.plan(ProjectionSnapshot.capture(editor.document, 1L))
+            host.applyPlan(plan)
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (host.evidenceSnapshot().ownedImageInlays == 0 && System.nanoTime() < deadline) {
+                UIUtil.dispatchAllInvocationEvents()
+                Thread.sleep(10)
+            }
+            val inlay = editor.inlayModel.getBlockElementsInRange(0, editor.document.textLength)
+                .single { it.renderer.javaClass.name.endsWith(".NativeLocalImageInlayRenderer") }
+            val policy = editorSchemeLayoutPolicy(editor)
+            editor.contentComponent.setSize(0, 0)
+            assertEquals(
+                "unmeasured detached editor must keep intrinsic image width",
+                600,
+                inlay.renderer.calcWidthInPixels(inlay),
+            )
+            assertEquals(200, inlay.renderer.calcHeightInPixels(inlay))
+
+            // Prime ScrollingModelImpl.viewportPositioned so subsequent resizes notify VisibleAreaListener.
+            editor.scrollPane.viewport.setSize(800, 300)
+            editor.scrollPane.viewport.setSize(400, 300)
+            UIUtil.dispatchAllInvocationEvents()
+            val expectedNarrow = policy.blockContentWidth { image.width }
+            assertEquals(expectedNarrow, inlay.widthInPixels)
+
+            editor.setFontSize(originalFontSize + 10f)
+            UIUtil.dispatchAllInvocationEvents()
+            val expectedAfterFont = editorSchemeLayoutPolicy(editor).blockContentWidth { image.width }
+            assertTrue("larger editor font must widen the shared gutter inset", expectedAfterFont < expectedNarrow)
+            assertEquals(expectedAfterFont, inlay.widthInPixels)
+
+            assertEquals(source, editor.document.text)
+            assertEquals(stamp, editor.document.modificationStamp)
+            Disposer.dispose(host)
+            assertFalse(inlay.isValid)
+            // Post-dispose viewport/font events must remain inert.
+            editor.scrollPane.viewport.setSize(250, 300)
+            editor.setFontSize(originalFontSize)
+            UIUtil.dispatchAllInvocationEvents()
+            assertEquals(0, host.evidenceSnapshot().ownedImageInlays)
+        } finally {
+            editor.setFontSize(originalFontSize)
+            retireNativePresentationTree(host)
+        }
+    }
+
     fun testWrappedHttpAutolinkUsesExplicitHostNavigationWhileUnsupportedLinkLikeSyntaxStaysInert() {
         val source = """<https://example.com/docs>
 <user@example.com>

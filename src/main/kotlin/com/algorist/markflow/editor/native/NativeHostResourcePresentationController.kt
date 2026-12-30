@@ -13,6 +13,9 @@ import com.intellij.openapi.editor.FoldRegion
 import com.intellij.openapi.editor.Inlay
 import com.intellij.openapi.editor.event.EditorMouseEvent
 import com.intellij.openapi.editor.event.EditorMouseListener
+import com.intellij.openapi.editor.event.VisibleAreaEvent
+import com.intellij.openapi.editor.event.VisibleAreaListener
+import com.intellij.openapi.editor.ex.EditorEx
 import com.intellij.openapi.editor.markup.TextAttributes
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.util.ui.accessibility.ScreenReader
@@ -22,6 +25,7 @@ import java.awt.Rectangle
 import java.awt.RenderingHints
 import java.awt.event.MouseEvent
 import java.awt.image.BufferedImage
+import java.beans.PropertyChangeListener
 import java.net.URI
 import java.nio.file.Path
 import java.util.LinkedHashMap
@@ -77,6 +81,29 @@ internal class NativeHostResourcePresentationController(
     private var accessibilityFallbacks = 0L
     private var navigationAccepted = 0L
     private var navigationRejected = 0L
+    private var lastVisibleAreaWidth = editor.scrollingModel.visibleArea.width
+
+    private val visibleAreaListener = object : VisibleAreaListener {
+        override fun visibleAreaChanged(event: VisibleAreaEvent) {
+            if (disposed || editor.isDisposed) return
+            val width = event.newRectangle.width
+            if (width == lastVisibleAreaWidth) return
+            lastVisibleAreaWidth = width
+            updateOwnedImageGeometry()
+        }
+    }
+
+    private val fontListener = PropertyChangeListener {
+        if (disposed || editor.isDisposed) return@PropertyChangeListener
+        ApplicationManager.getApplication().invokeLater { updateOwnedImageGeometry() }
+    }
+
+    private val editorFontListener = PropertyChangeListener { event ->
+        if (event.propertyName != EditorEx.PROP_FONT_SIZE_2D || disposed || editor.isDisposed) {
+            return@PropertyChangeListener
+        }
+        ApplicationManager.getApplication().invokeLater { updateOwnedImageGeometry() }
+    }
 
     private val mouseListener = object : EditorMouseListener {
         override fun mouseClicked(event: EditorMouseEvent) {
@@ -87,6 +114,16 @@ internal class NativeHostResourcePresentationController(
     init {
         ApplicationManager.getApplication().assertIsDispatchThread()
         editor.addEditorMouseListener(mouseListener)
+        editor.scrollingModel.addVisibleAreaListener(visibleAreaListener)
+        editor.contentComponent.addPropertyChangeListener("font", fontListener)
+        (editor as? EditorEx)?.addPropertyChangeListener(editorFontListener)
+    }
+
+    private fun updateOwnedImageGeometry() {
+        if (disposed || editor.isDisposed) return
+        ownedImages.values.forEach { presentation ->
+            if (presentation.inlay.isValid) presentation.inlay.update()
+        }
     }
 
     internal fun invalidateNavigation() {
@@ -391,6 +428,9 @@ internal class NativeHostResourcePresentationController(
         navigationSnapshot = null
         completeNativePresentationDisposal(
             { editor.removeEditorMouseListener(mouseListener) },
+            { editor.scrollingModel.removeVisibleAreaListener(visibleAreaListener) },
+            { editor.contentComponent.removePropertyChangeListener("font", fontListener) },
+            { (editor as? EditorEx)?.removePropertyChangeListener(editorFontListener) },
             { clearOwnedImages() },
         )
     }
@@ -445,6 +485,8 @@ private class NativeLocalImageInlayRenderer(
     private val editor: Editor,
     private val image: BufferedImage,
 ) : EditorCustomElementRenderer {
+    private val layoutPolicy = editorSchemeLayoutPolicy(editor)
+
     override fun calcWidthInPixels(inlay: Inlay<*>): Int = dimensions().first
 
     override fun calcHeightInPixels(inlay: Inlay<*>): Int = dimensions().second
@@ -470,7 +512,7 @@ private class NativeLocalImageInlayRenderer(
     private fun dimensions(): Pair<Int, Int> = calculateNativeLocalImageDimensions(
         imageWidth = image.width,
         imageHeight = image.height,
-        viewportWidth = max(1, editor.scrollingModel.visibleArea.width - 24),
+        viewportWidth = layoutPolicy.blockContentWidth { image.width },
     )
 }
 
