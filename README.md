@@ -41,7 +41,7 @@ The current architecture has these non-negotiable properties:
 - optional renderer/JCEF failure cannot make source editing unavailable;
 - local resources and external navigation are host-owned capabilities.
 
-ADR 0002 preserves renderer continuity across the native-editor migration. The retained production renderer versions are pinned in `webview/package.json`, reused behind one derived-renderer service and consumed by native inlays. Mermaid 12 keeps MarkFlow's established presentation contract explicit with classic look and Dagre layout rather than inheriting the new upstream defaults.
+ADR 0002 preserves renderer continuity across the native-editor migration. The retained production renderer versions are pinned in `webview/package.json`, reused behind one derived-renderer service and consumed by native inlays. Mermaid 13 adopts the approved default theme styling (with the removed upstream `look` option dropped) while keeping `layout: dagre` explicit.
 
 JCEF/TypeScript/Vite/Node may remain only for actual isolated renderer consumers after editor migration. They do not become editor authority again.
 

@@ -249,10 +249,12 @@ internal object DerivedRendererProbe {
                 verify = { result ->
                     check(result.status == "success" && result.mediaType == "image/svg+xml")
                     val svg = requireNotNull(result.content)
-                    check(Regex("""\bviewBox=["']0\s+0\s+4096\s+4096["']""").containsMatchIn(svg)) {
-                        "Mermaid boundary fixture did not produce its intended square viewBox"
+                    // Mermaid 13.0.0 xychart-beta emits viewBox="0 0 4097 4096" for
+                    // configured width: 4096, height: 4096, independent of fonts and viewport size.
+                    check(Regex("""\bviewBox=["']0\s+0\s+4097\s+4096["']""").containsMatchIn(svg)) {
+                        "Mermaid boundary fixture did not produce its intended 4097x4096 viewBox"
                     }
-                    checkRasterBudgetArtifact(result, exactSquare = true)
+                    checkRasterBudgetArtifact(result, expectedExactDimensions = 2896 to 2895)
                 },
                 next = ::runMermaidMathLiteralFallback,
             )
@@ -287,8 +289,14 @@ internal object DerivedRendererProbe {
                     check(!content.contains("class=\"katex")) {
                         "Mermaid math-literal output unexpectedly activated KaTeX HTML markup"
                     }
-                    check(content.contains("data-look=\"classic\"")) {
-                        "Mermaid math-literal output did not preserve classic look"
+                    check(!content.contains("data-look=")) {
+                        "Mermaid 13 math-literal output unexpectedly emitted removed data-look attribute"
+                    }
+                    check(content.contains("aria-roledescription=\"flowchart\"")) {
+                        "Mermaid 13 math-literal output did not report flowchart role"
+                    }
+                    check(content.contains("data-mermaid-version=\"13.0.0\"")) {
+                        "Mermaid 13 math-literal output did not report expected Mermaid 13.0.0 version"
                     }
                     checkPresentationArtifact(result)
                     persistMermaidMathLiteralFallbackArtifacts(result)
@@ -373,7 +381,7 @@ internal object DerivedRendererProbe {
                         html.contains("border-top-width:256em")) {
                         "KaTeX boundary fixture did not produce the intended valid rule"
                     }
-                    checkRasterBudgetArtifact(result, exactSquare = false)
+                    checkRasterBudgetArtifact(result, expectedExactDimensions = null)
                 },
                 next = ::runKatexFailure,
             )
@@ -505,7 +513,10 @@ internal object DerivedRendererProbe {
             }
         }
 
-        private fun checkRasterBudgetArtifact(result: DerivedRendererRuntimeResult, exactSquare: Boolean) {
+        private fun checkRasterBudgetArtifact(
+            result: DerivedRendererRuntimeResult,
+            expectedExactDimensions: Pair<Int, Int>? = null,
+        ) {
             checkPresentationArtifact(result)
             val artifact = requireNotNull(result.presentationArtifact)
             val width = artifact.width
@@ -516,8 +527,11 @@ internal object DerivedRendererProbe {
             check(width in 1..4096 && height in 1..4096 && area in (8388608L - 8192L)..8388608L) {
                 "renderer boundary artifact did not fit near the integer pixel cap: ${width}x$height"
             }
-            if (exactSquare) {
-                check(width == 2896 && height == 2896) { "square capture did not round inward" }
+            if (expectedExactDimensions != null) {
+                val (expectedWidth, expectedHeight) = expectedExactDimensions
+                check(width == expectedWidth && height == expectedHeight) {
+                    "boundary capture did not round inward to ${expectedWidth}x$expectedHeight: ${width}x$height"
+                }
             }
             val bytes = Base64.getDecoder().decode(artifact.contentBase64)
             // PNG IHDR independently states the actual integer raster size;

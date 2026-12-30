@@ -5,6 +5,7 @@
 <output id="markflow-mermaid-test-output" data-status="pending">PENDING</output>
 <script type="module">
   import mermaid from "mermaid";
+  import elkLayouts from "@mermaid-js/layout-elk";
   import {verifyGanttNativeCapture} from "./gantt-native-capture-acceptance.ts";
   const output = document.getElementById("markflow-mermaid-test-output");
   try {
@@ -15,6 +16,7 @@
     if (!versionResponse.ok) throw new Error("Version endpoint failed: " + versionResponse.status);
     const expectedMermaidVersion = (await versionResponse.text()).trim();
     if (!expectedMermaidVersion) throw new Error("Mermaid version endpoint returned an empty version");
+    mermaid.registerLayoutLoaders(elkLayouts);
     mermaid.initialize({startOnLoad: false, securityLevel: "strict"});
     const passed = [];
     for (const [name, source] of Object.entries(sources)) {

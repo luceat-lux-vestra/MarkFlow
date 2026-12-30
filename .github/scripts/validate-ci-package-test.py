@@ -15,7 +15,7 @@ def check_case(case, expected):
         assets = root / "build/webview/derived-renderer-assets"
         assets.mkdir(parents=True)
         (assets / "core.js").write_bytes(b"x" * (700 * 1024 + 1 if case == "budget" else 10))
-        (assets / "elk-test.js").write_bytes(b"x")
+        (assets / "adapter-test.js").write_bytes(b"x")
         dist = root / "build/distributions"
         dist.mkdir(parents=True)
         jar = root / "plugin.jar"

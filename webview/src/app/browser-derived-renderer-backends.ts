@@ -29,7 +29,12 @@ class BrowserMermaidBackend implements DerivedRendererBackend {
         const runtimeSettings = requireRuntimeSettings(request.config);
         let module: MermaidModule;
         try {
-            this.modulePromise ??= import("mermaid");
+            this.modulePromise ??= (async () => {
+                const mermaidModule = await import("mermaid");
+                const elkLayout = await import("@mermaid-js/layout-elk");
+                mermaidModule.default.registerLayoutLoaders(elkLayout.default);
+                return mermaidModule;
+            })();
             module = await this.modulePromise;
         } catch {
             this.modulePromise = null;

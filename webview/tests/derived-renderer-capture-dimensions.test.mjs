@@ -27,6 +27,12 @@ test("square capture respects the actual integer area after rounding", () => {
     assertBudget(dimensions);
 });
 
+test("Mermaid 13 xychart-beta 4097x4096 boundary rounds inward under pixel cap", () => {
+    const dimensions = boundedDimensions(4097, 4096);
+    assert.deepEqual(dimensions, {width: 2896, height: 2895});
+    assertBudget(dimensions);
+});
+
 test("non-square capture respects the actual integer area after rounding", () => {
     const dimensions = boundedDimensions(4000, 3000);
     assertBudget(dimensions);
