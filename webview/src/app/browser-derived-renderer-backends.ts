@@ -21,6 +21,8 @@ export const katexDerivedRenderConfig = (
 
 class BrowserMermaidBackend implements DerivedRendererBackend {
     private modulePromise: Promise<MermaidModule> | null = null;
+    private elkLayoutsRegistered = false;
+    private elkRegistrationPromise: Promise<void> | null = null;
     private renderSequence = 0;
 
     // DerivedRendererService serializes each backend through actual engine settlement.
@@ -29,12 +31,7 @@ class BrowserMermaidBackend implements DerivedRendererBackend {
         const runtimeSettings = requireRuntimeSettings(request.config);
         let module: MermaidModule;
         try {
-            this.modulePromise ??= (async () => {
-                const mermaidModule = await import("mermaid");
-                const elkLayout = await import("@mermaid-js/layout-elk");
-                mermaidModule.default.registerLayoutLoaders(elkLayout.default);
-                return mermaidModule;
-            })();
+            this.modulePromise ??= import("mermaid");
             module = await this.modulePromise;
         } catch {
             this.modulePromise = null;
@@ -43,12 +40,32 @@ class BrowserMermaidBackend implements DerivedRendererBackend {
         throwIfAborted(request.signal);
 
         const mermaid = module.default;
+        await this.registerOptionalElkLayouts(mermaid);
+        throwIfAborted(request.signal);
         mermaid.initialize(
             createMermaidPreviewConfig(runtimeSettings, optionalPresentationWidth(request.config))
         );
         const output = await mermaid.render(`markflow-derived-mermaid-${++this.renderSequence}`, request.source);
         throwIfAborted(request.signal);
         return {mediaType: "image/svg+xml" as const, content: output.svg};
+    }
+
+    private async registerOptionalElkLayouts(mermaid: MermaidModule["default"]): Promise<void> {
+        if (this.elkLayoutsRegistered) return;
+        // @mermaid-js/layout-elk's default export is a tiny loader manifest; its
+        // loadElkEngine() lazily imports the 1.44 MB adapter-*.js chunk only when a
+        // diagram actually selects an ELK layout. Keep registration best-effort so
+        // an optional ELK load failure never disables core Dagre Mermaid rendering.
+        try {
+            this.elkRegistrationPromise ??= (async () => {
+                const elkLayout = await import("@mermaid-js/layout-elk");
+                mermaid.registerLayoutLoaders(elkLayout.default);
+                this.elkLayoutsRegistered = true;
+            })();
+            await this.elkRegistrationPromise;
+        } catch {
+            this.elkRegistrationPromise = null;
+        }
     }
 }
 
