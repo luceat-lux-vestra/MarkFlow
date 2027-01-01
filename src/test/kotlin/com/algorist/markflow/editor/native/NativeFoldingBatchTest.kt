@@ -160,7 +160,7 @@ class NativeFoldingBatchTest : BasePlatformTestCase() {
     }
 
     fun testBatchRollsBackFoldsAndDisposesInlaysOnFailureAndAbort() {
-        val source = buildString { repeat(30) { i -> append("line-$i content\n") } }
+        val source = buildNumberedLines()
         myFixture.configureByText("folding-batch-rollback.md", source)
         val editor = myFixture.editor
         val doc = editor.document
@@ -228,7 +228,7 @@ class NativeFoldingBatchTest : BasePlatformTestCase() {
     }
 
     fun testDrainLimitOverflowAbortsRemainingStepsDisposesInlaysAndThrows() {
-        val source = buildString { repeat(30) { i -> append("line-$i content\n") } }
+        val source = buildNumberedLines()
         myFixture.configureByText("folding-batch-drain-overflow.md", source)
         val editor = myFixture.editor
         val doc = editor.document
@@ -268,10 +268,11 @@ class NativeFoldingBatchTest : BasePlatformTestCase() {
             }
         }.exceptionOrNull()
 
+        val message = error?.message.orEmpty()
         assertTrue("Expected IllegalStateException, got $error", error is IllegalStateException)
         assertTrue(
-            "Expected drain limit message, got ${error?.message}",
-            error?.message?.contains("exceeded max drain passes") == true,
+            "Expected drain limit message, got $message",
+            message.contains("exceeded max drain passes"),
         )
         assertFalse("overflow step action must not execute", overflowActionRan)
         assertFalse("overflow queued inlay must be disposed", overflowInlay.isValid)
@@ -281,7 +282,7 @@ class NativeFoldingBatchTest : BasePlatformTestCase() {
     }
 
     fun testMidDrainExceptionAbortsNewlyQueuedWorkAndPreservesOriginalError() {
-        val source = buildString { repeat(30) { i -> append("line-$i content\n") } }
+        val source = buildNumberedLines()
         myFixture.configureByText("folding-batch-mid-drain-exception.md", source)
         val editor = myFixture.editor
         val doc = editor.document
@@ -323,6 +324,61 @@ class NativeFoldingBatchTest : BasePlatformTestCase() {
         assertNotNull("deferred fold should have been created", deferredFold)
         assertFalse("deferred fold must be rolled back", deferredFold?.isValid == true)
         assertEquals(0, editor.foldingModel.allFoldRegions.size)
+    }
+
+    fun testImmediateAfterFoldingRunsOnAbortWhenActionThrows() {
+        val source = buildNumberedLines()
+        myFixture.configureByText("folding-batch-immediate-abort.md", source)
+        val editor = myFixture.editor
+        val doc = editor.document
+        val batch = NativePresentationBatch(editor)
+
+        var fold: FoldRegion? = null
+        editor.foldingModel.runBatchFoldingOperationDoNotCollapseCaret {
+            fold = checkNotNull(editor.foldingModel.addFoldRegion(doc.getLineStartOffset(2), doc.getLineEndOffset(2), ""))
+            fold?.isExpanded = false
+        }
+        val installedFold = checkNotNull(fold)
+        val error = runCatching {
+            batch.afterFolding(onAbort = { batch.removeFolds(listOf(installedFold)) }) {
+                throw IllegalStateException("async inlay install failed")
+            }
+        }.exceptionOrNull()
+
+        assertTrue("Expected IllegalStateException, got $error", error is IllegalStateException)
+        assertEquals("async inlay install failed", error?.message)
+        assertFalse("fold must be rolled back when immediate afterFolding throws", installedFold.isValid)
+        assertEquals(0, editor.foldingModel.allFoldRegions.size)
+    }
+
+    fun testFailedInlayDisposalIsRetainedAndDisposedOnSubsequentBatchRun() {
+        val source = buildNumberedLines()
+        myFixture.configureByText("folding-batch-retry-inlay-dispose.md", source)
+        val editor = myFixture.editor
+        val doc = editor.document
+        val batch = NativePresentationBatch(editor)
+
+        val realInlay = checkNotNull(
+            editor.inlayModel.addInlineElement(doc.getLineStartOffset(5), true, StubInlayRenderer)
+        )
+        val flakyInlay = FlakyDisposeInlay(realInlay, remainingFailures = 2)
+
+        val firstError = runCatching {
+            batch.run {
+                batch.disposeInlay(flakyInlay)
+            }
+        }.exceptionOrNull()
+        assertTrue("Expected IllegalStateException, got $firstError", firstError is IllegalStateException)
+        assertEquals("transient inlay disposal failure", firstError?.message)
+        assertEquals("expected inlay-batch and fallback disposal attempts", 2, flakyInlay.disposeAttempts)
+        assertTrue("real inlay must remain valid while disposal keeps failing", realInlay.isValid)
+
+        batch.run {}
+        assertFalse("retained failed inlay must be disposed on subsequent batch run", realInlay.isValid)
+        assertEquals(3, flakyInlay.disposeAttempts)
+
+        batch.run {}
+        assertEquals("disposed inlay must not be retried again", 3, flakyInlay.disposeAttempts)
     }
 
     fun testFoldRegionsOverlappingPreservesForeignFoldContainmentAndBlocking() {
@@ -529,6 +585,26 @@ class NativeFoldingBatchTest : BasePlatformTestCase() {
 
         override fun cancel(requestId: String) = Unit
         override fun dispose() = Unit
+    }
+
+    private fun buildNumberedLines(count: Int = 30): String =
+        buildString { repeat(count) { i -> append("line-$i content\n") } }
+
+    private class FlakyDisposeInlay<T : EditorCustomElementRenderer>(
+        private val delegate: Inlay<T>,
+        private var remainingFailures: Int,
+    ) : Inlay<T> by delegate {
+        var disposeAttempts = 0
+            private set
+
+        override fun dispose() {
+            disposeAttempts += 1
+            if (remainingFailures > 0) {
+                remainingFailures -= 1
+                throw IllegalStateException("transient inlay disposal failure")
+            }
+            delegate.dispose()
+        }
     }
 
     private object NoOpRawHtmlRenderer : NativeRawHtmlRenderer {

@@ -31,9 +31,11 @@ internal class NativePresentationBatch(private val editor: Editor) {
     private val inlaysToDispose = mutableListOf<Inlay<*>>()
     private val postFoldingSteps = mutableListOf<PostFoldingStep>()
     private val postInlayFoldingActions = mutableListOf<() -> Unit>()
+    private val failedInlayDisposals = LinkedHashSet<Inlay<*>>()
 
     fun run(block: () -> Unit) {
         if (editor.isDisposed) {
+            failedInlayDisposals.clear()
             block()
             return
         }
@@ -65,15 +67,19 @@ internal class NativePresentationBatch(private val editor: Editor) {
             inlaysToDispose.clear()
             postFoldingSteps.clear()
             postInlayFoldingActions.clear()
+            if (editor.isDisposed) failedInlayDisposals.clear()
         }
     }
 
     fun disposeInlay(inlay: Inlay<*>) {
-        if (!inlay.isValid) return
+        if (!inlay.isValid) {
+            failedInlayDisposals.remove(inlay)
+            return
+        }
         if (active && !inInlayFlush) {
             inlaysToDispose += inlay
         } else {
-            inlay.dispose()
+            disposeInlayRecordingOutcome(inlay)
         }
     }
 
@@ -84,7 +90,16 @@ internal class NativePresentationBatch(private val editor: Editor) {
         if (active && !inInlayFlush) {
             postFoldingSteps += PostFoldingStep(action, onAbort)
         } else {
-            action()
+            var completed = false
+            completeNativePresentationDisposal(
+                {
+                    action()
+                    completed = true
+                },
+                {
+                    if (!completed) onAbort()
+                },
+            )
         }
     }
 
@@ -115,6 +130,7 @@ internal class NativePresentationBatch(private val editor: Editor) {
         var currentAborted = aborted
         var passes = 0
         var loopCompleted = false
+        requeueFailedInlayDisposals()
         completeNativePresentationDisposal(
             {
                 while (
@@ -193,7 +209,7 @@ internal class NativePresentationBatch(private val editor: Editor) {
                     {
                         completeNativePresentationCleanup(pendingDisposals.indices) { idx ->
                             val inlay = pendingDisposals[idx]
-                            if (inlay.isValid) inlay.dispose()
+                            disposeInlayRecordingOutcome(inlay)
                             disposedMask[idx] = true
                         }
                     },
@@ -214,12 +230,51 @@ internal class NativePresentationBatch(private val editor: Editor) {
         pendingDisposals: List<Inlay<*>>,
         disposedMask: BooleanArray,
     ) {
-        if (editor.isDisposed) return
+        if (editor.isDisposed) {
+            failedInlayDisposals.clear()
+            return
+        }
         completeNativePresentationCleanup(pendingDisposals.indices) { idx ->
             if (!disposedMask[idx]) {
-                val inlay = pendingDisposals[idx]
-                if (inlay.isValid) inlay.dispose()
+                disposeInlayRecordingOutcome(pendingDisposals[idx])
             }
+        }
+    }
+
+    private fun disposeInlayRecordingOutcome(inlay: Inlay<*>) {
+        if (!inlay.isValid) {
+            failedInlayDisposals.remove(inlay)
+            return
+        }
+        try {
+            inlay.dispose()
+        } finally {
+            recordInlayDisposalOutcome(inlay)
+        }
+    }
+
+    private fun requeueFailedInlayDisposals() {
+        if (editor.isDisposed) {
+            failedInlayDisposals.clear()
+            return
+        }
+        if (failedInlayDisposals.isEmpty()) return
+        val alreadyQueued = if (inlaysToDispose.isEmpty()) emptySet() else inlaysToDispose.toHashSet()
+        val iterator = failedInlayDisposals.iterator()
+        while (iterator.hasNext()) {
+            val inlay = iterator.next()
+            iterator.remove()
+            if (inlay.isValid && inlay !in alreadyQueued) {
+                inlaysToDispose += inlay
+            }
+        }
+    }
+
+    private fun recordInlayDisposalOutcome(inlay: Inlay<*>) {
+        if (editor.isDisposed || !inlay.isValid) {
+            failedInlayDisposals.remove(inlay)
+        } else {
+            failedInlayDisposals += inlay
         }
     }
 
