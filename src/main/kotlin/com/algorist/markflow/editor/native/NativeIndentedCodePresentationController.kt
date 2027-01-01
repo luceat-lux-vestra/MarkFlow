@@ -154,28 +154,33 @@ internal class NativeIndentedCodePresentationController(
     fun applyPlan(plan: NativeProjectionPlan, richPresentationEnabled: Boolean) {
         requireAlive()
         ApplicationManager.getApplication().assertIsDispatchThread()
-        clearOwned()
-        currentPlanIdentity = plan.identity
-        currentModels = NativeIndentedCodeProjectionPlanner.plan(plan)
-        if (plan.status != ProjectionPlanStatus.READY || currentModels.isEmpty()) return
-        if (!richPresentationEnabled) {
-            accessibilityFallbacks += currentModels.size
-            return
+        val nextModels = NativeIndentedCodeProjectionPlanner.plan(plan)
+        editor.withBatchedPresentation {
+            clearOwned()
+            currentPlanIdentity = plan.identity
+            currentModels = nextModels
+            if (plan.status != ProjectionPlanStatus.READY || currentModels.isEmpty()) return@withBatchedPresentation
+            if (!richPresentationEnabled) {
+                accessibilityFallbacks += currentModels.size
+                return@withBatchedPresentation
+            }
+            currentModels.filterNot(::isActive).forEach { model -> installIfCurrent(plan.identity, model) }
         }
-        currentModels.filterNot(::isActive).forEach { model -> installIfCurrent(plan.identity, model) }
     }
 
     fun refreshActivity(plan: NativeProjectionPlan, richPresentationEnabled: Boolean) {
         if (disposed || editor.isDisposed) return
         ApplicationManager.getApplication().assertIsDispatchThread()
         if (plan.identity != currentPlanIdentity || !matchesCurrentIdentity(plan.identity)) return
-        if (!richPresentationEnabled) {
-            clearOwned()
-            return
-        }
-        currentModels.forEach { model ->
-            val key = CodeKey.of(model)
-            if (isActive(model)) removeOwned(key) else installIfCurrent(plan.identity, model)
+        editor.withBatchedPresentation {
+            if (!richPresentationEnabled) {
+                clearOwned()
+                return@withBatchedPresentation
+            }
+            currentModels.forEach { model ->
+                val key = CodeKey.of(model)
+                if (isActive(model)) removeOwned(key) else installIfCurrent(plan.identity, model)
+            }
         }
     }
 
@@ -231,7 +236,7 @@ internal class NativeIndentedCodePresentationController(
         editor.foldingModel.runBatchFoldingOperationDoNotCollapseCaret {
             foldRanges.forEach { range ->
                 if (!foldsInstalled) return@forEach
-                val blockingForeignFold = editor.foldingModel.allFoldRegions.any { fold ->
+                val blockingForeignFold = editor.foldRegionsOverlapping(range.startOffset, range.endOffset).any { fold ->
                     if (!fold.isValid || fold.startOffset >= range.endOffset || fold.endOffset <= range.startOffset) {
                         return@any false
                     }
@@ -271,24 +276,26 @@ internal class NativeIndentedCodePresentationController(
         }
         if (!foldsInstalled || coverageFolds.size != foldRanges.size) return
 
-        val inlay = editor.inlayModel.addBlockElement(
-            model.sourceRange.endOffset,
-            true,
-            true,
-            0,
-            NativeIndentedCodeInlayRenderer(editor, model),
-        )
-        if (inlay == null) {
-            removeFolds(installedFolds)
-            return
-        }
-        owned[key] = OwnedCodePresentation(installedFolds.toList(), coverageFolds.toList(), inlay)
+        editor.afterFoldingBatch(onAbort = { removeFolds(installedFolds) }) {
+            val inlay = editor.inlayModel.addBlockElement(
+                model.sourceRange.endOffset,
+                true,
+                true,
+                0,
+                NativeIndentedCodeInlayRenderer(editor, model),
+            )
+            if (inlay == null) {
+                removeFolds(installedFolds)
+                return@afterFoldingBatch
+            }
+            owned[key] = OwnedCodePresentation(installedFolds.toList(), coverageFolds.toList(), inlay)
 
-        check(editor.document.modificationStamp == stampBefore) {
-            "native indented-code presentation changed the authoritative Document modification stamp"
-        }
-        check(editor.document.immutableCharSequence.toString() == sourceBefore) {
-            "native indented-code presentation changed the authoritative Document source"
+            check(editor.document.modificationStamp == stampBefore) {
+                "native indented-code presentation changed the authoritative Document modification stamp"
+            }
+            check(editor.document.immutableCharSequence.toString() == sourceBefore) {
+                "native indented-code presentation changed the authoritative Document source"
+            }
         }
     }
 
@@ -303,7 +310,7 @@ internal class NativeIndentedCodePresentationController(
         val boundaries = linkedSetOf(range.startOffset, range.endOffset)
         val tailStart = Character.offsetByCodePoints(source, range.endOffset, -1)
         if (tailStart > range.startOffset && tailStart < range.endOffset) boundaries += tailStart
-        editor.foldingModel.allFoldRegions
+        editor.foldRegionsOverlapping(range.startOffset, range.endOffset)
             .asSequence()
             .filter(FoldRegion::isValid)
             .filter { fold -> fold.startOffset < range.endOffset && fold.endOffset > range.startOffset }
@@ -342,19 +349,21 @@ internal class NativeIndentedCodePresentationController(
     }
 
     private fun clearOwned() {
-        completeNativePresentationCleanup(owned.keys.toList(), ::removeOwned)
+        editor.withBatchedPresentation {
+            completeNativePresentationCleanup(owned.keys.toList(), ::removeOwned)
+        }
     }
 
     private fun removeOwned(key: CodeKey) = owned.retireNativeOwnedEntry(key) { presentation ->
         completeNativePresentationDisposal(
-            { if (presentation.inlay.isValid) presentation.inlay.dispose() },
+            { editor.disposeInlayInPresentationBatch(presentation.inlay) },
             { removeFolds(presentation.folds) },
         )
     }
 
     private fun removeFolds(folds: List<FoldRegion>) {
         if (editor.isDisposed || folds.none(FoldRegion::isValid)) return
-        editor.foldingModel.runBatchFoldingOperationDoNotCollapseCaret {
+        editor.runAfterInlayBatchFolding {
             completeNativePresentationCleanup(folds.asReversed()) { fold ->
                 if (fold.isValid) editor.foldingModel.removeFoldRegion(fold)
             }

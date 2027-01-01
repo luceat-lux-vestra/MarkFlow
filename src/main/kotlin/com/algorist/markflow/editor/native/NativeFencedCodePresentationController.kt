@@ -208,28 +208,33 @@ internal class NativeFencedCodePresentationController(
     fun applyPlan(plan: NativeProjectionPlan, richPresentationEnabled: Boolean) {
         requireAlive()
         ApplicationManager.getApplication().assertIsDispatchThread()
-        clearOwned()
-        currentPlanIdentity = plan.identity
-        currentModels = NativeFencedCodeProjectionPlanner.plan(plan)
-        if (plan.status != ProjectionPlanStatus.READY || currentModels.isEmpty()) return
-        if (!richPresentationEnabled) {
-            accessibilityFallbacks += currentModels.size
-            return
+        val nextModels = NativeFencedCodeProjectionPlanner.plan(plan)
+        editor.withBatchedPresentation {
+            clearOwned()
+            currentPlanIdentity = plan.identity
+            currentModels = nextModels
+            if (plan.status != ProjectionPlanStatus.READY || currentModels.isEmpty()) return@withBatchedPresentation
+            if (!richPresentationEnabled) {
+                accessibilityFallbacks += currentModels.size
+                return@withBatchedPresentation
+            }
+            currentModels.filterNot(::isActive).forEach { model -> installIfCurrent(plan.identity, model) }
         }
-        currentModels.filterNot(::isActive).forEach { model -> installIfCurrent(plan.identity, model) }
     }
 
     fun refreshActivity(plan: NativeProjectionPlan, richPresentationEnabled: Boolean) {
         if (disposed || editor.isDisposed) return
         ApplicationManager.getApplication().assertIsDispatchThread()
         if (plan.identity != currentPlanIdentity || !matchesCurrentIdentity(plan.identity)) return
-        if (!richPresentationEnabled) {
-            clearOwned()
-            return
-        }
-        currentModels.forEach { model ->
-            val key = FenceKey.of(model)
-            if (isActive(model)) removeOwned(key) else installIfCurrent(plan.identity, model)
+        editor.withBatchedPresentation {
+            if (!richPresentationEnabled) {
+                clearOwned()
+                return@withBatchedPresentation
+            }
+            currentModels.forEach { model ->
+                val key = FenceKey.of(model)
+                if (isActive(model)) removeOwned(key) else installIfCurrent(plan.identity, model)
+            }
         }
     }
 
@@ -287,7 +292,7 @@ internal class NativeFencedCodePresentationController(
             foldRanges.forEach { range ->
                 if (!foldsInstalled) return@forEach
 
-                val blockingForeignFold = editor.foldingModel.allFoldRegions.any { fold ->
+                val blockingForeignFold = editor.foldRegionsOverlapping(range.startOffset, range.endOffset).any { fold ->
                     if (!fold.isValid || fold.startOffset >= range.endOffset || fold.endOffset <= range.startOffset) {
                         return@any false
                     }
@@ -327,24 +332,26 @@ internal class NativeFencedCodePresentationController(
         }
         if (!foldsInstalled || coverageFolds.size != foldRanges.size) return
 
-        val inlay = editor.inlayModel.addBlockElement(
-            model.sourceRange.endOffset,
-            true,
-            true,
-            0,
-            NativeFencedCodeInlayRenderer(editor, model),
-        )
-        if (inlay == null) {
-            removeFolds(installedFolds)
-            return
-        }
-        owned[key] = OwnedFencePresentation(installedFolds.toList(), coverageFolds.toList(), inlay)
+        editor.afterFoldingBatch(onAbort = { removeFolds(installedFolds) }) {
+            val inlay = editor.inlayModel.addBlockElement(
+                model.sourceRange.endOffset,
+                true,
+                true,
+                0,
+                NativeFencedCodeInlayRenderer(editor, model),
+            )
+            if (inlay == null) {
+                removeFolds(installedFolds)
+                return@afterFoldingBatch
+            }
+            owned[key] = OwnedFencePresentation(installedFolds.toList(), coverageFolds.toList(), inlay)
 
-        check(editor.document.modificationStamp == stampBefore) {
-            "native fenced-code presentation changed the authoritative Document modification stamp"
-        }
-        check(editor.document.immutableCharSequence.toString() == sourceBefore) {
-            "native fenced-code presentation changed the authoritative Document source"
+            check(editor.document.modificationStamp == stampBefore) {
+                "native fenced-code presentation changed the authoritative Document modification stamp"
+            }
+            check(editor.document.immutableCharSequence.toString() == sourceBefore) {
+                "native fenced-code presentation changed the authoritative Document source"
+            }
         }
     }
 
@@ -363,7 +370,7 @@ internal class NativeFencedCodePresentationController(
             if (syntax.startOffset > range.startOffset && syntax.startOffset < range.endOffset) boundaries += syntax.startOffset
             if (syntax.endOffset > range.startOffset && syntax.endOffset < range.endOffset) boundaries += syntax.endOffset
         }
-        editor.foldingModel.allFoldRegions
+        editor.foldRegionsOverlapping(range.startOffset, range.endOffset)
             .asSequence()
             .filter(FoldRegion::isValid)
             .filter { fold -> fold.startOffset < range.endOffset && fold.endOffset > range.startOffset }
@@ -398,19 +405,21 @@ internal class NativeFencedCodePresentationController(
     }
 
     private fun clearOwned() {
-        completeNativePresentationCleanup(owned.keys.toList(), ::removeOwned)
+        editor.withBatchedPresentation {
+            completeNativePresentationCleanup(owned.keys.toList(), ::removeOwned)
+        }
     }
 
     private fun removeOwned(key: FenceKey) = owned.retireNativeOwnedEntry(key) { presentation ->
         completeNativePresentationDisposal(
-            { if (presentation.inlay.isValid) presentation.inlay.dispose() },
+            { editor.disposeInlayInPresentationBatch(presentation.inlay) },
             { removeFolds(presentation.folds) },
         )
     }
 
     private fun removeFolds(folds: List<FoldRegion>) {
         if (editor.isDisposed || folds.none(FoldRegion::isValid)) return
-        editor.foldingModel.runBatchFoldingOperationDoNotCollapseCaret {
+        editor.runAfterInlayBatchFolding {
             completeNativePresentationCleanup(folds.asReversed()) { fold ->
                 if (fold.isValid) editor.foldingModel.removeFoldRegion(fold)
             }

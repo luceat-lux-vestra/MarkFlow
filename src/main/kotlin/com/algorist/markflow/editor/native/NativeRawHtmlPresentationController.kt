@@ -139,17 +139,20 @@ internal class NativeRawHtmlPresentationController(
         check(matchesDocument(plan.identity)) { "raw HTML plan is stale before application" }
 
         invalidatePendingGeneration(countAsStale = false)
-        clearOwnedPresentation()
-        artifacts.clear()
-        currentIdentity = plan.identity
-        currentProjections = NativeRawHtmlProjectionPlanner.plan(plan)
+        val nextProjections = NativeRawHtmlProjectionPlanner.plan(plan)
+        editor.withBatchedPresentation {
+            clearOwnedPresentation()
+            artifacts.clear()
+            currentIdentity = plan.identity
+            currentProjections = nextProjections
 
-        if (plan.status != ProjectionPlanStatus.READY || currentProjections.isEmpty()) return
-        if (!runCatching(richPresentationEnabled).getOrDefault(false)) {
-            accessibilityFallbacks += currentProjections.size
-            return
+            if (plan.status != ProjectionPlanStatus.READY || currentProjections.isEmpty()) return@withBatchedPresentation
+            if (!runCatching(richPresentationEnabled).getOrDefault(false)) {
+                accessibilityFallbacks += currentProjections.size
+                return@withBatchedPresentation
+            }
+            currentProjections.forEach { projection -> request(plan.identity, projection) }
         }
-        currentProjections.forEach { projection -> request(plan.identity, projection) }
     }
 
     fun evidenceSnapshot(): NativeRawHtmlPresentationEvidence = NativeRawHtmlPresentationEvidence(
@@ -249,35 +252,43 @@ internal class NativeRawHtmlPresentationController(
             return
         }
 
-        val inlayRenderer = NativeRawHtmlRasterInlayRenderer(editor, projection.block, image)
-        val inlay = if (projection.block) {
-            editor.inlayModel.addBlockElement(
-                projection.sourceRange.endOffset,
-                true,
-                true,
-                0,
-                inlayRenderer,
-            )
-        } else {
-            editor.inlayModel.addInlineElement(
-                projection.sourceRange.endOffset,
-                true,
-                inlayRenderer,
-            )
-        }
-        if (inlay == null) {
-            foldingModel.runBatchFoldingOperationDoNotCollapseCaret {
-                if (installedFold.isValid) foldingModel.removeFoldRegion(installedFold)
+        editor.afterFoldingBatch(
+            onAbort = {
+                editor.runAfterInlayBatchFolding {
+                    if (installedFold.isValid) foldingModel.removeFoldRegion(installedFold)
+                }
+            },
+        ) {
+            val inlayRenderer = NativeRawHtmlRasterInlayRenderer(editor, projection.block, image)
+            val inlay = if (projection.block) {
+                editor.inlayModel.addBlockElement(
+                    projection.sourceRange.endOffset,
+                    true,
+                    true,
+                    0,
+                    inlayRenderer,
+                )
+            } else {
+                editor.inlayModel.addInlineElement(
+                    projection.sourceRange.endOffset,
+                    true,
+                    inlayRenderer,
+                )
             }
-            return
-        }
-        owned[key] = OwnedPresentation(installedFold, inlay)
+            if (inlay == null) {
+                editor.runAfterInlayBatchFolding {
+                    if (installedFold.isValid) foldingModel.removeFoldRegion(installedFold)
+                }
+                return@afterFoldingBatch
+            }
+            owned[key] = OwnedPresentation(installedFold, inlay)
 
-        check(document.modificationStamp == stampBefore) {
-            "raw HTML derived presentation changed the authoritative Document modification stamp"
-        }
-        check(document.immutableCharSequence.toString() == sourceBefore) {
-            "raw HTML derived presentation changed the authoritative Document source"
+            check(document.modificationStamp == stampBefore) {
+                "raw HTML derived presentation changed the authoritative Document modification stamp"
+            }
+            check(document.immutableCharSequence.toString() == sourceBefore) {
+                "raw HTML derived presentation changed the authoritative Document source"
+            }
         }
     }
 
@@ -290,12 +301,14 @@ internal class NativeRawHtmlPresentationController(
             return
         }
 
-        currentProjections.forEach { projection ->
-            val key = ProjectionKey.of(projection)
-            if (isActive(projection)) {
-                removeOwned(key)
-            } else {
-                artifacts[key]?.let { image -> installIfCurrent(identity, projection, image) }
+        editor.withBatchedPresentation {
+            currentProjections.forEach { projection ->
+                val key = ProjectionKey.of(projection)
+                if (isActive(projection)) {
+                    removeOwned(key)
+                } else {
+                    artifacts[key]?.let { image -> installIfCurrent(identity, projection, image) }
+                }
             }
         }
     }
@@ -331,12 +344,14 @@ internal class NativeRawHtmlPresentationController(
         ProjectionSnapshot.capture(editor.document, identity.configGeneration).identity == identity
 
     private fun clearOwnedPresentation() {
-        completeNativePresentationCleanup(owned.keys.toList(), ::removeOwned)
+        editor.withBatchedPresentation {
+            completeNativePresentationCleanup(owned.keys.toList(), ::removeOwned)
+        }
     }
 
     private fun removeOwned(key: ProjectionKey) = owned.retireNativeOwnedEntry(key) { presentation ->
         completeNativePresentationDisposal(
-            { if (presentation.inlay.isValid) presentation.inlay.dispose() },
+            { editor.disposeInlayInPresentationBatch(presentation.inlay) },
             {
                 if (presentation.fold.isValid && !editor.isDisposed) {
                     editor.foldingModel.runBatchFoldingOperationDoNotCollapseCaret {
