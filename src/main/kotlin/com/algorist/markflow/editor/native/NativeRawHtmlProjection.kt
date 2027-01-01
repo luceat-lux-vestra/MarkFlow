@@ -4,7 +4,6 @@ import com.intellij.openapi.progress.ProcessCanceledException
 import org.intellij.markdown.MarkdownElementTypes
 import org.intellij.markdown.MarkdownTokenTypes
 import org.intellij.markdown.ast.ASTNode
-import org.intellij.plugins.markdown.lang.parser.MarkdownParserManager
 import java.util.Locale
 
 internal enum class NativeRawHtmlProjectionKind(val block: Boolean) {
@@ -38,34 +37,34 @@ internal data class NativeRawHtmlProjection(
  * Unmatched/crossed/unknown token shapes simply remain exact source.
  */
 internal object NativeRawHtmlProjectionPlanner {
-    fun plan(basePlan: NativeProjectionPlan): List<NativeRawHtmlProjection> {
+    fun plan(basePlan: NativeProjectionPlan): List<NativeRawHtmlProjection> =
+        plan(basePlan, ::parseMarkdownAst)
+
+    internal fun plan(
+        basePlan: NativeProjectionPlan,
+        parseAst: (CharSequence) -> ASTNode,
+    ): List<NativeRawHtmlProjection> {
         if (basePlan.status != ProjectionPlanStatus.READY) return emptyList()
+        basePlan.rawHtmlProjections?.let { return it }
         val source = basePlan.identity.source
-        val parserSource: CharSequence = source
         return try {
-            val parser = MarkdownParserManager.createMarkdownParser(
-                MarkdownParserManager.FLAVOUR,
-                assertionsEnabled = false,
-            )
-            val root = parser.parse(
-                MarkdownElementTypes.MARKDOWN_FILE,
-                parserSource,
-                parseInlines = true,
-            )
-            buildList {
-                collect(root, source, this)
-            }
-                .sortedWith(
-                    compareBy<NativeRawHtmlProjection> { it.sourceRange.startOffset }
-                        .thenBy { it.sourceRange.endOffset }
-                        .thenBy { it.kind.ordinal }
-                )
-                .filterNonOverlapping()
+            planFromAst(parseAst(source), source)
         } catch (failure: Exception) {
             if (failure is ProcessCanceledException) throw failure
             emptyList()
         }
     }
+
+    internal fun planFromAst(root: ASTNode, source: String): List<NativeRawHtmlProjection> =
+        buildList {
+            collect(root, source, this)
+        }
+            .sortedWith(
+                compareBy<NativeRawHtmlProjection> { it.sourceRange.startOffset }
+                    .thenBy { it.sourceRange.endOffset }
+                    .thenBy { it.kind.ordinal }
+            )
+            .filterNonOverlapping()
 
     private fun collect(
         node: ASTNode,
