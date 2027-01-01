@@ -161,6 +161,7 @@ internal class NativeDerivedPresentationController(
     private val ownedInlays = LinkedHashMap<ProjectionKey, Inlay<*>>()
     private val errorMessages = LinkedHashMap<ProjectionKey, String>()
     private val errorInlays = LinkedHashMap<ProjectionKey, Inlay<*>>()
+    private val presentationBatch = NativePresentationBatch(editor)
     private var currentPlanIdentity: ProjectionSourceIdentity? = null
     private var currentPlan: NativeProjectionPlan? = null
     private var currentDerived = emptyList<NativeDerivedProjection>()
@@ -276,7 +277,7 @@ internal class NativeDerivedPresentationController(
         val canCarryDecoded = canCarryDecodedForPlan(plan, richEnabled, presentationWidth)
 
         cancelPendingOrRevoke()
-        editor.withBatchedPresentation {
+        presentationBatch.run {
             val carriedKeys = reconcileCarriedPresentation(canCarryDecoded, nextDerived)
 
             currentPlanIdentity = plan.identity
@@ -287,10 +288,10 @@ internal class NativeDerivedPresentationController(
                 lastRequestedPresentationWidth = null
             }
 
-            if (plan.status != ProjectionPlanStatus.READY || currentDerived.isEmpty()) return@withBatchedPresentation
+            if (plan.status != ProjectionPlanStatus.READY || currentDerived.isEmpty()) return@run
             if (!richEnabled) {
                 accessibilityFallbacks += currentDerived.size
-                return@withBatchedPresentation
+                return@run
             }
             scheduleMissingDerivedRenders(plan, carriedKeys, presentationWidth)
         }
@@ -397,25 +398,35 @@ internal class NativeDerivedPresentationController(
 
         // PNG decoding outlives pending renderer requests. Revoke before releasing their inlays.
         mermaidDecodeGeneration++
-        cancelPending { pendingRequest ->
-            pendingRequest.projection.kind == NativeDerivedProjectionKind.MERMAID
-        }
-        editor.withBatchedPresentation {
-            mermaid.forEach { projection ->
-                val key = ProjectionKey.of(projection)
-                decoded.remove(key)
-                errorMessages.remove(key)
-                releaseOwned(key)
-                removeErrorInlay(key)
-            }
+        completeNativePresentationDisposal(
+            {
+                cancelPending { pendingRequest ->
+                    pendingRequest.projection.kind == NativeDerivedProjectionKind.MERMAID
+                }
+            },
+            {
+                presentationBatch.run {
+                    mermaid.forEach { projection ->
+                        val key = ProjectionKey.of(projection)
+                        decoded.remove(key)
+                        errorMessages.remove(key)
+                        releaseOwned(key)
+                        removeErrorInlay(key)
+                    }
+                }
+            },
+        )
 
-            val selectedRuntime = runtimeForRequest() ?: run {
+        presentationBatch.run {
+            val selectedRuntime = runtimeForRequest()
+            if (selectedRuntime == null) {
                 rendererFailures += mermaid.size
-                return@withBatchedPresentation
+                return@run
             }
-            val settings = runCatching(settingsProvider).getOrElse {
+            val settings = runCatching(settingsProvider).getOrNull()
+            if (settings == null) {
                 rendererFailures += mermaid.size
-                return@withBatchedPresentation
+                return@run
             }
 
             mermaid.forEach { projection ->
@@ -452,7 +463,7 @@ internal class NativeDerivedPresentationController(
         ApplicationManager.getApplication().assertIsDispatchThread()
         if (plan.identity != currentPlanIdentity || !matchesCurrentIdentity(plan.identity)) return
 
-        editor.withBatchedPresentation {
+        presentationBatch.run {
             currentDerived.forEach { projection ->
                 val key = ProjectionKey.of(projection)
                 if (isActive(projection)) {
@@ -788,15 +799,20 @@ internal class NativeDerivedPresentationController(
         }
         if (!fold.isValid || fold.isExpanded) return
 
-        editor.afterFoldingBatch(
+        presentationBatch.afterFolding(
             onAbort = {
-                editor.runAfterInlayBatchFolding {
+                presentationBatch.runAfterInlayFolding {
                     if (fold.isValid) fold.isExpanded = true
                 }
             },
         ) {
-            if (!isCurrent(planIdentity) || isActive(projection)) return@afterFoldingBatch
-            if (ownedInlays[key]?.isValid == true || !fold.isValid || fold.isExpanded) return@afterFoldingBatch
+            if (disposed || !isCurrent(planIdentity) || isActive(projection)) {
+                presentationBatch.runAfterInlayFolding {
+                    if (fold.isValid) fold.isExpanded = true
+                }
+                return@afterFolding
+            }
+            if (ownedInlays[key]?.isValid == true || !fold.isValid || fold.isExpanded) return@afterFolding
             val renderer = NativeRasterInlayRenderer(
                 editor = editor,
                 projection = projection,
@@ -819,10 +835,10 @@ internal class NativeDerivedPresentationController(
                 )
             }
             if (inlay == null) {
-                editor.runAfterInlayBatchFolding {
+                presentationBatch.runAfterInlayFolding {
                     if (fold.isValid) fold.isExpanded = true
                 }
-                return@afterFoldingBatch
+                return@afterFolding
             }
             ownedInlays[key] = inlay
 
@@ -863,16 +879,16 @@ internal class NativeDerivedPresentationController(
         val key = ProjectionKey.of(projection)
         if (errorInlays[key]?.isValid == true) return
         removeErrorInlay(key)
-        editor.afterFoldingBatch {
-            if (!isCurrent(planIdentity) || isActive(projection)) return@afterFoldingBatch
-            if (errorInlays[key]?.isValid == true) return@afterFoldingBatch
+        presentationBatch.afterFolding {
+            if (disposed || !isCurrent(planIdentity) || isActive(projection)) return@afterFolding
+            if (errorInlays[key]?.isValid == true) return@afterFolding
             val inlay = editor.inlayModel.addBlockElement(
                 projection.sourceRange.endOffset,
                 true,
                 true,
                 0,
                 NativeDerivedErrorInlayRenderer(editor, message),
-            ) ?: return@afterFoldingBatch
+            ) ?: return@afterFolding
             errorInlays[key] = inlay
         }
     }
@@ -905,7 +921,7 @@ internal class NativeDerivedPresentationController(
     }
 
     private fun clearOwnedPresentation() {
-        editor.withBatchedPresentation {
+        presentationBatch.run {
             completeNativePresentationDisposal(
                 { completeNativePresentationCleanup(ownedInlays.keys.toList(), ::removeOwnedInlay) },
                 {
@@ -946,15 +962,17 @@ internal class NativeDerivedPresentationController(
     )
 
     private fun removeOwnedInlay(key: ProjectionKey) = ownedInlays.retireNativeOwnedEntry(key) { inlay ->
-        editor.disposeInlayInPresentationBatch(inlay)
+        presentationBatch.disposeInlay(inlay)
     }
 
     private fun clearErrorPresentation() {
-        completeNativePresentationCleanup(errorInlays.keys.toList(), ::removeErrorInlay)
+        presentationBatch.run {
+            completeNativePresentationCleanup(errorInlays.keys.toList(), ::removeErrorInlay)
+        }
     }
 
     private fun removeErrorInlay(key: ProjectionKey) = errorInlays.retireNativeOwnedEntry(key) { inlay ->
-        editor.disposeInlayInPresentationBatch(inlay)
+        presentationBatch.disposeInlay(inlay)
     }
 
     private fun requireAlive() {

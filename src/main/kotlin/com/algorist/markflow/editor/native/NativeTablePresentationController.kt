@@ -425,6 +425,7 @@ internal class NativeTablePresentationController(
             handleMouseReveal(event)
         }
     }
+    private val presentationBatch = NativePresentationBatch(editor)
 
     init {
         ApplicationManager.getApplication().assertIsDispatchThread()
@@ -451,14 +452,14 @@ internal class NativeTablePresentationController(
         requireAlive()
         ApplicationManager.getApplication().assertIsDispatchThread()
         val nextModels = NativeTableProjectionPlanner.plan(plan)
-        editor.withBatchedPresentation {
+        presentationBatch.run {
             clearOwned()
             currentPlanIdentity = plan.identity
             currentModels = nextModels
-            if (plan.status != ProjectionPlanStatus.READY || currentModels.isEmpty()) return@withBatchedPresentation
+            if (plan.status != ProjectionPlanStatus.READY || currentModels.isEmpty()) return@run
             if (!runCatching(richPresentationEnabled).getOrDefault(false)) {
                 accessibilityFallbacks += currentModels.size
-                return@withBatchedPresentation
+                return@run
             }
             currentModels.filterNot(::isActive).forEach { model -> installIfCurrent(plan.identity, model) }
         }
@@ -468,10 +469,10 @@ internal class NativeTablePresentationController(
         if (disposed || editor.isDisposed) return
         ApplicationManager.getApplication().assertIsDispatchThread()
         if (plan.identity != currentPlanIdentity || !matchesCurrentIdentity(plan.identity)) return
-        editor.withBatchedPresentation {
+        presentationBatch.run {
             if (!runCatching(richPresentationEnabled).getOrDefault(false)) {
                 clearOwned()
-                return@withBatchedPresentation
+                return@run
             }
             currentModels.forEach { model ->
                 val key = TableKey.of(model)
@@ -569,7 +570,11 @@ internal class NativeTablePresentationController(
         }
         if (!foldsInstalled || installedFolds.size != foldRanges.size) return
 
-        editor.afterFoldingBatch(onAbort = { removeFolds(installedFolds) }) {
+        presentationBatch.afterFolding(onAbort = { removeFolds(installedFolds) }) {
+            if (disposed || !isCurrent(identity) || isActive(model) || owned[key] != null) {
+                removeFolds(installedFolds)
+                return@afterFolding
+            }
             val renderer = NativeTableInlayRenderer(editor, model)
             val inlay = editor.inlayModel.addBlockElement(
                 model.sourceRange.endOffset,
@@ -580,7 +585,7 @@ internal class NativeTablePresentationController(
             )
             if (inlay == null) {
                 removeFolds(installedFolds)
-                return@afterFoldingBatch
+                return@afterFolding
             }
             owned[key] = OwnedTablePresentation(installedFolds.toList(), inlay)
 
@@ -624,26 +629,19 @@ internal class NativeTablePresentationController(
     }
 
     private fun clearOwned() {
-        editor.withBatchedPresentation {
+        presentationBatch.run {
             completeNativePresentationCleanup(owned.keys.toList(), ::removeOwned)
         }
     }
 
     private fun removeOwned(key: TableKey) = owned.retireNativeOwnedEntry(key) { presentation ->
         completeNativePresentationDisposal(
-            { editor.disposeInlayInPresentationBatch(presentation.inlay) },
+            { presentationBatch.disposeInlay(presentation.inlay) },
             { removeFolds(presentation.folds) },
         )
     }
 
-    private fun removeFolds(folds: List<FoldRegion>) {
-        if (editor.isDisposed || folds.none(FoldRegion::isValid)) return
-        editor.runAfterInlayBatchFolding {
-            completeNativePresentationCleanup(folds.asReversed()) { fold ->
-                if (fold.isValid) editor.foldingModel.removeFoldRegion(fold)
-            }
-        }
-    }
+    private fun removeFolds(folds: List<FoldRegion>) = presentationBatch.removeFolds(folds)
 
     private fun requireAlive() {
         check(!disposed) { "native table presentation controller is disposed" }

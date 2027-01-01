@@ -58,6 +58,7 @@ internal class NativeRawHtmlPresentationController(
     private val pending = LinkedHashMap<Long, PendingRequest>()
     private val artifacts = LinkedHashMap<ProjectionKey, BufferedImage>()
     private val owned = LinkedHashMap<ProjectionKey, OwnedPresentation>()
+    private val presentationBatch = NativePresentationBatch(editor)
     private var currentIdentity: ProjectionSourceIdentity? = null
     private var currentProjections = emptyList<NativeRawHtmlProjection>()
     private var disposed = false
@@ -140,16 +141,16 @@ internal class NativeRawHtmlPresentationController(
 
         invalidatePendingGeneration(countAsStale = false)
         val nextProjections = NativeRawHtmlProjectionPlanner.plan(plan)
-        editor.withBatchedPresentation {
+        presentationBatch.run {
             clearOwnedPresentation()
             artifacts.clear()
             currentIdentity = plan.identity
             currentProjections = nextProjections
 
-            if (plan.status != ProjectionPlanStatus.READY || currentProjections.isEmpty()) return@withBatchedPresentation
+            if (plan.status != ProjectionPlanStatus.READY || currentProjections.isEmpty()) return@run
             if (!runCatching(richPresentationEnabled).getOrDefault(false)) {
                 accessibilityFallbacks += currentProjections.size
-                return@withBatchedPresentation
+                return@run
             }
             currentProjections.forEach { projection -> request(plan.identity, projection) }
         }
@@ -252,13 +253,19 @@ internal class NativeRawHtmlPresentationController(
             return
         }
 
-        editor.afterFoldingBatch(
-            onAbort = {
-                editor.runAfterInlayBatchFolding {
-                    if (installedFold.isValid) foldingModel.removeFoldRegion(installedFold)
-                }
-            },
+        presentationBatch.afterFolding(
+            onAbort = { presentationBatch.removeFolds(listOf(installedFold)) },
         ) {
+            if (
+                disposed ||
+                !runCatching(richPresentationEnabled).getOrDefault(false) ||
+                !isCurrent(identity) ||
+                isActive(projection) ||
+                owned[key] != null
+            ) {
+                presentationBatch.removeFolds(listOf(installedFold))
+                return@afterFolding
+            }
             val inlayRenderer = NativeRawHtmlRasterInlayRenderer(editor, projection.block, image)
             val inlay = if (projection.block) {
                 editor.inlayModel.addBlockElement(
@@ -276,10 +283,8 @@ internal class NativeRawHtmlPresentationController(
                 )
             }
             if (inlay == null) {
-                editor.runAfterInlayBatchFolding {
-                    if (installedFold.isValid) foldingModel.removeFoldRegion(installedFold)
-                }
-                return@afterFoldingBatch
+                presentationBatch.removeFolds(listOf(installedFold))
+                return@afterFolding
             }
             owned[key] = OwnedPresentation(installedFold, inlay)
 
@@ -301,7 +306,7 @@ internal class NativeRawHtmlPresentationController(
             return
         }
 
-        editor.withBatchedPresentation {
+        presentationBatch.run {
             currentProjections.forEach { projection ->
                 val key = ProjectionKey.of(projection)
                 if (isActive(projection)) {
@@ -344,17 +349,17 @@ internal class NativeRawHtmlPresentationController(
         ProjectionSnapshot.capture(editor.document, identity.configGeneration).identity == identity
 
     private fun clearOwnedPresentation() {
-        editor.withBatchedPresentation {
+        presentationBatch.run {
             completeNativePresentationCleanup(owned.keys.toList(), ::removeOwned)
         }
     }
 
     private fun removeOwned(key: ProjectionKey) = owned.retireNativeOwnedEntry(key) { presentation ->
         completeNativePresentationDisposal(
-            { editor.disposeInlayInPresentationBatch(presentation.inlay) },
+            { presentationBatch.disposeInlay(presentation.inlay) },
             {
                 if (presentation.fold.isValid && !editor.isDisposed) {
-                    editor.foldingModel.runBatchFoldingOperationDoNotCollapseCaret {
+                    presentationBatch.runAfterInlayFolding {
                         if (presentation.fold.isValid) editor.foldingModel.removeFoldRegion(presentation.fold)
                     }
                 }

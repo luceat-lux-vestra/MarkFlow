@@ -122,6 +122,7 @@ internal class NativeIndentedCodePresentationController(
     private var currentPlanIdentity: ProjectionSourceIdentity? = null
     private var currentModels = emptyList<NativeIndentedCodeModel>()
     private val owned = LinkedHashMap<CodeKey, OwnedCodePresentation>()
+    private val presentationBatch = NativePresentationBatch(editor)
     private var accessibilityFallbacks = 0L
     private var mouseReveals = 0L
     private var disposed = false
@@ -155,14 +156,14 @@ internal class NativeIndentedCodePresentationController(
         requireAlive()
         ApplicationManager.getApplication().assertIsDispatchThread()
         val nextModels = NativeIndentedCodeProjectionPlanner.plan(plan)
-        editor.withBatchedPresentation {
+        presentationBatch.run {
             clearOwned()
             currentPlanIdentity = plan.identity
             currentModels = nextModels
-            if (plan.status != ProjectionPlanStatus.READY || currentModels.isEmpty()) return@withBatchedPresentation
+            if (plan.status != ProjectionPlanStatus.READY || currentModels.isEmpty()) return@run
             if (!richPresentationEnabled) {
                 accessibilityFallbacks += currentModels.size
-                return@withBatchedPresentation
+                return@run
             }
             currentModels.filterNot(::isActive).forEach { model -> installIfCurrent(plan.identity, model) }
         }
@@ -172,10 +173,10 @@ internal class NativeIndentedCodePresentationController(
         if (disposed || editor.isDisposed) return
         ApplicationManager.getApplication().assertIsDispatchThread()
         if (plan.identity != currentPlanIdentity || !matchesCurrentIdentity(plan.identity)) return
-        editor.withBatchedPresentation {
+        presentationBatch.run {
             if (!richPresentationEnabled) {
                 clearOwned()
-                return@withBatchedPresentation
+                return@run
             }
             currentModels.forEach { model ->
                 val key = CodeKey.of(model)
@@ -276,7 +277,11 @@ internal class NativeIndentedCodePresentationController(
         }
         if (!foldsInstalled || coverageFolds.size != foldRanges.size) return
 
-        editor.afterFoldingBatch(onAbort = { removeFolds(installedFolds) }) {
+        presentationBatch.afterFolding(onAbort = { removeFolds(installedFolds) }) {
+            if (disposed || !isCurrent(identity) || isActive(model) || owned[key] != null) {
+                removeFolds(installedFolds)
+                return@afterFolding
+            }
             val inlay = editor.inlayModel.addBlockElement(
                 model.sourceRange.endOffset,
                 true,
@@ -286,7 +291,7 @@ internal class NativeIndentedCodePresentationController(
             )
             if (inlay == null) {
                 removeFolds(installedFolds)
-                return@afterFoldingBatch
+                return@afterFolding
             }
             owned[key] = OwnedCodePresentation(installedFolds.toList(), coverageFolds.toList(), inlay)
 
@@ -349,26 +354,19 @@ internal class NativeIndentedCodePresentationController(
     }
 
     private fun clearOwned() {
-        editor.withBatchedPresentation {
+        presentationBatch.run {
             completeNativePresentationCleanup(owned.keys.toList(), ::removeOwned)
         }
     }
 
     private fun removeOwned(key: CodeKey) = owned.retireNativeOwnedEntry(key) { presentation ->
         completeNativePresentationDisposal(
-            { editor.disposeInlayInPresentationBatch(presentation.inlay) },
+            { presentationBatch.disposeInlay(presentation.inlay) },
             { removeFolds(presentation.folds) },
         )
     }
 
-    private fun removeFolds(folds: List<FoldRegion>) {
-        if (editor.isDisposed || folds.none(FoldRegion::isValid)) return
-        editor.runAfterInlayBatchFolding {
-            completeNativePresentationCleanup(folds.asReversed()) { fold ->
-                if (fold.isValid) editor.foldingModel.removeFoldRegion(fold)
-            }
-        }
-    }
+    private fun removeFolds(folds: List<FoldRegion>) = presentationBatch.removeFolds(folds)
 
     private fun requireAlive() {
         check(!disposed) { "native indented-code presentation controller is disposed" }

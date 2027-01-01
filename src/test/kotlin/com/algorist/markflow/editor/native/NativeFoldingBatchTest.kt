@@ -4,11 +4,19 @@ import com.algorist.markflow.renderer.DerivedRendererRuntime
 import com.algorist.markflow.renderer.DerivedRendererRuntimeRequest
 import com.algorist.markflow.renderer.DerivedRendererRuntimeResult
 import com.algorist.markflow.settings.state.MarkFlowRuntimeSettings
+import com.intellij.openapi.editor.Editor
+import com.intellij.openapi.editor.EditorCustomElementRenderer
+import com.intellij.openapi.editor.FoldRegion
+import com.intellij.openapi.editor.Inlay
+import com.intellij.openapi.editor.InlayModel
 import com.intellij.openapi.editor.ex.FoldingListener
 import com.intellij.openapi.editor.ex.FoldingModelEx
+import com.intellij.openapi.editor.markup.TextAttributes
 import com.intellij.openapi.util.Disposer
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import com.intellij.util.ui.accessibility.ScreenReader
+import java.awt.Graphics
+import java.awt.Rectangle
 
 class NativeFoldingBatchTest : BasePlatformTestCase() {
 
@@ -23,8 +31,8 @@ class NativeFoldingBatchTest : BasePlatformTestCase() {
             smallBatches.apply,
             largeBatches.apply,
         )
-        assertTrue("12KB refresh batches should be <= 12 (was ${smallBatches.refresh})", smallBatches.refresh <= 12)
-        assertTrue("250KB refresh batches should be <= 12 (was ${largeBatches.refresh})", largeBatches.refresh <= 12)
+        assertTrue("12KB refresh batches must run and be <= 12 (was ${smallBatches.refresh})", smallBatches.refresh in 1..12)
+        assertTrue("250KB refresh batches must run and be <= 12 (was ${largeBatches.refresh})", largeBatches.refresh in 1..12)
         assertTrue("12KB dispose batches should be <= 12 (was ${smallBatches.dispose})", smallBatches.dispose <= 12)
         assertTrue("250KB dispose batches should be <= 12 (was ${largeBatches.dispose})", largeBatches.dispose <= 12)
     }
@@ -44,10 +52,12 @@ class NativeFoldingBatchTest : BasePlatformTestCase() {
         val initialStamp = doc.modificationStamp
         editor.caretModel.moveToOffset(2)
 
-        val listener = CountingFoldingListener()
+        val foldingListener = CountingFoldingListener()
+        val inlayListener = CountingInlayListener()
         val listenerLifetime = Disposer.newDisposable("standalone-blocks-batch-listener")
         Disposer.register(testRootDisposable, listenerLifetime)
-        (editor.foldingModel as FoldingModelEx).addListener(listener, listenerLifetime)
+        (editor.foldingModel as FoldingModelEx).addListener(foldingListener, listenerLifetime)
+        editor.inlayModel.addListener(inlayListener, listenerLifetime)
 
         val plan = NativeMarkdownProjectionPlanner.plan(ProjectionSnapshot.capture(doc, 1L))
         assertEquals(ProjectionPlanStatus.READY, plan.status)
@@ -56,32 +66,45 @@ class NativeFoldingBatchTest : BasePlatformTestCase() {
         val lists = NativeListPresentationController(editor)
         val tables = NativeTablePresentationController(editor)
         try {
-            listener.reset()
+            foldingListener.reset(); inlayListener.reset()
             blockQuotes.applyPlan(plan, richPresentationEnabled = true)
             assertEquals(60, blockQuotes.evidenceSnapshot().ownedInlays)
-            assertEquals("60 blockquotes must apply in 1 folding batch", 1, listener.batchEnds)
+            assertEquals("60 blockquotes must apply in 1 folding batch", 1, foldingListener.batchEnds)
+            assertEquals("60 blockquotes must apply in 1 inlay batch", 1, inlayListener.batchStarts)
 
-            listener.reset()
+            foldingListener.reset(); inlayListener.reset()
             lists.applyPlan(plan, richPresentationEnabled = true)
             assertEquals(60, lists.evidenceSnapshot().ownedInlays)
-            assertEquals("60 lists must apply in 1 folding batch", 1, listener.batchEnds)
+            assertEquals("60 lists must apply in 1 folding batch", 1, foldingListener.batchEnds)
+            assertEquals("60 lists must apply in 1 inlay batch", 1, inlayListener.batchStarts)
 
-            listener.reset()
+            foldingListener.reset(); inlayListener.reset()
             tables.applyPlan(plan)
             assertEquals(60, tables.evidenceSnapshot().ownedInlays)
-            assertEquals("60 tables must apply in 1 folding batch", 1, listener.batchEnds)
+            assertEquals("60 tables must apply in 1 folding batch", 1, foldingListener.batchEnds)
+            assertEquals("60 tables must apply in 1 inlay batch", 1, inlayListener.batchStarts)
 
-            listener.reset()
+            foldingListener.reset(); inlayListener.reset()
             blockQuotes.clearPresentation()
-            assertEquals("clearing 60 blockquotes must use 1 folding batch", 1, listener.batchEnds)
+            assertEquals("clearing 60 blockquotes must use 1 folding batch", 1, foldingListener.batchEnds)
+            assertEquals("clearing 60 blockquotes must use 1 inlay batch", 1, inlayListener.batchStarts)
+            assertEquals(0, blockQuotes.evidenceSnapshot().ownedInlays)
+            assertEquals(0, blockQuotes.evidenceSnapshot().ownedFolds)
 
-            listener.reset()
+            foldingListener.reset(); inlayListener.reset()
             lists.clearPresentation()
-            assertEquals("clearing 60 lists must use 1 folding batch", 1, listener.batchEnds)
+            assertEquals("clearing 60 lists must use 1 folding batch", 1, foldingListener.batchEnds)
+            assertEquals("clearing 60 lists must use 1 inlay batch", 1, inlayListener.batchStarts)
+            assertEquals(0, lists.evidenceSnapshot().ownedInlays)
+            assertEquals(0, lists.evidenceSnapshot().ownedFolds)
 
-            listener.reset()
+            foldingListener.reset(); inlayListener.reset()
             Disposer.dispose(tables)
-            assertEquals("disposing 60 tables must use 1 folding batch", 1, listener.batchEnds)
+            assertEquals("disposing 60 tables must use 1 folding batch", 1, foldingListener.batchEnds)
+            assertEquals("disposing 60 tables must use 1 inlay batch", 1, inlayListener.batchStarts)
+            assertEquals(0, tables.evidenceSnapshot().ownedInlays)
+            assertEquals(0, tables.evidenceSnapshot().ownedFolds)
+            assertEquals(0, editor.foldingModel.allFoldRegions.size)
 
             assertEquals(source, doc.text)
             assertEquals(initialStamp, doc.modificationStamp)
@@ -136,6 +159,74 @@ class NativeFoldingBatchTest : BasePlatformTestCase() {
         }
     }
 
+    fun testBatchRollsBackFoldsAndDisposesInlaysOnFailureAndAbort() {
+        val source = buildString { repeat(30) { i -> append("line-$i content\n") } }
+        myFixture.configureByText("folding-batch-rollback.md", source)
+        val editor = myFixture.editor
+        val doc = editor.document
+        val batch = NativePresentationBatch(editor)
+
+        val listener = CountingFoldingListener()
+        val listenerLifetime = Disposer.newDisposable("rollback-batch-listener")
+        Disposer.register(testRootDisposable, listenerLifetime)
+        (editor.foldingModel as FoldingModelEx).addListener(listener, listenerLifetime)
+
+        // Case A: an afterFolding step throws after an earlier step succeeded.
+        var keptInlay: Inlay<*>? = null
+        var keptFold: FoldRegion? = null
+        var rolledBackFold: FoldRegion? = null
+        val stepError = runCatching {
+            batch.run {
+                val f1 = checkNotNull(editor.foldingModel.addFoldRegion(doc.getLineStartOffset(0), doc.getLineEndOffset(0), ""))
+                val f2 = checkNotNull(editor.foldingModel.addFoldRegion(doc.getLineStartOffset(1), doc.getLineEndOffset(1), ""))
+                f1.isExpanded = false
+                f2.isExpanded = false
+                keptFold = f1
+                rolledBackFold = f2
+                batch.afterFolding(onAbort = { batch.removeFolds(listOf(f1)) }) {
+                    keptInlay = editor.inlayModel.addInlineElement(doc.getLineEndOffset(0), true, StubInlayRenderer)
+                }
+                batch.afterFolding(onAbort = { batch.removeFolds(listOf(f2)) }) {
+                    throw IllegalStateException("simulated inlay failure")
+                }
+            }
+        }.exceptionOrNull()
+        assertTrue(stepError is IllegalStateException)
+        assertTrue("successful step inlay must stay valid", keptInlay?.isValid == true)
+        assertTrue("successful step fold must stay valid", keptFold?.isValid == true)
+        assertFalse("failing step fold must be rolled back", rolledBackFold?.isValid == true)
+        keptInlay?.takeIf { it.isValid }?.dispose()
+        keptFold?.let { batch.removeFolds(listOf(it)) }
+        assertEquals(0, editor.foldingModel.allFoldRegions.size)
+
+        // Case B: aborted folding pass disposes queued inlays and rolls back 20 folds in ONE trailing batch.
+        val existingInlays = (0 until 5).map { i ->
+            checkNotNull(editor.inlayModel.addInlineElement(doc.getLineEndOffset(i), true, StubInlayRenderer))
+        }
+        val abortedFolds = mutableListOf<FoldRegion>()
+        listener.reset()
+        val abortError = runCatching {
+            batch.run {
+                existingInlays.forEach { batch.disposeInlay(it) }
+                repeat(20) { i ->
+                    val fold = checkNotNull(editor.foldingModel.addFoldRegion(doc.getLineStartOffset(i + 5), doc.getLineEndOffset(i + 5), ""))
+                    fold.isExpanded = false
+                    abortedFolds += fold
+                    batch.afterFolding(onAbort = { batch.removeFolds(listOf(fold)) }) {
+                        error("must never execute on aborted pass")
+                    }
+                }
+                throw IllegalStateException("simulated folding abort")
+            }
+        }.exceptionOrNull()
+        assertTrue(abortError is IllegalStateException)
+        assertTrue("queued inlays must be disposed even when folding aborts", existingInlays.all { !it.isValid })
+        assertTrue("all 20 aborted folds must be rolled back", abortedFolds.all { !it.isValid })
+        assertEquals(0, editor.foldingModel.allFoldRegions.size)
+        // 1 outer aborted batch + 1 trailing batched rollback = 2 total batch ends.
+        assertEquals("20 aborted rollbacks must execute in one trailing folding batch", 2, listener.batchEnds)
+    }
+
     fun testFoldRegionsOverlappingPreservesForeignFoldContainmentAndBlocking() {
         val source = buildString {
             append("# Title\n\n")
@@ -161,7 +252,7 @@ class NativeFoldingBatchTest : BasePlatformTestCase() {
         val indentedEnd = source.indexOf("\n\nTail paragraph")
         val headingEnd = doc.getLineEndOffset(0)
 
-        val foreignFolds = mutableListOf<com.intellij.openapi.editor.FoldRegion>()
+        val foreignFolds = mutableListOf<FoldRegion>()
         editor.foldingModel.runBatchFoldingOperationDoNotCollapseCaret {
             listOf(
                 0 to headingEnd,
@@ -205,7 +296,7 @@ class NativeFoldingBatchTest : BasePlatformTestCase() {
     private data class BatchCounts(val apply: Int, val refresh: Int, val dispose: Int)
 
     private fun measureFullControllerBatches(targetBytes: Int, fileName: String): BatchCounts {
-        val source = buildMixedCorpus(targetBytes = targetBytes)
+        val source = buildMixedMarkdownBenchmarkCorpus(targetBytes = targetBytes)
         myFixture.configureByText(fileName, source)
         val editor = myFixture.editor
         val doc = editor.document
@@ -254,9 +345,15 @@ class NativeFoldingBatchTest : BasePlatformTestCase() {
             assertEquals(source, doc.text)
             assertEquals(initialStamp, doc.modificationStamp)
 
+            val quotesBeforeRefresh = evidence.blockQuoteInlays
             listener.reset()
             editor.caretModel.moveToOffset(source.indexOf("Quoted line") + 2)
             val refreshBatches = listener.batchEnds
+            assertEquals(
+                "moving caret into blockquote must reveal that blockquote",
+                quotesBeforeRefresh - 1,
+                controller.evidenceSnapshot().blockQuoteInlays,
+            )
             assertEquals(source, doc.text)
             assertEquals(initialStamp, doc.modificationStamp)
 
@@ -290,6 +387,16 @@ class NativeFoldingBatchTest : BasePlatformTestCase() {
         settingsRevision = 1,
     )
 
+    private object StubInlayRenderer : EditorCustomElementRenderer {
+        override fun calcWidthInPixels(inlay: Inlay<*>): Int = 8
+        override fun paint(
+            inlay: Inlay<*>,
+            g: Graphics,
+            targetRegion: Rectangle,
+            textAttributes: TextAttributes,
+        ) = Unit
+    }
+
     private class CountingFoldingListener : FoldingListener {
         var batchEnds = 0
             private set
@@ -300,6 +407,19 @@ class NativeFoldingBatchTest : BasePlatformTestCase() {
 
         fun reset() {
             batchEnds = 0
+        }
+    }
+
+    private class CountingInlayListener : InlayModel.Listener {
+        var batchStarts = 0
+            private set
+
+        override fun onBatchModeStart(editor: Editor) {
+            batchStarts += 1
+        }
+
+        fun reset() {
+            batchStarts = 0
         }
     }
 
@@ -315,53 +435,5 @@ class NativeFoldingBatchTest : BasePlatformTestCase() {
 
     private object NoOpRawHtmlRenderer : NativeRawHtmlRenderer {
         override fun render(source: String, callback: (NativeRawHtmlRenderResult) -> Unit) = Unit
-    }
-
-    private fun buildMixedCorpus(targetBytes: Int): String {
-        val sb = StringBuilder(targetBytes + 2048)
-        var i = 0
-        while (sb.length < targetBytes) {
-            i++
-            sb.append(
-                """
-## Section $i
-
-Plain body prose with *emphasis*, **strong**, `inline code`, [link](https://example.com/$i), and a note.[^fn-$i]
-
-- item one $i
-- [x] done task $i
-
-> Quoted line $i with context.
-
-```kotlin
-fun sample$i(x: Int): Int = x + $i
-```
-
-    indented code line $i
-
-| Col A | Col B |
-| --- | --- |
-| val$i | desc$i |
-
-<div>raw block $i</div>
-
-Inline <span>html $i</span> text, ![img](img-$i.png), math ${'$'}a_{$i}+b_{$i}${'$'}, display:
-
-${'$'}${'$'}
-\int_0^1 x^{$i}\,dx
-${'$'}${'$'}
-
-```mermaid
-graph LR
-  A$i --> B$i
-```
-
-[^fn-$i]: Footnote definition $i.
-
-""".trimIndent()
-            )
-            sb.append("\n\n")
-        }
-        return sb.toString()
     }
 }

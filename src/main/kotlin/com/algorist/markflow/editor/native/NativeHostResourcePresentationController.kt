@@ -73,6 +73,7 @@ internal class NativeHostResourcePresentationController(
     private var navigationSnapshot: NavigationSnapshot? = null
     private val decodedImages = LinkedHashMap<ResourceKey, NativeLocalImageArtifact>()
     private val ownedImages = LinkedHashMap<ResourceKey, OwnedImagePresentation>()
+    private val presentationBatch = NativePresentationBatch(editor)
     private var disposed = false
     private var requestGeneration = 0L
     private var pendingImageLoads = 0
@@ -158,12 +159,12 @@ internal class NativeHostResourcePresentationController(
         // navigation authority; only successful parser-derived intents replace it.
         navigationSnapshot = null
         val nextResources = NativeHostResourceProjectionPlanner.plan(plan)
-        editor.withBatchedPresentation {
+        presentationBatch.run {
             clearOwnedImages()
             decodedImages.clear()
             currentPlanIdentity = plan.identity
             currentResources = nextResources
-            if (plan.status != ProjectionPlanStatus.READY || currentResources.isEmpty()) return@withBatchedPresentation
+            if (plan.status != ProjectionPlanStatus.READY || currentResources.isEmpty()) return@run
             applyImages(plan)
             if (publishNavigation) publishAppliedNavigation(plan)
         }
@@ -212,7 +213,7 @@ internal class NativeHostResourcePresentationController(
         ApplicationManager.getApplication().assertIsDispatchThread()
         if (plan.identity != currentPlanIdentity || !matchesCurrentIdentity(plan.identity)) return
 
-        editor.withBatchedPresentation {
+        presentationBatch.run {
             currentResources
                 .asSequence()
                 .filter { it.kind == NativeHostResourceKind.LOCAL_IMAGE }
@@ -353,13 +354,13 @@ internal class NativeHostResourcePresentationController(
             return
         }
 
-        editor.afterFoldingBatch(
-            onAbort = {
-                editor.runAfterInlayBatchFolding {
-                    if (installedFold.isValid) foldingModel.removeFoldRegion(installedFold)
-                }
-            },
+        presentationBatch.afterFolding(
+            onAbort = { presentationBatch.removeFolds(listOf(installedFold)) },
         ) {
+            if (disposed || !isCurrent(planIdentity) || isActive(projection) || ownedImages[key] != null) {
+                presentationBatch.removeFolds(listOf(installedFold))
+                return@afterFolding
+            }
             val inlay = editor.inlayModel.addBlockElement(
                 projection.sourceRange.endOffset,
                 true,
@@ -368,10 +369,8 @@ internal class NativeHostResourcePresentationController(
                 NativeLocalImageInlayRenderer(editor, artifact.image),
             )
             if (inlay == null) {
-                editor.runAfterInlayBatchFolding {
-                    if (installedFold.isValid) foldingModel.removeFoldRegion(installedFold)
-                }
-                return@afterFoldingBatch
+                presentationBatch.removeFolds(listOf(installedFold))
+                return@afterFolding
             }
             ownedImages[key] = OwnedImagePresentation(installedFold, inlay)
 
@@ -404,17 +403,17 @@ internal class NativeHostResourcePresentationController(
     }
 
     private fun clearOwnedImages() {
-        editor.withBatchedPresentation {
+        presentationBatch.run {
             completeNativePresentationCleanup(ownedImages.keys.toList(), ::removeOwnedImage)
         }
     }
 
     private fun removeOwnedImage(key: ResourceKey) = ownedImages.retireNativeOwnedEntry(key) { presentation ->
         completeNativePresentationDisposal(
-            { editor.disposeInlayInPresentationBatch(presentation.inlay) },
+            { presentationBatch.disposeInlay(presentation.inlay) },
             {
                 if (presentation.fold.isValid && !editor.isDisposed) {
-                    editor.foldingModel.runBatchFoldingOperationDoNotCollapseCaret {
+                    presentationBatch.runAfterInlayFolding {
                         if (presentation.fold.isValid) editor.foldingModel.removeFoldRegion(presentation.fold)
                     }
                 }

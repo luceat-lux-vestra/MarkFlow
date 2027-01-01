@@ -130,6 +130,7 @@ internal class NativeFootnotePresentationController(
     private var currentPlanIdentity: ProjectionSourceIdentity? = null
     private var currentModels = emptyList<NativeFootnotePresentationModel>()
     private val owned = LinkedHashMap<FootnoteKey, OwnedFootnotePresentation>()
+    private val presentationBatch = NativePresentationBatch(editor)
     private var mouseReveals = 0L
     private var accessibilityFallbacks = 0L
     private var disposed = false
@@ -157,14 +158,14 @@ internal class NativeFootnotePresentationController(
         requireAlive()
         ApplicationManager.getApplication().assertIsDispatchThread()
         val nextModels = NativeFootnoteProjectionPlanner.plan(plan)
-        editor.withBatchedPresentation {
+        presentationBatch.run {
             clearOwned()
             currentPlanIdentity = plan.identity
             currentModels = nextModels
-            if (plan.status != ProjectionPlanStatus.READY || currentModels.isEmpty()) return@withBatchedPresentation
+            if (plan.status != ProjectionPlanStatus.READY || currentModels.isEmpty()) return@run
             if (!richPresentationEnabled) {
                 accessibilityFallbacks += currentModels.size
-                return@withBatchedPresentation
+                return@run
             }
             var foreignFolds: ForeignFoldIndex? = null
             val getForeignFolds = { foreignFolds ?: snapshotForeignFolds().also { foreignFolds = it } }
@@ -178,10 +179,10 @@ internal class NativeFootnotePresentationController(
         if (disposed || editor.isDisposed) return
         ApplicationManager.getApplication().assertIsDispatchThread()
         if (plan.identity != currentPlanIdentity || !matchesCurrentIdentity(plan.identity)) return
-        editor.withBatchedPresentation {
+        presentationBatch.run {
             if (!richPresentationEnabled) {
                 clearOwned()
-                return@withBatchedPresentation
+                return@run
             }
 
             var foreignFolds: ForeignFoldIndex? = null
@@ -261,12 +262,16 @@ internal class NativeFootnotePresentationController(
             number = model.number,
             role = FootnoteRole.REFERENCE,
         )
-        editor.afterFoldingBatch(onAbort = { removeFold(fold) }) {
+        presentationBatch.afterFolding(onAbort = { removeFold(fold) }) {
+            if (disposed || !isCurrent(identity) || isActive(model) || owned[key] != null) {
+                removeFold(fold)
+                return@afterFolding
+            }
             val inlay = editor.inlayModel.addInlineElement(model.sourceRange.endOffset, true, renderer)
             if (inlay == null || !inlay.isValid) {
                 inlay?.takeIf { it.isValid }?.dispose()
                 removeFold(fold)
-                return@afterFoldingBatch
+                return@afterFolding
             }
 
             owned[key] = OwnedFootnotePresentation(
@@ -299,12 +304,16 @@ internal class NativeFootnotePresentationController(
             number = model.number,
             role = FootnoteRole.DEFINITION,
         )
-        editor.afterFoldingBatch(onAbort = { removeFold(fold) }) {
+        presentationBatch.afterFolding(onAbort = { removeFold(fold) }) {
+            if (disposed || !isCurrent(identity) || isActive(model) || owned[key] != null) {
+                removeFold(fold)
+                return@afterFolding
+            }
             val inlay = editor.inlayModel.addInlineElement(model.bodyRange.startOffset, false, renderer)
             if (inlay == null || !inlay.isValid) {
                 inlay?.takeIf { it.isValid }?.dispose()
                 removeFold(fold)
-                return@afterFoldingBatch
+                return@afterFolding
             }
 
             val highlighter = editor.markupModel.addRangeHighlighter(
@@ -450,14 +459,14 @@ internal class NativeFootnotePresentationController(
         }
 
     private fun clearOwned() {
-        editor.withBatchedPresentation {
+        presentationBatch.run {
             completeNativePresentationCleanup(owned.keys.toList(), ::removeOwned)
         }
     }
 
     private fun removeOwned(key: FootnoteKey) = owned.retireNativeOwnedEntry(key) { presentation ->
         completeNativePresentationDisposal(
-            { editor.disposeInlayInPresentationBatch(presentation.inlay) },
+            { presentationBatch.disposeInlay(presentation.inlay) },
             {
                 presentation.highlighter?.let { highlighter ->
                     if (highlighter.isValid && !editor.isDisposed) editor.markupModel.removeHighlighter(highlighter)
@@ -469,7 +478,7 @@ internal class NativeFootnotePresentationController(
 
     private fun removeFold(fold: FoldRegion) {
         if (editor.isDisposed || !fold.isValid) return
-        editor.runAfterInlayBatchFolding {
+        presentationBatch.runAfterInlayFolding {
             if (fold.isValid) editor.foldingModel.removeFoldRegion(fold)
         }
     }
