@@ -211,6 +211,49 @@ internal object NativeListProjectionPlanner {
             }
         }
 
+    private data class FirstLineContent(
+        val contentRange: ProjectionRange,
+        val lineEnd: Int,
+        val task: NativeTaskMarker?,
+    )
+
+    private fun firstLineContentFor(
+        source: String,
+        marker: ProjectionRange,
+        itemRange: ProjectionRange,
+    ): FirstLineContent? {
+        var start = skipHorizontalSpace(source, marker.endOffset, itemRange.endOffset)
+        var lineEnd = start
+        while (lineEnd < itemRange.endOffset && source[lineEnd] != '\n' && source[lineEnd] != '\r') lineEnd += 1
+        val end = trimHorizontalSpaceEnd(source, start, lineEnd)
+        if (end <= start) return null
+
+        val task = taskMarkerFor(source, start, end)
+        if (task != null) {
+            start = skipHorizontalSpace(source, task.markerRange.endOffset, end)
+            if (start >= end) return null
+        }
+        return FirstLineContent(ProjectionRange(start, end), lineEnd, task)
+    }
+
+    private fun skipHorizontalSpace(source: String, from: Int, limit: Int): Int {
+        var idx = from
+        while (idx < limit && (source[idx] == ' ' || source[idx] == '\t')) idx += 1
+        return idx
+    }
+
+    private fun trimHorizontalSpaceEnd(source: String, start: Int, end: Int): Int {
+        var idx = end
+        while (idx > start && (source[idx - 1] == ' ' || source[idx - 1] == '\t')) idx -= 1
+        return idx
+    }
+
+    private fun isValidMarker(marker: ProjectionRange, itemRange: ProjectionRange, source: String): Boolean =
+        marker.isInside(source) &&
+            itemRange.isInside(source) &&
+            marker.startOffset >= itemRange.startOffset &&
+            marker.endOffset <= itemRange.endOffset
+
     private fun rowFor(
         item: NativeProjection,
         depth: Int,
@@ -219,26 +262,9 @@ internal object NativeListProjectionPlanner {
         source: String,
     ): NativeListRow? {
         val marker = item.syntaxRanges.singleOrNull() ?: return null
-        if (!marker.isInside(source) || !item.sourceRange.isInside(source)) return null
-        if (marker.startOffset < item.sourceRange.startOffset || marker.endOffset > item.sourceRange.endOffset) return null
-
-        var start = marker.endOffset
-        while (start < item.sourceRange.endOffset && (source[start] == ' ' || source[start] == '\t')) start += 1
-
-        var lineEnd = start
-        while (lineEnd < item.sourceRange.endOffset && source[lineEnd] != '\n' && source[lineEnd] != '\r') lineEnd += 1
-        var end = lineEnd
-        while (end > start && (source[end - 1] == ' ' || source[end - 1] == '\t')) end -= 1
-        if (end <= start) return null
-
-        val task = taskMarkerFor(source, start, end)
-        if (task != null) {
-            start = task.markerRange.endOffset
-            while (start < end && (source[start] == ' ' || source[start] == '\t')) start += 1
-            if (start >= end) return null
-        }
-        val contentRange = ProjectionRange(start, end)
-        val text = source.substring(start, end)
+        if (!isValidMarker(marker, item.sourceRange, source)) return null
+        val firstLine = firstLineContentFor(source, marker, item.sourceRange) ?: return null
+        val contentRange = firstLine.contentRange
         val intersectingInline = inlineIndex.intersecting(contentRange)
         if (intersectingInline.any { !it.sourceRange.isInside(contentRange) }) return null
         val displayRuns = inlineRunsFor(source, contentRange, intersectingInline) ?: return null
@@ -250,7 +276,7 @@ internal object NativeListProjectionPlanner {
         }
         val continuations = continuationLinesFor(
             source = source,
-            start = lineEnd,
+            start = firstLine.lineEnd,
             end = item.sourceRange.endOffset,
             nestedRanges = nestedLists.map { it.sourceRange },
         ) ?: return null
@@ -260,10 +286,10 @@ internal object NativeListProjectionPlanner {
             contentRange = contentRange,
             depth = depth,
             marker = source.substring(marker.startOffset, marker.endOffset),
-            text = text,
+            text = source.substring(contentRange.startOffset, contentRange.endOffset),
             displayRuns = displayRuns,
             continuations = continuations,
-            task = task,
+            task = firstLine.task,
         )
     }
 

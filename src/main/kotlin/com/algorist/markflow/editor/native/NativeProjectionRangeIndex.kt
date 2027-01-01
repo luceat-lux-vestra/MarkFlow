@@ -6,20 +6,25 @@ package com.algorist.markflow.editor.native
  * These helpers preserve exact containment, boundary, ordering, and duplicate-range semantics of
  * the original nested-loop scans without allocating per-query whole-document copies.
  */
+private class IndexedProjection(
+    val index: Int,
+    val range: ProjectionRange,
+)
+
 internal fun filterTopLevelProjections(
     items: List<NativeProjection>,
     strictOnly: Boolean,
 ): List<NativeProjection> {
     if (items.size <= 1) return items
-    val sortedIndices = Array(items.size) { it }
-    sortedIndices.sortWith(
-        compareBy<Int> { items[it].sourceRange.startOffset }
-            .thenByDescending { items[it].sourceRange.endOffset }
-    )
+    val sorted = items.mapIndexed { idx, item -> IndexedProjection(idx, item.sourceRange) }
+        .sortedWith(
+            compareBy<IndexedProjection> { it.range.startOffset }
+                .thenByDescending { it.range.endOffset }
+        )
     val kept = if (strictOnly) {
-        markStrictTopLevel(items, sortedIndices)
+        markStrictTopLevel(items.size, sorted)
     } else {
-        markNonStrictTopLevel(items, sortedIndices)
+        markNonStrictTopLevel(items.size, sorted)
     }
     return buildList(items.size) {
         for (i in items.indices) {
@@ -29,15 +34,15 @@ internal fun filterTopLevelProjections(
 }
 
 private fun markStrictTopLevel(
-    items: List<NativeProjection>,
-    sortedIndices: Array<Int>,
+    size: Int,
+    sorted: List<IndexedProjection>,
 ): BooleanArray {
-    val kept = BooleanArray(items.size)
+    val kept = BooleanArray(size)
     var maxEndStrictBefore = Int.MIN_VALUE
     var currentStart = Int.MIN_VALUE
     var maxEndAtCurrentStart = Int.MIN_VALUE
-    for (idx in sortedIndices) {
-        val range = items[idx].sourceRange
+    for (entry in sorted) {
+        val range = entry.range
         if (range.startOffset != currentStart) {
             if (maxEndAtCurrentStart > maxEndStrictBefore) {
                 maxEndStrictBefore = maxEndAtCurrentStart
@@ -46,27 +51,26 @@ private fun markStrictTopLevel(
             maxEndAtCurrentStart = range.endOffset
         }
         if (range.endOffset > maxEndStrictBefore && range.endOffset >= maxEndAtCurrentStart) {
-            kept[idx] = true
+            kept[entry.index] = true
         }
     }
     return kept
 }
 
 private fun markNonStrictTopLevel(
-    items: List<NativeProjection>,
-    sortedIndices: Array<Int>,
+    size: Int,
+    sorted: List<IndexedProjection>,
 ): BooleanArray {
-    val kept = BooleanArray(items.size)
+    val kept = BooleanArray(size)
     var maxEnd = Int.MIN_VALUE
-    for (pos in sortedIndices.indices) {
-        val idx = sortedIndices[pos]
-        val range = items[idx].sourceRange
+    for (pos in sorted.indices) {
+        val entry = sorted[pos]
+        val range = entry.range
         // Equal ranges are adjacent under (start ASC, end DESC): the first duplicate is skipped
         // by dupWithNext and advances maxEnd, so every subsequent duplicate fails end > maxEnd.
-        val dupWithNext = pos + 1 < sortedIndices.size &&
-            items[sortedIndices[pos + 1]].sourceRange == range
+        val dupWithNext = pos + 1 < sorted.size && sorted[pos + 1].range == range
         if (range.endOffset > maxEnd && !dupWithNext) {
-            kept[idx] = true
+            kept[entry.index] = true
         }
         if (range.endOffset > maxEnd) maxEnd = range.endOffset
     }
