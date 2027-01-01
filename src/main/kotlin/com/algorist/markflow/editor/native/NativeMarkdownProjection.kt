@@ -156,9 +156,22 @@ internal data class NativeProjectionPlan(
     // comparison evidence for existing host intents, never a new resource-intent producer.
     val parserInlineDestinationRanges: Map<ProjectionRange, ProjectionRange> = emptyMap(),
     // Pre-extracted raw-HTML fragments from the single MarkdownParserManager AST pass (#739 P1-1).
-    // Null only for synthetic test plans constructed directly without NativeMarkdownProjectionPlanner.
+    // Null for DEGRADED_TO_SOURCE plans produced by NativeMarkdownProjectionPlanner and for
+    // synthetic test plans constructed directly without precomputed raw-HTML fragments.
     val rawHtmlProjections: List<NativeRawHtmlProjection>? = null,
 )
+
+internal fun parseMarkdownAst(source: CharSequence): ASTNode {
+    val parser = MarkdownParserManager.createMarkdownParser(
+        MarkdownParserManager.FLAVOUR,
+        assertionsEnabled = false,
+    )
+    return parser.parse(
+        MarkdownElementTypes.MARKDOWN_FILE,
+        source,
+        parseInlines = true,
+    )
+}
 
 /**
  * Snapshot-only Markdown projection planner for the native editor.
@@ -185,19 +198,19 @@ internal object NativeMarkdownProjectionPlanner {
         MarkdownElementTypes.AUTOLINK,
     )
 
-    fun plan(snapshot: ProjectionSnapshot): NativeProjectionPlan {
+    fun plan(snapshot: ProjectionSnapshot): NativeProjectionPlan =
+        plan(snapshot, ::parseMarkdownAst)
+
+    internal fun plan(
+        snapshot: ProjectionSnapshot,
+        parseAst: (CharSequence) -> ASTNode,
+        extractRawHtml: (ASTNode, String) -> List<NativeRawHtmlProjection> =
+            NativeRawHtmlProjectionPlanner::planFromAst,
+    ): NativeProjectionPlan {
         val source = snapshot.source
         val parserSource: CharSequence = source
         return try {
-            val parser = MarkdownParserManager.createMarkdownParser(
-                MarkdownParserManager.FLAVOUR,
-                assertionsEnabled = false,
-            )
-            val root = parser.parse(
-                MarkdownElementTypes.MARKDOWN_FILE,
-                parserSource,
-                parseInlines = true,
-            )
+            val root = parseAst(parserSource)
             val rangeAuthority = validateTree(root, source)
 
             // Recognition of a reference-shaped node is not proof of a resolved reference.
@@ -221,7 +234,12 @@ internal object NativeMarkdownProjectionPlanner {
                         .thenBy { it.sourceRange.endOffset }
                         .thenBy { it.kind.ordinal }
                 )
-            val rawHtmlProjections = NativeRawHtmlProjectionPlanner.planFromAst(root, source)
+            val rawHtmlProjections = try {
+                extractRawHtml(root, source)
+            } catch (failure: Exception) {
+                if (failure is ProcessCanceledException) throw failure
+                emptyList()
+            }
 
             NativeProjectionPlan(
                 identity = snapshot.identity,

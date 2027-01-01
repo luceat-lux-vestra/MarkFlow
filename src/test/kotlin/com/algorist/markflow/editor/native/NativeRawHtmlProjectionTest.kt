@@ -1,6 +1,8 @@
 package com.algorist.markflow.editor.native
 
+import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
+import org.intellij.markdown.ast.ASTNode
 
 class NativeRawHtmlProjectionTest : BasePlatformTestCase() {
     fun testSafeInlineAndBlockHtmlUseExactParserBackedSourceRanges() {
@@ -87,16 +89,22 @@ Inline <span data-kind="safe">HTML content</span> remains source text.
 
     fun testRawHtmlPlannerReusesSharedAstPassWithoutFallbackReparse() {
         val source = "Before <span>safe</span> after.\n\n<div>\n<p>block</p>\n</div>\n"
-        val before = NativeRawHtmlProjectionPlanner.fallbackParseCountForTest.get()
+        var parseCalls = 0
+        val countingParse: (CharSequence) -> ASTNode = { text ->
+            parseCalls += 1
+            parseMarkdownAst(text)
+        }
         val basePlan = NativeMarkdownProjectionPlanner.plan(
-            ProjectionSnapshot(ProjectionSourceIdentity(11L, source, 1L))
+            ProjectionSnapshot(ProjectionSourceIdentity(11L, source, 1L)),
+            parseAst = countingParse,
         )
         assertEquals(ProjectionPlanStatus.READY, basePlan.status)
         assertNotNull(basePlan.rawHtmlProjections)
+        assertEquals(1, parseCalls)
 
-        val reused = NativeRawHtmlProjectionPlanner.plan(basePlan)
+        val reused = NativeRawHtmlProjectionPlanner.plan(basePlan, parseAst = countingParse)
         assertSame(basePlan.rawHtmlProjections, reused)
-        assertEquals(before, NativeRawHtmlProjectionPlanner.fallbackParseCountForTest.get())
+        assertEquals(1, parseCalls)
 
         val synthetic = NativeProjectionPlan(
             identity = basePlan.identity,
@@ -104,9 +112,38 @@ Inline <span data-kind="safe">HTML content</span> remains source text.
             status = ProjectionPlanStatus.READY,
             rawHtmlProjections = null,
         )
-        val fallback = NativeRawHtmlProjectionPlanner.plan(synthetic)
+        val fallback = NativeRawHtmlProjectionPlanner.plan(synthetic, parseAst = countingParse)
         assertEquals(reused, fallback)
-        assertEquals(before + 1, NativeRawHtmlProjectionPlanner.fallbackParseCountForTest.get())
+        assertEquals(2, parseCalls)
+    }
+
+    fun testRawHtmlExtractionFailurePreservesReadyOrdinaryPlanAndRethrowsCancellation() {
+        val source = "# Heading\n\n**bold** and <span>inline</span>\n"
+        var parseCalls = 0
+        val countingParse: (CharSequence) -> ASTNode = { text ->
+            parseCalls += 1
+            parseMarkdownAst(text)
+        }
+
+        val plan = NativeMarkdownProjectionPlanner.plan(
+            ProjectionSnapshot(ProjectionSourceIdentity(19L, source, 1L)),
+            parseAst = countingParse,
+            extractRawHtml = { _, _ -> throw IllegalStateException("synthetic raw-html failure") },
+        )
+        assertEquals(ProjectionPlanStatus.READY, plan.status)
+        assertTrue(plan.projections.isNotEmpty())
+        assertEquals(emptyList<NativeRawHtmlProjection>(), plan.rawHtmlProjections)
+        assertTrue(NativeRawHtmlProjectionPlanner.plan(plan, parseAst = countingParse).isEmpty())
+        assertEquals(1, parseCalls)
+
+        val cancellation = runCatching {
+            NativeMarkdownProjectionPlanner.plan(
+                ProjectionSnapshot(ProjectionSourceIdentity(20L, source, 1L)),
+                parseAst = countingParse,
+                extractRawHtml = { _, _ -> throw ProcessCanceledException() },
+            )
+        }.exceptionOrNull()
+        assertTrue(cancellation is ProcessCanceledException)
     }
 
     fun testDegradedBasePlanIgnoresPrecomputedRawHtmlFragments() {
@@ -138,15 +175,21 @@ Inline <span data-kind="safe">HTML content</span> remains source text.
                 append("Extra prose padding line $i for realistic mixed markdown parsing overhead in editor buffers.\n\n")
             }
         }
-        val before = NativeRawHtmlProjectionPlanner.fallbackParseCountForTest.get()
+        var parseCalls = 0
+        val countingParse: (CharSequence) -> ASTNode = { text ->
+            parseCalls += 1
+            parseMarkdownAst(text)
+        }
         val basePlan = NativeMarkdownProjectionPlanner.plan(
-            ProjectionSnapshot(ProjectionSourceIdentity(42L, source, 2L))
+            ProjectionSnapshot(ProjectionSourceIdentity(42L, source, 2L)),
+            parseAst = countingParse,
         )
         assertEquals(ProjectionPlanStatus.READY, basePlan.status)
+        assertEquals(1, parseCalls)
 
-        val shared = NativeRawHtmlProjectionPlanner.plan(basePlan)
+        val shared = NativeRawHtmlProjectionPlanner.plan(basePlan, parseAst = countingParse)
         assertEquals(600, shared.size)
-        assertEquals(before, NativeRawHtmlProjectionPlanner.fallbackParseCountForTest.get())
+        assertEquals(1, parseCalls)
 
         val fallback = NativeRawHtmlProjectionPlanner.plan(
             NativeProjectionPlan(
@@ -154,10 +197,11 @@ Inline <span data-kind="safe">HTML content</span> remains source text.
                 projections = basePlan.projections,
                 status = ProjectionPlanStatus.READY,
                 rawHtmlProjections = null,
-            )
+            ),
+            parseAst = countingParse,
         )
         assertEquals(fallback, shared)
-        assertEquals(before + 1, NativeRawHtmlProjectionPlanner.fallbackParseCountForTest.get())
+        assertEquals(2, parseCalls)
     }
 
     private fun projections(source: String): List<NativeRawHtmlProjection> {

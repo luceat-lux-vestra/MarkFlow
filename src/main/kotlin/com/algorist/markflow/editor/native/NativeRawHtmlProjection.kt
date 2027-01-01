@@ -4,9 +4,7 @@ import com.intellij.openapi.progress.ProcessCanceledException
 import org.intellij.markdown.MarkdownElementTypes
 import org.intellij.markdown.MarkdownTokenTypes
 import org.intellij.markdown.ast.ASTNode
-import org.intellij.plugins.markdown.lang.parser.MarkdownParserManager
 import java.util.Locale
-import java.util.concurrent.atomic.AtomicInteger
 
 internal enum class NativeRawHtmlProjectionKind(val block: Boolean) {
     INLINE(false),
@@ -39,25 +37,18 @@ internal data class NativeRawHtmlProjection(
  * Unmatched/crossed/unknown token shapes simply remain exact source.
  */
 internal object NativeRawHtmlProjectionPlanner {
-    internal val fallbackParseCountForTest = AtomicInteger(0)
+    fun plan(basePlan: NativeProjectionPlan): List<NativeRawHtmlProjection> =
+        plan(basePlan, ::parseMarkdownAst)
 
-    fun plan(basePlan: NativeProjectionPlan): List<NativeRawHtmlProjection> {
+    internal fun plan(
+        basePlan: NativeProjectionPlan,
+        parseAst: (CharSequence) -> ASTNode,
+    ): List<NativeRawHtmlProjection> {
         if (basePlan.status != ProjectionPlanStatus.READY) return emptyList()
         basePlan.rawHtmlProjections?.let { return it }
         val source = basePlan.identity.source
-        val parserSource: CharSequence = source
         return try {
-            fallbackParseCountForTest.incrementAndGet()
-            val parser = MarkdownParserManager.createMarkdownParser(
-                MarkdownParserManager.FLAVOUR,
-                assertionsEnabled = false,
-            )
-            val root = parser.parse(
-                MarkdownElementTypes.MARKDOWN_FILE,
-                parserSource,
-                parseInlines = true,
-            )
-            planFromAst(root, source)
+            planFromAst(parseAst(source), source)
         } catch (failure: Exception) {
             if (failure is ProcessCanceledException) throw failure
             emptyList()
