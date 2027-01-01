@@ -263,13 +263,16 @@ class NativeProjectionRangeIndexTest : BasePlatformTestCase() {
         assertNull(controller.cachedSubPlansIdentityForTest())
     }
 
-    private fun buildMixedCorpus(targetBytes: Int): String {
-        val sb = StringBuilder(targetBytes + 2048)
-        var i = 0
-        while (sb.length < targetBytes) {
-            i++
-            sb.append(
-                """
+    private fun buildMixedCorpus(targetBytes: Int): String = buildMixedMarkdownBenchmarkCorpus(targetBytes)
+}
+
+internal fun buildMixedMarkdownBenchmarkCorpus(targetBytes: Int): String {
+    val sb = StringBuilder(targetBytes + 2048)
+    var i = 0
+    while (sb.length < targetBytes) {
+        i++
+        sb.append(
+            """
 ## Section $i
 
 Plain body prose with *emphasis*, **strong**, `inline code`, [link](https://example.com/$i), and a note.[^fn-$i]
@@ -305,9 +308,8 @@ graph LR
 [^fn-$i]: Footnote definition $i.
 
 """.trimIndent()
-            )
-            sb.append("\n\n")
-        }
-        return sb.toString()
+        )
+        sb.append("\n\n")
     }
+    return sb.toString()
 }

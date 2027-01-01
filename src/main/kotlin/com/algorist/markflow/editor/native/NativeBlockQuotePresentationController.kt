@@ -385,6 +385,7 @@ internal class NativeBlockQuotePresentationController(
     private var currentPlanIdentity: ProjectionSourceIdentity? = null
     private var currentModels = emptyList<NativeBlockQuoteModel>()
     private val owned = LinkedHashMap<BlockQuoteKey, OwnedBlockQuotePresentation>()
+    private val presentationBatch = NativePresentationBatch(editor)
     private var accessibilityFallbacks = 0L
     private var mouseReveals = 0L
     private var disposed = false
@@ -421,28 +422,33 @@ internal class NativeBlockQuotePresentationController(
     ) {
         requireAlive()
         ApplicationManager.getApplication().assertIsDispatchThread()
-        clearOwned()
-        currentPlanIdentity = plan.identity
-        currentModels = precomputedModels ?: NativeBlockQuoteProjectionPlanner.plan(plan)
-        if (plan.status != ProjectionPlanStatus.READY || currentModels.isEmpty()) return
-        if (!richPresentationEnabled) {
-            accessibilityFallbacks += currentModels.size
-            return
+        val nextModels = precomputedModels ?: NativeBlockQuoteProjectionPlanner.plan(plan)
+        presentationBatch.run {
+            clearOwned()
+            currentPlanIdentity = plan.identity
+            currentModels = nextModels
+            if (plan.status != ProjectionPlanStatus.READY || currentModels.isEmpty()) return@run
+            if (!richPresentationEnabled) {
+                accessibilityFallbacks += currentModels.size
+                return@run
+            }
+            currentModels.filterNot(::isActive).forEach { model -> installIfCurrent(plan.identity, model) }
         }
-        currentModels.filterNot(::isActive).forEach { model -> installIfCurrent(plan.identity, model) }
     }
 
     fun refreshActivity(plan: NativeProjectionPlan, richPresentationEnabled: Boolean) {
         if (disposed || editor.isDisposed) return
         ApplicationManager.getApplication().assertIsDispatchThread()
         if (plan.identity != currentPlanIdentity || !matchesCurrentIdentity(plan.identity)) return
-        if (!richPresentationEnabled) {
-            clearOwned()
-            return
-        }
-        currentModels.forEach { model ->
-            val key = BlockQuoteKey.of(model)
-            if (isActive(model)) removeOwned(key) else installIfCurrent(plan.identity, model)
+        presentationBatch.run {
+            if (!richPresentationEnabled) {
+                clearOwned()
+                return@run
+            }
+            currentModels.forEach { model ->
+                val key = BlockQuoteKey.of(model)
+                if (isActive(model)) removeOwned(key) else installIfCurrent(plan.identity, model)
+            }
         }
     }
 
@@ -497,7 +503,8 @@ internal class NativeBlockQuotePresentationController(
             foldRanges.forEach { range ->
                 if (!foldsInstalled) return@forEach
 
-                val coveredByForeignSyntaxFold = editor.foldingModel.allFoldRegions.firstOrNull { fold ->
+                val overlapping = editor.foldRegionsOverlapping(range.startOffset, range.endOffset)
+                val coveredByForeignSyntaxFold = overlapping.firstOrNull { fold ->
                     fold.isValid &&
                         !fold.isExpanded &&
                         fold.startOffset <= range.startOffset &&
@@ -511,7 +518,7 @@ internal class NativeBlockQuotePresentationController(
                     return@forEach
                 }
 
-                val overlappingForeignFold = editor.foldingModel.allFoldRegions.any { fold ->
+                val overlappingForeignFold = overlapping.any { fold ->
                     fold.isValid &&
                         fold.startOffset < range.endOffset &&
                         fold.endOffset > range.startOffset
@@ -545,29 +552,35 @@ internal class NativeBlockQuotePresentationController(
         }
         if (!foldsInstalled || coverageFolds.size != foldRanges.size) return
 
-        val renderer = NativeBlockQuoteInlayRenderer(editor, model)
-        val inlay = editor.inlayModel.addBlockElement(
-            model.sourceRange.endOffset,
-            true,
-            true,
-            0,
-            renderer,
-        )
-        if (inlay == null) {
-            removeFolds(installedFolds)
-            return
-        }
-        owned[key] = OwnedBlockQuotePresentation(
-            folds = installedFolds.toList(),
-            coverageFolds = coverageFolds.toList(),
-            inlay = inlay,
-        )
+        presentationBatch.afterFolding(onAbort = { removeFolds(installedFolds) }) {
+            if (disposed || !isCurrent(identity) || isActive(model) || owned[key] != null) {
+                removeFolds(installedFolds)
+                return@afterFolding
+            }
+            val renderer = NativeBlockQuoteInlayRenderer(editor, model)
+            val inlay = editor.inlayModel.addBlockElement(
+                model.sourceRange.endOffset,
+                true,
+                true,
+                0,
+                renderer,
+            )
+            if (inlay == null) {
+                removeFolds(installedFolds)
+                return@afterFolding
+            }
+            owned[key] = OwnedBlockQuotePresentation(
+                folds = installedFolds.toList(),
+                coverageFolds = coverageFolds.toList(),
+                inlay = inlay,
+            )
 
-        check(editor.document.modificationStamp == stampBefore) {
-            "native blockquote presentation changed the authoritative Document modification stamp"
-        }
-        check(editor.document.immutableCharSequence.toString() == sourceBefore) {
-            "native blockquote presentation changed the authoritative Document source"
+            check(editor.document.modificationStamp == stampBefore) {
+                "native blockquote presentation changed the authoritative Document modification stamp"
+            }
+            check(editor.document.immutableCharSequence.toString() == sourceBefore) {
+                "native blockquote presentation changed the authoritative Document source"
+            }
         }
     }
 
@@ -583,7 +596,7 @@ internal class NativeBlockQuotePresentationController(
         if (tailStart <= range.startOffset || tailStart >= range.endOffset) return null
 
         val boundaries = linkedSetOf(range.startOffset, tailStart, range.endOffset)
-        editor.foldingModel.allFoldRegions
+        editor.foldRegionsOverlapping(range.startOffset, range.endOffset)
             .asSequence()
             .filter(FoldRegion::isValid)
             .filter { fold -> fold.startOffset < range.endOffset && fold.endOffset > range.startOffset }
@@ -626,24 +639,19 @@ internal class NativeBlockQuotePresentationController(
     }
 
     private fun clearOwned() {
-        completeNativePresentationCleanup(owned.keys.toList(), ::removeOwned)
+        presentationBatch.run {
+            completeNativePresentationCleanup(owned.keys.toList(), ::removeOwned)
+        }
     }
 
     private fun removeOwned(key: BlockQuoteKey) = owned.retireNativeOwnedEntry(key) { presentation ->
         completeNativePresentationDisposal(
-            { if (presentation.inlay.isValid) presentation.inlay.dispose() },
+            { presentationBatch.disposeInlay(presentation.inlay) },
             { removeFolds(presentation.folds) },
         )
     }
 
-    private fun removeFolds(folds: List<FoldRegion>) {
-        if (editor.isDisposed || folds.none(FoldRegion::isValid)) return
-        editor.foldingModel.runBatchFoldingOperationDoNotCollapseCaret {
-            completeNativePresentationCleanup(folds.asReversed()) { fold ->
-                if (fold.isValid) editor.foldingModel.removeFoldRegion(fold)
-            }
-        }
-    }
+    private fun removeFolds(folds: List<FoldRegion>) = presentationBatch.removeFolds(folds)
 
     private fun requireAlive() {
         check(!disposed) { "native blockquote presentation controller is disposed" }

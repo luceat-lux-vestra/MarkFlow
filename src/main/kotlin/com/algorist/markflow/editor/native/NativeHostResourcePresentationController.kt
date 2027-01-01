@@ -73,6 +73,7 @@ internal class NativeHostResourcePresentationController(
     private var navigationSnapshot: NavigationSnapshot? = null
     private val decodedImages = LinkedHashMap<ResourceKey, NativeLocalImageArtifact>()
     private val ownedImages = LinkedHashMap<ResourceKey, OwnedImagePresentation>()
+    private val presentationBatch = NativePresentationBatch(editor)
     private var disposed = false
     private var requestGeneration = 0L
     private var pendingImageLoads = 0
@@ -157,13 +158,16 @@ internal class NativeHostResourcePresentationController(
         // Replacement, including degraded or failed planning, invalidates old
         // navigation authority; only successful parser-derived intents replace it.
         navigationSnapshot = null
-        clearOwnedImages()
-        decodedImages.clear()
-        currentPlanIdentity = plan.identity
-        currentResources = NativeHostResourceProjectionPlanner.plan(plan)
-        if (plan.status != ProjectionPlanStatus.READY || currentResources.isEmpty()) return
-        applyImages(plan)
-        if (publishNavigation) publishAppliedNavigation(plan)
+        val nextResources = NativeHostResourceProjectionPlanner.plan(plan)
+        presentationBatch.run {
+            clearOwnedImages()
+            decodedImages.clear()
+            currentPlanIdentity = plan.identity
+            currentResources = nextResources
+            if (plan.status != ProjectionPlanStatus.READY || currentResources.isEmpty()) return@run
+            applyImages(plan)
+            if (publishNavigation) publishAppliedNavigation(plan)
+        }
     }
 
     /** Parent publication happens only after the complete, still-current plan succeeds. */
@@ -209,17 +213,19 @@ internal class NativeHostResourcePresentationController(
         ApplicationManager.getApplication().assertIsDispatchThread()
         if (plan.identity != currentPlanIdentity || !matchesCurrentIdentity(plan.identity)) return
 
-        currentResources
-            .asSequence()
-            .filter { it.kind == NativeHostResourceKind.LOCAL_IMAGE }
-            .forEach { projection ->
-                val key = ResourceKey.of(projection)
-                if (isActive(projection)) {
-                    removeOwnedImage(key)
-                } else {
-                    decodedImages[key]?.let { artifact -> installIfCurrent(plan.identity, projection, artifact) }
+        presentationBatch.run {
+            currentResources
+                .asSequence()
+                .filter { it.kind == NativeHostResourceKind.LOCAL_IMAGE }
+                .forEach { projection ->
+                    val key = ResourceKey.of(projection)
+                    if (isActive(projection)) {
+                        removeOwnedImage(key)
+                    } else {
+                        decodedImages[key]?.let { artifact -> installIfCurrent(plan.identity, projection, artifact) }
+                    }
                 }
-            }
+        }
     }
 
     fun evidenceSnapshot(): NativeHostResourcePresentationEvidence = NativeHostResourcePresentationEvidence(
@@ -348,26 +354,32 @@ internal class NativeHostResourcePresentationController(
             return
         }
 
-        val inlay = editor.inlayModel.addBlockElement(
-            projection.sourceRange.endOffset,
-            true,
-            true,
-            0,
-            NativeLocalImageInlayRenderer(editor, artifact.image),
-        )
-        if (inlay == null) {
-            foldingModel.runBatchFoldingOperationDoNotCollapseCaret {
-                if (installedFold.isValid) foldingModel.removeFoldRegion(installedFold)
+        presentationBatch.afterFolding(
+            onAbort = { presentationBatch.removeFolds(listOf(installedFold)) },
+        ) {
+            if (disposed || !isCurrent(planIdentity) || isActive(projection) || ownedImages[key] != null) {
+                presentationBatch.removeFolds(listOf(installedFold))
+                return@afterFolding
             }
-            return
-        }
-        ownedImages[key] = OwnedImagePresentation(installedFold, inlay)
+            val inlay = editor.inlayModel.addBlockElement(
+                projection.sourceRange.endOffset,
+                true,
+                true,
+                0,
+                NativeLocalImageInlayRenderer(editor, artifact.image),
+            )
+            if (inlay == null) {
+                presentationBatch.removeFolds(listOf(installedFold))
+                return@afterFolding
+            }
+            ownedImages[key] = OwnedImagePresentation(installedFold, inlay)
 
-        check(document.modificationStamp == stampBefore) {
-            "native local-image presentation changed the authoritative Document modification stamp"
-        }
-        check(document.immutableCharSequence.toString() == sourceBefore) {
-            "native local-image presentation changed the authoritative Document source"
+            check(document.modificationStamp == stampBefore) {
+                "native local-image presentation changed the authoritative Document modification stamp"
+            }
+            check(document.immutableCharSequence.toString() == sourceBefore) {
+                "native local-image presentation changed the authoritative Document source"
+            }
         }
     }
 
@@ -391,15 +403,17 @@ internal class NativeHostResourcePresentationController(
     }
 
     private fun clearOwnedImages() {
-        completeNativePresentationCleanup(ownedImages.keys.toList(), ::removeOwnedImage)
+        presentationBatch.run {
+            completeNativePresentationCleanup(ownedImages.keys.toList(), ::removeOwnedImage)
+        }
     }
 
     private fun removeOwnedImage(key: ResourceKey) = ownedImages.retireNativeOwnedEntry(key) { presentation ->
         completeNativePresentationDisposal(
-            { if (presentation.inlay.isValid) presentation.inlay.dispose() },
+            { presentationBatch.disposeInlay(presentation.inlay) },
             {
                 if (presentation.fold.isValid && !editor.isDisposed) {
-                    editor.foldingModel.runBatchFoldingOperationDoNotCollapseCaret {
+                    presentationBatch.runAfterInlayFolding {
                         if (presentation.fold.isValid) editor.foldingModel.removeFoldRegion(presentation.fold)
                     }
                 }

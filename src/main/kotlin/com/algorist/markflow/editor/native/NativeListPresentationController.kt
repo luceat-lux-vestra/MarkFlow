@@ -465,6 +465,7 @@ internal class NativeListPresentationController(
     private var currentPlanIdentity: ProjectionSourceIdentity? = null
     private var currentModels = emptyList<NativeListModel>()
     private val owned = LinkedHashMap<ListKey, OwnedListPresentation>()
+    private val presentationBatch = NativePresentationBatch(editor)
     private var accessibilityFallbacks = 0L
     private var mouseReveals = 0L
     private var taskToggles = 0L
@@ -488,28 +489,35 @@ internal class NativeListPresentationController(
     fun applyPlan(plan: NativeProjectionPlan, richPresentationEnabled: Boolean) {
         requireAlive()
         ApplicationManager.getApplication().assertIsDispatchThread()
-        clearOwned()
-        currentPlanIdentity = plan.identity
-        currentModels = NativeListProjectionPlanner.plan(plan)
-        if (plan.status != ProjectionPlanStatus.READY || currentModels.isEmpty()) return
-        if (!richPresentationEnabled) {
-            accessibilityFallbacks += currentModels.size
-            return
+        val nextModels = NativeListProjectionPlanner.plan(plan)
+        presentationBatch.run {
+            clearOwned()
+            currentPlanIdentity = plan.identity
+            currentModels = nextModels
+            if (plan.status != ProjectionPlanStatus.READY || currentModels.isEmpty()) return@run
+            if (!richPresentationEnabled) {
+                accessibilityFallbacks += currentModels.size
+                return@run
+            }
+            currentModels.forEachIndexed { modelIndex, model ->
+                if (!isActive(model)) installIfCurrent(plan.identity, model, modelIndex)
+            }
         }
-        currentModels.filterNot(::isActive).forEach { installIfCurrent(plan.identity, it) }
     }
 
     fun refreshActivity(plan: NativeProjectionPlan, richPresentationEnabled: Boolean) {
         if (disposed || editor.isDisposed) return
         ApplicationManager.getApplication().assertIsDispatchThread()
         if (plan.identity != currentPlanIdentity || !matchesCurrentIdentity(plan.identity)) return
-        if (!richPresentationEnabled) {
-            clearOwned()
-            return
-        }
-        currentModels.forEach { model ->
-            val key = ListKey.of(model)
-            if (isActive(model)) removeOwned(key) else installIfCurrent(plan.identity, model)
+        presentationBatch.run {
+            if (!richPresentationEnabled) {
+                clearOwned()
+                return@run
+            }
+            currentModels.forEachIndexed { modelIndex, model ->
+                val key = ListKey.of(model)
+                if (isActive(model)) removeOwned(key) else installIfCurrent(plan.identity, model, modelIndex)
+            }
         }
     }
 
@@ -704,7 +712,7 @@ internal class NativeListPresentationController(
         return true
     }
 
-    private fun installIfCurrent(identity: ProjectionSourceIdentity, model: NativeListModel) {
+    private fun installIfCurrent(identity: ProjectionSourceIdentity, model: NativeListModel, modelIndex: Int) {
         if (!isCurrent(identity) || isActive(model)) return
         val key = ListKey.of(model)
         if (owned[key]?.let(::isFullyConcealed) == true) return
@@ -714,62 +722,73 @@ internal class NativeListPresentationController(
         val stampBefore = editor.document.modificationStamp
         val presentationRange = nativePresentationRangeWithFollowingBlankLine(model.sourceRange, sourceBefore)
         val foldRanges = listFoldRanges(model, presentationRange, sourceBefore) ?: return
+        val (installedFolds, coverageFolds) = installListFolds(model, foldRanges) ?: return
+
+        presentationBatch.afterFolding(onAbort = { removeFolds(installedFolds) }) {
+            if (disposed || !isCurrent(identity) || isActive(model) || owned[key] != null) {
+                removeFolds(installedFolds)
+                return@afterFolding
+            }
+            val renderer = NativeListInlayRenderer(editor, model)
+            // Compacting adjacent list groups can collapse every list anchor onto one visual line.
+            // IntelliJ orders ABOVE_LINE block inlays by ascending priority (lower = farther from the
+            // line), so assign negative source-order ranks: the first list stays visually first and
+            // later ordinary block inlays at the default priority remain after the compacted lists.
+            check(modelIndex in currentModels.indices && currentModels[modelIndex] === model) {
+                "native list model is not part of the current projection plan"
+            }
+            val presentationPriority = modelIndex - currentModels.size
+            // The verified following blank line may end exactly where the next Markdown block starts.
+            // showWhenFolded keeps the replacement allocated at that shared folded boundary; explicit
+            // priority above preserves document order when several such anchors share one visual line.
+            val inlay = editor.inlayModel.addBlockElement(
+                presentationRange.endOffset,
+                InlayProperties()
+                    .relatesToPrecedingText(true)
+                    .showAbove(true)
+                    .showWhenFolded(true)
+                    .priority(presentationPriority),
+                renderer,
+            )
+            if (inlay == null) {
+                removeFolds(installedFolds)
+                return@afterFolding
+            }
+            owned[key] = OwnedListPresentation(installedFolds, coverageFolds, inlay)
+
+            check(editor.document.modificationStamp == stampBefore) {
+                "native list presentation changed the authoritative Document modification stamp"
+            }
+            check(editor.document.immutableCharSequence.toString() == sourceBefore) {
+                "native list presentation changed the authoritative Document source"
+            }
+        }
+    }
+
+    private fun installListFolds(
+        model: NativeListModel,
+        foldRanges: List<ProjectionRange>,
+    ): Pair<List<FoldRegion>, List<FoldRegion>>? {
         val installedFolds = mutableListOf<FoldRegion>()
         val coverageFolds = mutableListOf<FoldRegion>()
         var foldsInstalled = true
-
         editor.foldingModel.runBatchFoldingOperationDoNotCollapseCaret {
-            foldRanges.forEach { range ->
-                if (!foldsInstalled) return@forEach
-                val coveredByForeignMarkerFold = editor.foldingModel.allFoldRegions.firstOrNull { fold ->
-                    fold.isValid &&
-                        !fold.isExpanded &&
-                        fold.startOffset <= range.startOffset &&
-                        fold.endOffset >= range.endOffset &&
-                        model.rows.any { row ->
-                            range.startOffset >= row.markerRange.startOffset &&
-                                range.endOffset <= row.markerRange.endOffset
-                        }
+            for (range in foldRanges) {
+                if (!foldsInstalled) break
+                val overlapping = editor.foldRegionsOverlapping(range.startOffset, range.endOffset)
+                val coveredByForeign = findForeignMarkerFold(overlapping, range, model)
+                if (coveredByForeign != null) {
+                    coverageFolds += coveredByForeign
+                    continue
                 }
-                if (coveredByForeignMarkerFold != null) {
-                    coverageFolds += coveredByForeignMarkerFold
-                    return@forEach
-                }
-
-                val blockingForeignFold = editor.foldingModel.allFoldRegions.any { fold ->
-                    if (
-                        !fold.isValid ||
-                        fold.startOffset >= range.endOffset ||
-                        fold.endOffset <= range.startOffset
-                    ) {
-                        return@any false
-                    }
-
-                    val containsRange =
-                        fold.startOffset <= range.startOffset && fold.endOffset >= range.endOffset
-                    val exactRange =
-                        fold.startOffset == range.startOffset && fold.endOffset == range.endOffset
-
-                    // IntelliJ may recreate an expanded whole-list fold after a one-character task
-                    // edit. A strictly nested MarkFlow fold is safe: we never mutate the foreign
-                    // region, and removing our fold later leaves the expanded exact source visible.
-                    // Exact collisions, partial overlaps and collapsed non-marker owners remain
-                    // fail-closed because MarkFlow could not guarantee independent source reveal.
-                    !fold.isExpanded || !containsRange || exactRange
-                }
-                if (blockingForeignFold) {
+                if (overlapping.any { isBlockingForeignListFold(it, range) }) {
                     foldsInstalled = false
-                    return@forEach
+                    break
                 }
-
-                val fold = editor.foldingModel.addFoldRegion(
-                    range.startOffset,
-                    range.endOffset,
-                    ZERO_WIDTH_PLACEHOLDER,
-                )
+                val fold = editor.foldingModel.addFoldRegion(range.startOffset, range.endOffset, ZERO_WIDTH_PLACEHOLDER)
                 if (fold == null) {
                     foldsInstalled = false
-                    return@forEach
+                    break
                 }
                 installedFolds += fold
                 coverageFolds += fold
@@ -784,40 +803,35 @@ internal class NativeListPresentationController(
                 coverageFolds.clear()
             }
         }
-        if (!foldsInstalled || coverageFolds.size != foldRanges.size) return
+        if (!foldsInstalled || coverageFolds.size != foldRanges.size) return null
+        return installedFolds.toList() to coverageFolds.toList()
+    }
 
-        val renderer = NativeListInlayRenderer(editor, model)
-        // Compacting adjacent list groups can collapse every list anchor onto one visual line.
-        // IntelliJ orders ABOVE_LINE block inlays by ascending priority (lower = farther from the
-        // line), so assign negative source-order ranks: the first list stays visually first and
-        // later ordinary block inlays at the default priority remain after the compacted lists.
-        val modelIndex = currentModels.indexOf(model)
-        check(modelIndex >= 0) { "native list model is not part of the current projection plan" }
-        val presentationPriority = modelIndex - currentModels.size
-        // The verified following blank line may end exactly where the next Markdown block starts.
-        // showWhenFolded keeps the replacement allocated at that shared folded boundary; explicit
-        // priority above preserves document order when several such anchors share one visual line.
-        val inlay = editor.inlayModel.addBlockElement(
-            presentationRange.endOffset,
-            InlayProperties()
-                .relatesToPrecedingText(true)
-                .showAbove(true)
-                .showWhenFolded(true)
-                .priority(presentationPriority),
-            renderer,
-        )
-        if (inlay == null) {
-            removeFolds(installedFolds)
-            return
-        }
-        owned[key] = OwnedListPresentation(installedFolds.toList(), coverageFolds.toList(), inlay)
+    private fun findForeignMarkerFold(
+        overlapping: List<FoldRegion>,
+        range: ProjectionRange,
+        model: NativeListModel,
+    ): FoldRegion? = overlapping.firstOrNull { fold ->
+        fold.isValid &&
+            !fold.isExpanded &&
+            fold.startOffset <= range.startOffset &&
+            fold.endOffset >= range.endOffset &&
+            model.rows.any { row ->
+                range.startOffset >= row.markerRange.startOffset &&
+                    range.endOffset <= row.markerRange.endOffset
+            }
+    }
 
-        check(editor.document.modificationStamp == stampBefore) {
-            "native list presentation changed the authoritative Document modification stamp"
+    private fun isBlockingForeignListFold(fold: FoldRegion, range: ProjectionRange): Boolean {
+        if (!fold.isValid || fold.startOffset >= range.endOffset || fold.endOffset <= range.startOffset) {
+            return false
         }
-        check(editor.document.immutableCharSequence.toString() == sourceBefore) {
-            "native list presentation changed the authoritative Document source"
-        }
+        val containsRange = fold.startOffset <= range.startOffset && fold.endOffset >= range.endOffset
+        val exactRange = fold.startOffset == range.startOffset && fold.endOffset == range.endOffset
+        // IntelliJ may recreate an expanded whole-list fold after a one-character task edit.
+        // A strictly nested MarkFlow fold is safe; exact collisions, partial overlaps, and
+        // collapsed non-marker owners remain fail-closed.
+        return !fold.isExpanded || !containsRange || exactRange
     }
 
     private fun listFoldRanges(
@@ -841,7 +855,7 @@ internal class NativeListPresentationController(
                 boundaries += tailStart
             }
         }
-        editor.foldingModel.allFoldRegions
+        editor.foldRegionsOverlapping(range.startOffset, range.endOffset)
             .asSequence()
             .filter(FoldRegion::isValid)
             .filter { fold -> fold.startOffset < range.endOffset && fold.endOffset > range.startOffset }
@@ -898,24 +912,19 @@ internal class NativeListPresentationController(
     }
 
     private fun clearOwned() {
-        completeNativePresentationCleanup(owned.keys.toList(), ::removeOwned)
+        presentationBatch.run {
+            completeNativePresentationCleanup(owned.keys.toList(), ::removeOwned)
+        }
     }
 
     private fun removeOwned(key: ListKey) = owned.retireNativeOwnedEntry(key) { presentation ->
         completeNativePresentationDisposal(
-            { if (presentation.inlay.isValid) presentation.inlay.dispose() },
+            { presentationBatch.disposeInlay(presentation.inlay) },
             { removeFolds(presentation.folds) },
         )
     }
 
-    private fun removeFolds(folds: List<FoldRegion>) {
-        if (editor.isDisposed || folds.none(FoldRegion::isValid)) return
-        editor.foldingModel.runBatchFoldingOperationDoNotCollapseCaret {
-            completeNativePresentationCleanup(folds.asReversed()) { fold ->
-                if (fold.isValid) editor.foldingModel.removeFoldRegion(fold)
-            }
-        }
-    }
+    private fun removeFolds(folds: List<FoldRegion>) = presentationBatch.removeFolds(folds)
 
     private fun requireAlive() {
         check(!disposed) { "native list presentation controller is disposed" }

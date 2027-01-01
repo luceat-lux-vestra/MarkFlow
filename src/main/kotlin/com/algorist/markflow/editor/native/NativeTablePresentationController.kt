@@ -425,6 +425,7 @@ internal class NativeTablePresentationController(
             handleMouseReveal(event)
         }
     }
+    private val presentationBatch = NativePresentationBatch(editor)
 
     init {
         ApplicationManager.getApplication().assertIsDispatchThread()
@@ -450,28 +451,33 @@ internal class NativeTablePresentationController(
     fun applyPlan(plan: NativeProjectionPlan) {
         requireAlive()
         ApplicationManager.getApplication().assertIsDispatchThread()
-        clearOwned()
-        currentPlanIdentity = plan.identity
-        currentModels = NativeTableProjectionPlanner.plan(plan)
-        if (plan.status != ProjectionPlanStatus.READY || currentModels.isEmpty()) return
-        if (!runCatching(richPresentationEnabled).getOrDefault(false)) {
-            accessibilityFallbacks += currentModels.size
-            return
+        val nextModels = NativeTableProjectionPlanner.plan(plan)
+        presentationBatch.run {
+            clearOwned()
+            currentPlanIdentity = plan.identity
+            currentModels = nextModels
+            if (plan.status != ProjectionPlanStatus.READY || currentModels.isEmpty()) return@run
+            if (!runCatching(richPresentationEnabled).getOrDefault(false)) {
+                accessibilityFallbacks += currentModels.size
+                return@run
+            }
+            currentModels.filterNot(::isActive).forEach { model -> installIfCurrent(plan.identity, model) }
         }
-        currentModels.filterNot(::isActive).forEach { model -> installIfCurrent(plan.identity, model) }
     }
 
     fun refreshActivity(plan: NativeProjectionPlan) {
         if (disposed || editor.isDisposed) return
         ApplicationManager.getApplication().assertIsDispatchThread()
         if (plan.identity != currentPlanIdentity || !matchesCurrentIdentity(plan.identity)) return
-        if (!runCatching(richPresentationEnabled).getOrDefault(false)) {
-            clearOwned()
-            return
-        }
-        currentModels.forEach { model ->
-            val key = TableKey.of(model)
-            if (isActive(model)) removeOwned(key) else installIfCurrent(plan.identity, model)
+        presentationBatch.run {
+            if (!runCatching(richPresentationEnabled).getOrDefault(false)) {
+                clearOwned()
+                return@run
+            }
+            currentModels.forEach { model ->
+                val key = TableKey.of(model)
+                if (isActive(model)) removeOwned(key) else installIfCurrent(plan.identity, model)
+            }
         }
     }
 
@@ -564,25 +570,31 @@ internal class NativeTablePresentationController(
         }
         if (!foldsInstalled || installedFolds.size != foldRanges.size) return
 
-        val renderer = NativeTableInlayRenderer(editor, model)
-        val inlay = editor.inlayModel.addBlockElement(
-            model.sourceRange.endOffset,
-            true,
-            true,
-            0,
-            renderer,
-        )
-        if (inlay == null) {
-            removeFolds(installedFolds)
-            return
-        }
-        owned[key] = OwnedTablePresentation(installedFolds.toList(), inlay)
+        presentationBatch.afterFolding(onAbort = { removeFolds(installedFolds) }) {
+            if (disposed || !isCurrent(identity) || isActive(model) || owned[key] != null) {
+                removeFolds(installedFolds)
+                return@afterFolding
+            }
+            val renderer = NativeTableInlayRenderer(editor, model)
+            val inlay = editor.inlayModel.addBlockElement(
+                model.sourceRange.endOffset,
+                true,
+                true,
+                0,
+                renderer,
+            )
+            if (inlay == null) {
+                removeFolds(installedFolds)
+                return@afterFolding
+            }
+            owned[key] = OwnedTablePresentation(installedFolds.toList(), inlay)
 
-        check(editor.document.modificationStamp == stampBefore) {
-            "native table presentation changed the authoritative Document modification stamp"
-        }
-        check(editor.document.immutableCharSequence.toString() == sourceBefore) {
-            "native table presentation changed the authoritative Document source"
+            check(editor.document.modificationStamp == stampBefore) {
+                "native table presentation changed the authoritative Document modification stamp"
+            }
+            check(editor.document.immutableCharSequence.toString() == sourceBefore) {
+                "native table presentation changed the authoritative Document source"
+            }
         }
     }
 
@@ -617,24 +629,19 @@ internal class NativeTablePresentationController(
     }
 
     private fun clearOwned() {
-        completeNativePresentationCleanup(owned.keys.toList(), ::removeOwned)
+        presentationBatch.run {
+            completeNativePresentationCleanup(owned.keys.toList(), ::removeOwned)
+        }
     }
 
     private fun removeOwned(key: TableKey) = owned.retireNativeOwnedEntry(key) { presentation ->
         completeNativePresentationDisposal(
-            { if (presentation.inlay.isValid) presentation.inlay.dispose() },
+            { presentationBatch.disposeInlay(presentation.inlay) },
             { removeFolds(presentation.folds) },
         )
     }
 
-    private fun removeFolds(folds: List<FoldRegion>) {
-        if (editor.isDisposed || folds.none(FoldRegion::isValid)) return
-        editor.foldingModel.runBatchFoldingOperationDoNotCollapseCaret {
-            completeNativePresentationCleanup(folds.asReversed()) { fold ->
-                if (fold.isValid) editor.foldingModel.removeFoldRegion(fold)
-            }
-        }
-    }
+    private fun removeFolds(folds: List<FoldRegion>) = presentationBatch.removeFolds(folds)
 
     private fun requireAlive() {
         check(!disposed) { "native table presentation controller is disposed" }

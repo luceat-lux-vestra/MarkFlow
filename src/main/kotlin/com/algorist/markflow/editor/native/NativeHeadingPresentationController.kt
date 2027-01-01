@@ -144,6 +144,7 @@ internal class NativeHeadingPresentationController(
     private var currentModels = emptyList<NativeHeadingModel>()
     private val owned = LinkedHashMap<HeadingKey, OwnedHeadingPresentation>()
     private val customOwned = LinkedHashMap<HeadingKey, CustomFoldRegion>()
+    private val presentationBatch = NativePresentationBatch(editor)
     private var accessibilityFallbacks = 0L
     private var mouseReveals = 0L
     private var disposed = false
@@ -170,28 +171,33 @@ internal class NativeHeadingPresentationController(
     fun applyPlan(plan: NativeProjectionPlan, richPresentationEnabled: Boolean) {
         requireAlive()
         ApplicationManager.getApplication().assertIsDispatchThread()
-        clearOwned()
-        currentPlanIdentity = plan.identity
-        currentModels = NativeHeadingProjectionPlanner.plan(plan)
-        if (plan.status != ProjectionPlanStatus.READY || currentModels.isEmpty()) return
-        if (!richPresentationEnabled) {
-            accessibilityFallbacks += currentModels.size
-            return
+        val nextModels = NativeHeadingProjectionPlanner.plan(plan)
+        presentationBatch.run {
+            clearOwned()
+            currentPlanIdentity = plan.identity
+            currentModels = nextModels
+            if (plan.status != ProjectionPlanStatus.READY || currentModels.isEmpty()) return@run
+            if (!richPresentationEnabled) {
+                accessibilityFallbacks += currentModels.size
+                return@run
+            }
+            currentModels.filterNot(::isActive).forEach { model -> installIfCurrent(plan.identity, model) }
         }
-        currentModels.filterNot(::isActive).forEach { model -> installIfCurrent(plan.identity, model) }
     }
 
     fun refreshActivity(plan: NativeProjectionPlan, richPresentationEnabled: Boolean) {
         if (disposed || editor.isDisposed) return
         ApplicationManager.getApplication().assertIsDispatchThread()
         if (plan.identity != currentPlanIdentity || !matchesCurrentIdentity(plan.identity)) return
-        if (!richPresentationEnabled) {
-            clearOwned()
-            return
-        }
-        currentModels.forEach { model ->
-            val key = HeadingKey.of(model)
-            if (isActive(model)) removeOwned(key) else installIfCurrent(plan.identity, model)
+        presentationBatch.run {
+            if (!richPresentationEnabled) {
+                clearOwned()
+                return@run
+            }
+            currentModels.forEach { model ->
+                val key = HeadingKey.of(model)
+                if (isActive(model)) removeOwned(key) else installIfCurrent(plan.identity, model)
+            }
         }
     }
 
@@ -316,7 +322,7 @@ internal class NativeHeadingPresentationController(
         if (!isCurrent(identity) || isActive(model) ||
             model.level != 1 || model.sourceRange.startOffset != 0 ||
             lineSpan.first != 0) return
-        val foreign = editor.foldingModel.allFoldRegions.any { fold ->
+        val foreign = editor.foldRegionsOverlapping(model.sourceRange.startOffset, model.sourceRange.endOffset).any { fold ->
             fold.isValid && fold.isExpanded &&
                 fold !is CustomFoldRegion &&
                 fold.startOffset == model.sourceRange.startOffset &&
@@ -353,18 +359,24 @@ internal class NativeHeadingPresentationController(
             removeFolds(listOf(fold))
             return
         }
-        val inline = editor.inlayModel.addInlineElement(foldEnd, true, renderer)
-        if (inline == null || !inline.isValid) {
-            inline?.takeIf { it.isValid }?.dispose()
-            removeFolds(listOf(fold))
-            return
-        }
-        owned[key] = OwnedHeadingPresentation(
-            folds = listOf(fold), coverageFolds = listOf(fold), inlay = inline
-        )
-        check(doc.modificationStamp == originalStamp &&
-            doc.immutableCharSequence.toString() == originalText) {
-            "co-start H1 inline fallback mutated authoritative source"
+        presentationBatch.afterFolding(onAbort = { removeFolds(listOf(fold)) }) {
+            if (disposed || !isCurrent(identity) || isActive(model) || owned[key] != null) {
+                removeFolds(listOf(fold))
+                return@afterFolding
+            }
+            val inline = editor.inlayModel.addInlineElement(foldEnd, true, renderer)
+            if (inline == null || !inline.isValid) {
+                inline?.takeIf { it.isValid }?.dispose()
+                removeFolds(listOf(fold))
+                return@afterFolding
+            }
+            owned[key] = OwnedHeadingPresentation(
+                folds = listOf(fold), coverageFolds = listOf(fold), inlay = inline
+            )
+            check(doc.modificationStamp == originalStamp &&
+                doc.immutableCharSequence.toString() == originalText) {
+                "co-start H1 inline fallback mutated authoritative source"
+            }
         }
     }
 
@@ -388,14 +400,16 @@ internal class NativeHeadingPresentationController(
     }
 
     private fun clearOwned() {
-        completeNativePresentationCleanup((owned.keys + customOwned.keys).toSet(), ::removeOwned)
+        presentationBatch.run {
+            completeNativePresentationCleanup((owned.keys + customOwned.keys).toSet(), ::removeOwned)
+        }
     }
 
     private fun removeOwned(key: HeadingKey) = completeNativePresentationDisposal(
         {
             owned.retireNativeOwnedEntry(key) { presentation ->
                 completeNativePresentationDisposal(
-                    { if (presentation.inlay.isValid) presentation.inlay.dispose() },
+                    { presentationBatch.disposeInlay(presentation.inlay) },
                     { removeFolds(presentation.folds) },
                 )
             }
@@ -403,7 +417,7 @@ internal class NativeHeadingPresentationController(
         {
             customOwned.retireNativeOwnedEntry(key) { region ->
                 if (region.isValid && !editor.isDisposed) {
-                    editor.foldingModel.runBatchFoldingOperationDoNotCollapseCaret {
+                    presentationBatch.runAfterInlayFolding {
                         if (region.isValid) editor.foldingModel.removeFoldRegion(region)
                     }
                 }
@@ -411,14 +425,7 @@ internal class NativeHeadingPresentationController(
         },
     )
 
-    private fun removeFolds(folds: List<FoldRegion>) {
-        if (editor.isDisposed || folds.none(FoldRegion::isValid)) return
-        editor.foldingModel.runBatchFoldingOperationDoNotCollapseCaret {
-            completeNativePresentationCleanup(folds.asReversed()) { fold ->
-                if (fold.isValid) editor.foldingModel.removeFoldRegion(fold)
-            }
-        }
-    }
+    private fun removeFolds(folds: List<FoldRegion>) = presentationBatch.removeFolds(folds)
 
     private fun requireAlive() {
         check(!disposed) { "native heading presentation controller is disposed" }
