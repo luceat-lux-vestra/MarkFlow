@@ -85,6 +85,81 @@ Inline <span data-kind="safe">HTML content</span> remains source text.
         assertTrue(NativeRawHtmlProjectionPlanner.plan(degraded).isEmpty())
     }
 
+    fun testRawHtmlPlannerReusesSharedAstPassWithoutFallbackReparse() {
+        val source = "Before <span>safe</span> after.\n\n<div>\n<p>block</p>\n</div>\n"
+        val before = NativeRawHtmlProjectionPlanner.fallbackParseCountForTest.get()
+        val basePlan = NativeMarkdownProjectionPlanner.plan(
+            ProjectionSnapshot(ProjectionSourceIdentity(11L, source, 1L))
+        )
+        assertEquals(ProjectionPlanStatus.READY, basePlan.status)
+        assertNotNull(basePlan.rawHtmlProjections)
+
+        val reused = NativeRawHtmlProjectionPlanner.plan(basePlan)
+        assertSame(basePlan.rawHtmlProjections, reused)
+        assertEquals(before, NativeRawHtmlProjectionPlanner.fallbackParseCountForTest.get())
+
+        val synthetic = NativeProjectionPlan(
+            identity = basePlan.identity,
+            projections = basePlan.projections,
+            status = ProjectionPlanStatus.READY,
+            rawHtmlProjections = null,
+        )
+        val fallback = NativeRawHtmlProjectionPlanner.plan(synthetic)
+        assertEquals(reused, fallback)
+        assertEquals(before + 1, NativeRawHtmlProjectionPlanner.fallbackParseCountForTest.get())
+    }
+
+    fun testDegradedBasePlanIgnoresPrecomputedRawHtmlFragments() {
+        val source = "<span>safe</span>"
+        val precomputed = listOf(
+            NativeRawHtmlProjection(
+                kind = NativeRawHtmlProjectionKind.INLINE,
+                sourceRange = ProjectionRange(0, source.length),
+                source = source,
+            )
+        )
+        val degraded = NativeProjectionPlan(
+            identity = ProjectionSourceIdentity(1L, source, 1L),
+            projections = emptyList(),
+            status = ProjectionPlanStatus.DEGRADED_TO_SOURCE,
+            failureClass = "synthetic",
+            rawHtmlProjections = precomputed,
+        )
+
+        assertTrue(NativeRawHtmlProjectionPlanner.plan(degraded).isEmpty())
+    }
+
+    fun testLargeDocumentSharedAstPassMatchesFallbackExactly() {
+        val source = buildString {
+            repeat(300) { i ->
+                append("## Section $i\n\n")
+                append("Paragraph $i with <span>inline $i</span> and filler text to reach large document size.\n\n")
+                append("<div class=\"box\">\n<p>Block HTML payload $i repeated for sizing context and fidelity.</p>\n</div>\n\n")
+                append("Extra prose padding line $i for realistic mixed markdown parsing overhead in editor buffers.\n\n")
+            }
+        }
+        val before = NativeRawHtmlProjectionPlanner.fallbackParseCountForTest.get()
+        val basePlan = NativeMarkdownProjectionPlanner.plan(
+            ProjectionSnapshot(ProjectionSourceIdentity(42L, source, 2L))
+        )
+        assertEquals(ProjectionPlanStatus.READY, basePlan.status)
+
+        val shared = NativeRawHtmlProjectionPlanner.plan(basePlan)
+        assertEquals(600, shared.size)
+        assertEquals(before, NativeRawHtmlProjectionPlanner.fallbackParseCountForTest.get())
+
+        val fallback = NativeRawHtmlProjectionPlanner.plan(
+            NativeProjectionPlan(
+                identity = basePlan.identity,
+                projections = basePlan.projections,
+                status = ProjectionPlanStatus.READY,
+                rawHtmlProjections = null,
+            )
+        )
+        assertEquals(fallback, shared)
+        assertEquals(before + 1, NativeRawHtmlProjectionPlanner.fallbackParseCountForTest.get())
+    }
+
     private fun projections(source: String): List<NativeRawHtmlProjection> {
         val base = NativeMarkdownProjectionPlanner.plan(
             ProjectionSnapshot(

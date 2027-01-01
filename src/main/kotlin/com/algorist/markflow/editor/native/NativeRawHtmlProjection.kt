@@ -6,6 +6,7 @@ import org.intellij.markdown.MarkdownTokenTypes
 import org.intellij.markdown.ast.ASTNode
 import org.intellij.plugins.markdown.lang.parser.MarkdownParserManager
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 
 internal enum class NativeRawHtmlProjectionKind(val block: Boolean) {
     INLINE(false),
@@ -38,11 +39,15 @@ internal data class NativeRawHtmlProjection(
  * Unmatched/crossed/unknown token shapes simply remain exact source.
  */
 internal object NativeRawHtmlProjectionPlanner {
+    internal val fallbackParseCountForTest = AtomicInteger(0)
+
     fun plan(basePlan: NativeProjectionPlan): List<NativeRawHtmlProjection> {
         if (basePlan.status != ProjectionPlanStatus.READY) return emptyList()
+        basePlan.rawHtmlProjections?.let { return it }
         val source = basePlan.identity.source
         val parserSource: CharSequence = source
         return try {
+            fallbackParseCountForTest.incrementAndGet()
             val parser = MarkdownParserManager.createMarkdownParser(
                 MarkdownParserManager.FLAVOUR,
                 assertionsEnabled = false,
@@ -52,20 +57,23 @@ internal object NativeRawHtmlProjectionPlanner {
                 parserSource,
                 parseInlines = true,
             )
-            buildList {
-                collect(root, source, this)
-            }
-                .sortedWith(
-                    compareBy<NativeRawHtmlProjection> { it.sourceRange.startOffset }
-                        .thenBy { it.sourceRange.endOffset }
-                        .thenBy { it.kind.ordinal }
-                )
-                .filterNonOverlapping()
+            planFromAst(root, source)
         } catch (failure: Exception) {
             if (failure is ProcessCanceledException) throw failure
             emptyList()
         }
     }
+
+    internal fun planFromAst(root: ASTNode, source: String): List<NativeRawHtmlProjection> =
+        buildList {
+            collect(root, source, this)
+        }
+            .sortedWith(
+                compareBy<NativeRawHtmlProjection> { it.sourceRange.startOffset }
+                    .thenBy { it.sourceRange.endOffset }
+                    .thenBy { it.kind.ordinal }
+            )
+            .filterNonOverlapping()
 
     private fun collect(
         node: ASTNode,

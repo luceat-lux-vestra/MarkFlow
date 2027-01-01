@@ -155,6 +155,9 @@ internal data class NativeProjectionPlan(
     // Exact parser-selected inline destination for an IMAGE or LINK source range. This is
     // comparison evidence for existing host intents, never a new resource-intent producer.
     val parserInlineDestinationRanges: Map<ProjectionRange, ProjectionRange> = emptyMap(),
+    // Pre-extracted raw-HTML fragments from the single MarkdownParserManager AST pass (#739 P1-1).
+    // Null only for synthetic test plans constructed directly without NativeMarkdownProjectionPlanner.
+    val rawHtmlProjections: List<NativeRawHtmlProjection>? = null,
 )
 
 /**
@@ -218,6 +221,7 @@ internal object NativeMarkdownProjectionPlanner {
                         .thenBy { it.sourceRange.endOffset }
                         .thenBy { it.kind.ordinal }
                 )
+            val rawHtmlProjections = NativeRawHtmlProjectionPlanner.planFromAst(root, source)
 
             NativeProjectionPlan(
                 identity = snapshot.identity,
@@ -227,6 +231,7 @@ internal object NativeMarkdownProjectionPlanner {
                 parserLiteralCodeRanges = rangeAuthority.literalCode,
                 parserOwnedImageRanges = rangeAuthority.images,
                 parserInlineDestinationRanges = rangeAuthority.inlineDestinations,
+                rawHtmlProjections = rawHtmlProjections,
             )
         } catch (failure: Exception) {
             if (failure is ProcessCanceledException) throw failure
