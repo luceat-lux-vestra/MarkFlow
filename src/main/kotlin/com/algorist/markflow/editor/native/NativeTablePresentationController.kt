@@ -140,9 +140,8 @@ internal object NativeTableProjectionPlanner {
                     return@mapNotNull null
                 }
                 if (!fitsGridBudget(tableRows.size, alignments.size)) return@mapNotNull null
-                val tableInlines = inlineIndex.intersecting(table.sourceRange)
                 val rowModels = tableRows.map { row ->
-                    row.toTableRow(source, tableInlines, alignments.size) ?: return@mapNotNull null
+                    row.toTableRow(source, inlineIndex, alignments.size) ?: return@mapNotNull null
                 }
                 NativeTableModel(table.sourceRange, rowModels, alignments)
             }
@@ -154,7 +153,7 @@ internal object NativeTableProjectionPlanner {
 
     private fun NativeProjection.toTableRow(
         source: String,
-        inlineProjections: List<NativeProjection>,
+        inlineIndex: SortedRangeIndex<NativeProjection>,
         columnCount: Int,
     ): NativeTableRowModel? {
         val metadata = tableMetadata as? NativeTableProjectionMetadata.Row ?: return null
@@ -174,7 +173,7 @@ internal object NativeTableProjectionPlanner {
             val range = slot.sourceRange
             if (range != null) {
                 if (range.startOffset != slot.sourceAnchorOffset || !range.isInside(sourceRange)) return null
-                tableCellFor(source, range, inlineProjections) ?: return null
+                tableCellFor(source, range, inlineIndex) ?: return null
             } else {
                 // Only a real empty cell between adjacent pipes gets a source caret anchor.
                 val anchor = slot.sourceAnchorOffset
@@ -212,7 +211,7 @@ internal object NativeTableProjectionPlanner {
     private fun tableCellFor(
         source: String,
         sourceRange: ProjectionRange,
-        inlineProjections: List<NativeProjection>,
+        inlineIndex: SortedRangeIndex<NativeProjection>,
     ): NativeTableCellModel? {
         if (!sourceRange.isInside(source)) return null
         var start = sourceRange.startOffset
@@ -225,9 +224,7 @@ internal object NativeTableProjectionPlanner {
         }
 
         val visibleRange = ProjectionRange(start, end)
-        val intersecting = inlineProjections.filter { projection ->
-            projection.sourceRange.intersects(visibleRange.startOffset, visibleRange.endOffset)
-        }
+        val intersecting = inlineIndex.intersecting(visibleRange)
         if (
             intersecting.any { projection ->
                 !projection.sourceRange.isInside(source) ||

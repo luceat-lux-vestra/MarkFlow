@@ -130,12 +130,24 @@ internal object NativeListProjectionPlanner {
 
             val items = contained
                 .filter { it.kind == NativeProjectionKind.LIST_ITEM }
-                .sortedBy { it.sourceRange.startOffset }
+                .sortedWith(
+                    compareBy<NativeProjection> { it.sourceRange.startOffset }
+                        .thenByDescending { it.sourceRange.endOffset }
+                )
             if (items.isEmpty()) return@mapNotNull null
 
-            val containedLists = contained.filter { it.kind in listKinds }
-            val inlineProjections = contained.filter { it.kind in supportedInlineKinds }
-            val rows = items.map { item -> rowFor(item, items, containedLists, inlineProjections, source) }
+            val nestedListIndex = SortedRangeIndex(
+                contained.filter { it.kind in listKinds },
+                NativeProjection::sourceRange,
+            )
+            val inlineIndex = SortedRangeIndex(
+                contained.filter { it.kind in supportedInlineKinds },
+                NativeProjection::sourceRange,
+            )
+            val depths = computeItemDepths(items)
+            val rows = items.indices.map { idx ->
+                rowFor(items[idx], depths[idx], nestedListIndex, inlineIndex, source)
+            }
             if (rows.any { it == null }) return@mapNotNull null
             val concrete = rows.filterNotNull()
             if (concrete.firstOrNull()?.depth != 0) return@mapNotNull null
@@ -161,11 +173,49 @@ internal object NativeListProjectionPlanner {
             .map { it.sourceRange }
     }
 
+    private fun computeItemDepths(items: List<NativeProjection>): IntArray {
+        val depths = IntArray(items.size)
+        val activeAncestors = ArrayList<NativeProjection>()
+        for (i in items.indices) {
+            val item = items[i]
+            val markerStart = item.syntaxRanges.singleOrNull()?.startOffset ?: item.sourceRange.startOffset
+            while (
+                activeAncestors.isNotEmpty() &&
+                activeAncestors.last().sourceRange.endOffset <= item.sourceRange.startOffset
+            ) {
+                activeAncestors.removeAt(activeAncestors.lastIndex)
+            }
+            val top = activeAncestors.lastOrNull()
+            if (
+                top != null &&
+                (top.sourceRange == item.sourceRange ||
+                    top.sourceRange.endOffset < item.sourceRange.endOffset ||
+                    top.sourceRange.startOffset > markerStart)
+            ) {
+                return computeItemDepthsFallback(items)
+            }
+            depths[i] = activeAncestors.size
+            activeAncestors.add(item)
+        }
+        return depths
+    }
+
+    private fun computeItemDepthsFallback(items: List<NativeProjection>): IntArray =
+        IntArray(items.size) { idx ->
+            val item = items[idx]
+            val markerStart = item.syntaxRanges.singleOrNull()?.startOffset ?: item.sourceRange.startOffset
+            items.count { ancestor ->
+                ancestor !== item &&
+                    ancestor.sourceRange.startOffset <= markerStart &&
+                    ancestor.sourceRange.endOffset >= item.sourceRange.endOffset
+            }
+        }
+
     private fun rowFor(
         item: NativeProjection,
-        items: List<NativeProjection>,
-        lists: List<NativeProjection>,
-        inlineProjections: List<NativeProjection>,
+        depth: Int,
+        nestedListIndex: SortedRangeIndex<NativeProjection>,
+        inlineIndex: SortedRangeIndex<NativeProjection>,
         source: String,
     ): NativeListRow? {
         val marker = item.syntaxRanges.singleOrNull() ?: return null
@@ -189,17 +239,14 @@ internal object NativeListProjectionPlanner {
         }
         val contentRange = ProjectionRange(start, end)
         val text = source.substring(start, end)
-        val intersectingInline = inlineProjections.filter { projection ->
-            projection.sourceRange.startOffset < contentRange.endOffset &&
-                projection.sourceRange.endOffset > contentRange.startOffset
-        }
+        val intersectingInline = inlineIndex.intersecting(contentRange)
         if (intersectingInline.any { !it.sourceRange.isInside(contentRange) }) return null
         val displayRuns = inlineRunsFor(source, contentRange, intersectingInline) ?: return null
 
-        val nestedLists = lists.filter { nested ->
-            nested.sourceRange.startOffset >= item.sourceRange.startOffset &&
-                nested.sourceRange.endOffset <= item.sourceRange.endOffset &&
-                nested.sourceRange.startOffset > marker.endOffset
+        val nestedLists = if (marker.endOffset + 1 < item.sourceRange.endOffset) {
+            nestedListIndex.containedIn(ProjectionRange(marker.endOffset + 1, item.sourceRange.endOffset))
+        } else {
+            emptyList()
         }
         val continuations = continuationLinesFor(
             source = source,
@@ -208,11 +255,6 @@ internal object NativeListProjectionPlanner {
             nestedRanges = nestedLists.map { it.sourceRange },
         ) ?: return null
 
-        val depth = items.count { ancestor ->
-            ancestor !== item &&
-                ancestor.sourceRange.startOffset <= marker.startOffset &&
-                ancestor.sourceRange.endOffset >= item.sourceRange.endOffset
-        }
         return NativeListRow(
             markerRange = marker,
             contentRange = contentRange,

@@ -95,6 +95,10 @@ internal class NativeOrdinaryPresentationController(
     private val lists = NativeListPresentationController(editor, postMouseActivityReconciliation)
     private var currentPlan: NativeProjectionPlan? = null
     private var cachedSubPlans: DerivedOrdinarySubPlans? = null
+    internal var derivedSubPlanComputationsForTest: Int = 0
+        private set
+
+    internal fun cachedSubPlansIdentityForTest(): Any? = cachedSubPlans
     private var currentRichPresentationEnabled = false
     private var lastVisibleAreaWidth = editor.scrollingModel.visibleArea.width
     private var disposed = false
@@ -179,6 +183,7 @@ internal class NativeOrdinaryPresentationController(
     private fun derivedSubPlansFor(plan: NativeProjectionPlan): DerivedOrdinarySubPlans {
         val cached = cachedSubPlans
         if (cached != null && cached.sourcePlan === plan) return cached
+        derivedSubPlanComputationsForTest += 1
         val blockQuoteModels = NativeBlockQuoteProjectionPlanner.plan(plan)
         val blockQuoteSourceRanges = NativeBlockQuoteProjectionPlanner.sourceRanges(plan)
         val listPlan = plan.withoutProjectionsInside(blockQuoteModels.map(NativeBlockQuoteModel::sourceRange))
