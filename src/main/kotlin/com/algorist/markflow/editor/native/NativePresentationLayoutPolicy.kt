@@ -1,6 +1,7 @@
 package com.algorist.markflow.editor.native
 
 import com.intellij.openapi.editor.Editor
+import com.intellij.openapi.editor.colors.EditorFontType
 import kotlin.math.max
 
 /**
@@ -38,6 +39,22 @@ internal class NativePresentationLayoutPolicy(
     }
 
     fun cornerArc(): Int = typographicGutter()
+
+    fun blockViewportInset(): Int = typographicGutter()
+
+    fun blockContentWidth(intrinsicWidth: () -> Int): Int =
+        availableContentWidth(blockViewportInset(), intrinsicWidth)
+
+    fun errorBannerChrome(): NativeErrorBannerChrome {
+        val metrics = editor.contentComponent.getFontMetrics(layoutFont())
+        val gutter = typographicGutter()
+        val compact = compactInset()
+        return NativeErrorBannerChrome(
+            viewportInset = blockViewportInset(),
+            horizontalPadding = gutter,
+            height = max(editor.lineHeight, metrics.height) + compact * 2,
+        )
+    }
 
     fun codeBlockChrome(): NativeCodeBlockChrome {
         val gutter = typographicGutter()
@@ -83,6 +100,18 @@ internal class NativePresentationLayoutPolicy(
             intrinsicWidth = intrinsicWidth,
         )
     }
+}
+
+internal fun editorSchemeLayoutPolicy(editor: Editor): NativePresentationLayoutPolicy =
+    NativePresentationLayoutPolicy(editor) { editor.colorsScheme.getFont(EditorFontType.PLAIN) }
+
+/** Shared error banner chrome derived from live editor metrics. */
+internal data class NativeErrorBannerChrome(
+    val viewportInset: Int,
+    val horizontalPadding: Int,
+    val height: Int,
+) {
+    fun intrinsicWidth(textWidth: Int): Int = max(1, textWidth) + horizontalPadding * 2
 }
 
 /** Shared code chrome; width includes the painted outer margin and inner text padding. */

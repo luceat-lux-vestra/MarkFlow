@@ -194,6 +194,61 @@ class NativeRawHtmlPresentationControllerTest : BasePlatformTestCase() {
         assertTrue(Disposer.isDisposed(rawHtml))
     }
 
+    fun testBlockRawHtmlInlayUsesSharedViewportInsetReflowsAndCleansUpListeners() {
+        val source = "Before\n\n<div>safe block</div>\n\nAfter\n"
+        myFixture.configureByText("wide-block-html.md", source)
+        val editor = myFixture.editor as com.intellij.openapi.editor.impl.EditorImpl
+        editor.caretModel.moveToOffset(0)
+        val stamp = editor.document.modificationStamp
+        val originalFontSize = editor.colorsScheme.editorFontSize2D
+        val image = BufferedImage(600, 200, BufferedImage.TYPE_INT_ARGB)
+        val controller = NativeRawHtmlPresentationController(
+            editor = editor,
+            renderer = NativeRawHtmlRenderer { _, callback ->
+                callback(NativeRawHtmlRenderResult.Success(image))
+            },
+        )
+        try {
+            controller.applyPlan(plan())
+            val inlay = editor.inlayModel.getBlockElementsInRange(0, editor.document.textLength)
+                .single { it.renderer.javaClass.name.endsWith(".NativeRawHtmlRasterInlayRenderer") }
+            val policy = editorSchemeLayoutPolicy(editor)
+            editor.contentComponent.setSize(0, 0)
+            assertEquals(
+                "unmeasured detached editor must keep intrinsic block HTML width",
+                600,
+                inlay.renderer.calcWidthInPixels(inlay),
+            )
+            assertEquals(200, inlay.renderer.calcHeightInPixels(inlay))
+
+            // Prime ScrollingModelImpl.viewportPositioned so subsequent resizes notify VisibleAreaListener.
+            editor.scrollPane.viewport.setSize(800, 300)
+            editor.scrollPane.viewport.setSize(400, 300)
+            com.intellij.util.ui.UIUtil.dispatchAllInvocationEvents()
+            val expectedNarrow = policy.blockContentWidth { image.width }
+            assertEquals(expectedNarrow, inlay.widthInPixels)
+
+            editor.setFontSize(originalFontSize + 10f)
+            com.intellij.util.ui.UIUtil.dispatchAllInvocationEvents()
+            val expectedAfterFont = editorSchemeLayoutPolicy(editor).blockContentWidth { image.width }
+            assertTrue("larger editor font must widen the shared gutter inset", expectedAfterFont < expectedNarrow)
+            assertEquals(expectedAfterFont, inlay.widthInPixels)
+
+            assertEquals(source, editor.document.text)
+            assertEquals(stamp, editor.document.modificationStamp)
+            Disposer.dispose(controller)
+            assertFalse(inlay.isValid)
+            // Post-dispose viewport/font events must remain inert.
+            editor.scrollPane.viewport.setSize(250, 300)
+            editor.setFontSize(originalFontSize)
+            com.intellij.util.ui.UIUtil.dispatchAllInvocationEvents()
+            assertEquals(0, controller.evidenceSnapshot().ownedInlays)
+        } finally {
+            editor.setFontSize(originalFontSize)
+            retireNativePresentationTree(controller)
+        }
+    }
+
     private fun plan(): NativeProjectionPlan = NativeMarkdownProjectionPlanner.plan(
         ProjectionSnapshot.capture(myFixture.editor.document, configGeneration = 1L)
     ).also { assertEquals(ProjectionPlanStatus.READY, it.status) }

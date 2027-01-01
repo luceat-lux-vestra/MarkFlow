@@ -44,25 +44,25 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 private const val MAX_NATIVE_PRESENTATION_DIMENSION = 4096
-private const val DERIVED_VIEWPORT_HORIZONTAL_INSET = 24
 
 internal fun normalizeMermaidPresentationWidth(width: Int): Int? =
     width.takeIf { it > 0 }?.coerceAtMost(MAX_NATIVE_PRESENTATION_DIMENSION)
 
 internal fun mermaidLayoutPolicy(editor: Editor) =
-    NativePresentationLayoutPolicy(editor) { editor.colorsScheme.getFont(EditorFontType.PLAIN) }
+    editorSchemeLayoutPolicy(editor)
 
 internal fun mermaidChromeInset(layoutPolicy: NativePresentationLayoutPolicy): Int =
     layoutPolicy.compactInset() + layoutPolicy.typographicGutter()
 
 internal fun mermaidPresentationAvailableWidth(
     visibleAreaWidth: Int,
+    viewportInset: Int,
     mermaidChromeInset: Int,
 ): Int? {
     if (visibleAreaWidth <= 0) return null
     val contentWidth = max(
         1,
-        visibleAreaWidth - DERIVED_VIEWPORT_HORIZONTAL_INSET - max(0, mermaidChromeInset) * 2,
+        visibleAreaWidth - max(0, viewportInset) * 2 - max(0, mermaidChromeInset) * 2,
     )
     return normalizeMermaidPresentationWidth(contentWidth)
 }
@@ -71,11 +71,14 @@ internal fun mermaidPresentationAvailableWidth(
  * Gantt lays out labels inside the raster; pass the live card's content width rather
  * than asking Mermaid to lay out at the outer editor width and then shrinking its result.
  */
-internal fun mermaidPresentationAvailableWidth(editor: Editor): Int? =
-    mermaidPresentationAvailableWidth(
-        editor.scrollingModel.visibleArea.width,
-        mermaidChromeInset(mermaidLayoutPolicy(editor)),
+internal fun mermaidPresentationAvailableWidth(editor: Editor): Int? {
+    val policy = mermaidLayoutPolicy(editor)
+    return mermaidPresentationAvailableWidth(
+        visibleAreaWidth = editor.scrollingModel.visibleArea.width,
+        viewportInset = policy.blockViewportInset(),
+        mermaidChromeInset = mermaidChromeInset(policy),
     )
+}
 
 /** Revoke the selected host requests before a backend can complete/cancel any of them. */
 internal fun <T> revokeNativeRendererRequests(
@@ -189,7 +192,7 @@ internal class NativeDerivedPresentationController(
 
     private val fontListener = PropertyChangeListener {
         if (disposed || editor.isDisposed) return@PropertyChangeListener
-        updateBlockInlayGeometry()
+        ApplicationManager.getApplication().invokeLater { updateBlockInlayGeometry() }
         schedulePresentationWidthRefresh()
     }
 
@@ -197,17 +200,21 @@ internal class NativeDerivedPresentationController(
         if (event.propertyName != EditorEx.PROP_FONT_SIZE_2D || disposed || editor.isDisposed) {
             return@PropertyChangeListener
         }
-        updateBlockInlayGeometry()
+        ApplicationManager.getApplication().invokeLater { updateBlockInlayGeometry() }
         schedulePresentationWidthRefresh()
     }
 
     private fun updateBlockInlayGeometry() {
+        if (disposed || editor.isDisposed) return
         ownedInlays.forEach { (key, inlay) ->
             if ((key.kind == NativeDerivedProjectionKind.KATEX_DISPLAY ||
                     key.kind == NativeDerivedProjectionKind.MERMAID) && inlay.isValid
             ) {
                 inlay.update()
             }
+        }
+        errorInlays.values.forEach { inlay ->
+            if (inlay.isValid) inlay.update()
         }
     }
 
@@ -1329,10 +1336,13 @@ internal class NativeRasterInlayRenderer(
         } else {
             0
         }
-        val availableWidth = if (projection.kind == NativeDerivedProjectionKind.KATEX_DISPLAY) {
-            layoutPolicy.availableContentWidth(compactInset) { image.width }
-        } else {
-            max(1, editor.scrollingModel.visibleArea.width - DERIVED_VIEWPORT_HORIZONTAL_INSET)
+        val availableWidth = when (projection.kind) {
+            NativeDerivedProjectionKind.KATEX_DISPLAY ->
+                layoutPolicy.availableContentWidth(compactInset) { image.width }
+            NativeDerivedProjectionKind.MERMAID ->
+                mermaidLayoutPolicy.blockContentWidth { image.width + chromeInset * 2 }
+            NativeDerivedProjectionKind.KATEX_INLINE ->
+                layoutPolicy.blockContentWidth { image.width }
         }
         return calculateNativeDerivedInlayLayout(
             kind = projection.kind,
@@ -1353,16 +1363,19 @@ private class NativeDerivedErrorInlayRenderer(
     private val editor: Editor,
     message: String,
 ) : EditorCustomElementRenderer {
+    private val layoutPolicy = editorSchemeLayoutPolicy(editor)
     private val displayText = "Mermaid: $message"
 
     override fun calcWidthInPixels(inlay: Inlay<*>): Int {
-        val font = editor.contentComponent.font
+        val chrome = layoutPolicy.errorBannerChrome()
+        val font = editor.colorsScheme.getFont(EditorFontType.PLAIN)
         val metrics = editor.contentComponent.getFontMetrics(font)
-        val available = max(1, editor.scrollingModel.visibleArea.width - 24)
-        return min(available, max(1, metrics.stringWidth(displayText) + 16))
+        val intrinsic = chrome.intrinsicWidth(metrics.stringWidth(displayText))
+        val available = layoutPolicy.availableContentWidth(chrome.viewportInset) { intrinsic }
+        return min(available, intrinsic)
     }
 
-    override fun calcHeightInPixels(inlay: Inlay<*>): Int = editor.lineHeight + 8
+    override fun calcHeightInPixels(inlay: Inlay<*>): Int = layoutPolicy.errorBannerChrome().height
 
     override fun paint(
         inlay: Inlay<*>,
@@ -1370,11 +1383,12 @@ private class NativeDerivedErrorInlayRenderer(
         targetRegion: Rectangle,
         textAttributes: TextAttributes,
     ) {
-        val font = editor.contentComponent.font
+        val chrome = layoutPolicy.errorBannerChrome()
+        val font = editor.colorsScheme.getFont(EditorFontType.PLAIN)
         g.font = font
         g.color = textAttributes.foregroundColor ?: editor.colorsScheme.defaultForeground
         val metrics = g.getFontMetrics(font)
         val baseline = targetRegion.y + max(metrics.ascent, (targetRegion.height + metrics.ascent - metrics.descent) / 2)
-        g.drawString(displayText, targetRegion.x + 8, baseline)
+        g.drawString(displayText, targetRegion.x + chrome.horizontalPadding, baseline)
     }
 }
