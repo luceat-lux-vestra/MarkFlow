@@ -93,17 +93,26 @@ internal object NativeBlockQuoteProjectionPlanner {
         val quotes = projections
             .filter { it.kind == NativeProjectionKind.BLOCK_QUOTE }
             .sortedBy { it.sourceRange.startOffset }
-        val topLevelQuotes = quotes.filter { candidate ->
-            quotes.none { other ->
-                other !== candidate &&
-                    other.sourceRange.startOffset <= candidate.sourceRange.startOffset &&
-                    other.sourceRange.endOffset >= candidate.sourceRange.endOffset &&
-                    (other.sourceRange.startOffset < candidate.sourceRange.startOffset ||
-                        other.sourceRange.endOffset > candidate.sourceRange.endOffset)
-            }
-        }
+        val topLevelQuotes = filterTopLevelProjections(quotes, strictOnly = true)
+        val groups = contiguousGroups(topLevelQuotes, source)
+        if (groups.isEmpty()) return emptyList()
 
-        return contiguousGroups(topLevelQuotes, source).mapNotNull { group ->
+        val unsupportedIndex = SortedRangeIndex(
+            projections.filter { it.kind in unsupportedNestedKinds },
+            NativeProjection::sourceRange,
+        )
+        var cachedListModelIndex: SortedRangeIndex<NativeListModel>? = null
+        fun listModelIndex(): SortedRangeIndex<NativeListModel> =
+            cachedListModelIndex ?: SortedRangeIndex(
+                NativeListProjectionPlanner.plan(plan),
+                NativeListModel::sourceRange,
+            ).also { cachedListModelIndex = it }
+        val listItemIndex = SortedRangeIndex(
+            projections.filter { it.kind == NativeProjectionKind.LIST_ITEM },
+            NativeProjection::sourceRange,
+        )
+
+        return groups.mapNotNull { group ->
             val sourceRange = ProjectionRange(
                 group.first().sourceRange.startOffset,
                 group.last().sourceRange.endOffset,
@@ -111,17 +120,16 @@ internal object NativeBlockQuoteProjectionPlanner {
             if (!sourceRange.isInside(source)) return@mapNotNull null
 
             val groupQuotes = group.toSet()
-            val hasUnsupportedNestedProjection = projections.any { candidate ->
-                candidate.kind in unsupportedNestedKinds &&
-                    candidate !in groupQuotes &&
-                    candidate.sourceRange.startOffset >= sourceRange.startOffset &&
-                    candidate.sourceRange.endOffset <= sourceRange.endOffset
+            val hasUnsupportedNestedProjection = unsupportedIndex.anyContainedIn(sourceRange) { candidate ->
+                candidate !in groupQuotes
             }
             if (hasUnsupportedNestedProjection) return@mapNotNull null
 
-            val containedListModels = NativeListProjectionPlanner.plan(plan).filter { model ->
-                model.sourceRange.startOffset >= sourceRange.startOffset &&
-                    model.sourceRange.endOffset <= sourceRange.endOffset
+            val containedListItemProjections = listItemIndex.containedIn(sourceRange)
+            val containedListModels = if (containedListItemProjections.isEmpty()) {
+                emptyList()
+            } else {
+                listModelIndex().containedIn(sourceRange)
             }
             if (
                 containedListModels.any { model ->
@@ -135,13 +143,8 @@ internal object NativeBlockQuoteProjectionPlanner {
                 return@mapNotNull null
             }
             val containedListRows = containedListModels.flatMap(NativeListModel::rows)
-            val containedListItemMarkers = projections
+            val containedListItemMarkers = containedListItemProjections
                 .asSequence()
-                .filter { projection ->
-                    projection.kind == NativeProjectionKind.LIST_ITEM &&
-                        projection.sourceRange.startOffset >= sourceRange.startOffset &&
-                        projection.sourceRange.endOffset <= sourceRange.endOffset
-                }
                 .flatMap { projection -> projection.syntaxRanges.asSequence() }
                 .distinct()
                 .sortedBy(ProjectionRange::startOffset)
@@ -202,6 +205,10 @@ internal object NativeBlockQuoteProjectionPlanner {
             return null
         }
 
+        val sortedListRows = listRows.sortedBy { it.markerRange.startOffset }
+        var syntaxIdx = 0
+        var listMarkerIdx = 0
+        var listRowIdx = 0
         val lines = mutableListOf<NativeBlockQuoteLine>()
         var cursor = sourceRange.startOffset
         while (cursor < sourceRange.endOffset) {
@@ -215,11 +222,8 @@ internal object NativeBlockQuoteProjectionPlanner {
                 lineEnd += 1
             }
 
-            val markers = syntaxRanges
-                .filter { marker ->
-                    marker.startOffset >= lineStart && marker.endOffset <= lineEnd
-                }
-                .sortedBy(ProjectionRange::startOffset)
+            val (nextSyntaxIdx, markers) = collectLineRangeItems(syntaxRanges, syntaxIdx, lineStart, lineEnd) { it }
+            syntaxIdx = nextSyntaxIdx
             if (markers.isEmpty()) return null
             if (markers.any { marker -> source.substring(marker.startOffset, marker.endOffset) != ">" }) return null
 
@@ -239,13 +243,20 @@ internal object NativeBlockQuoteProjectionPlanner {
                 quoteContentStart += 1
             }
 
-            val lineListItemMarkers = listItemMarkers.filter { marker ->
-                marker.startOffset >= quoteContentStart && marker.endOffset <= lineEnd
-            }
-            val lineListRows = listRows.filter { row ->
-                row.markerRange.startOffset >= quoteContentStart &&
-                    row.markerRange.endOffset <= lineEnd
-            }
+            val (nextListMarkerIdx, lineListItemMarkers) = collectLineRangeItems(
+                listItemMarkers,
+                listMarkerIdx,
+                quoteContentStart,
+                lineEnd,
+            ) { it }
+            listMarkerIdx = nextListMarkerIdx
+            val (nextListRowIdx, lineListRows) = collectLineRangeItems(
+                sortedListRows,
+                listRowIdx,
+                quoteContentStart,
+                lineEnd,
+            ) { it.markerRange }
+            listRowIdx = nextListRowIdx
             if (lineListItemMarkers.isNotEmpty() || lineListRows.isNotEmpty()) {
                 val listMarker = lineListItemMarkers.singleOrNull() ?: return null
                 val listRow = lineListRows.singleOrNull() ?: return null
@@ -317,6 +328,27 @@ internal object NativeBlockQuoteProjectionPlanner {
             .map { it.sourceRange }
             .toList()
 
+    private inline fun <T> collectLineRangeItems(
+        items: List<T>,
+        startIndex: Int,
+        lineStart: Int,
+        lineEnd: Int,
+        rangeOf: (T) -> ProjectionRange,
+    ): Pair<Int, List<T>> {
+        var idx = startIndex
+        while (idx < items.size && rangeOf(items[idx]).startOffset < lineStart) idx += 1
+        var result: MutableList<T>? = null
+        while (idx < items.size && rangeOf(items[idx]).startOffset <= lineEnd) {
+            val item = items[idx]
+            if (rangeOf(item).endOffset <= lineEnd) {
+                if (result == null) result = mutableListOf()
+                result.add(item)
+            }
+            idx += 1
+        }
+        return idx to (result ?: emptyList())
+    }
+
     private fun ProjectionRange.isContiguousWith(other: ProjectionRange, source: String): Boolean {
         val left = if (startOffset <= other.startOffset) this else other
         val right = if (left === this) other else this
@@ -382,12 +414,16 @@ internal class NativeBlockQuotePresentationController(
         editor.scrollingModel.addVisibleAreaListener(visibleAreaListener)
     }
 
-    fun applyPlan(plan: NativeProjectionPlan, richPresentationEnabled: Boolean) {
+    fun applyPlan(
+        plan: NativeProjectionPlan,
+        richPresentationEnabled: Boolean,
+        precomputedModels: List<NativeBlockQuoteModel>? = null,
+    ) {
         requireAlive()
         ApplicationManager.getApplication().assertIsDispatchThread()
         clearOwned()
         currentPlanIdentity = plan.identity
-        currentModels = NativeBlockQuoteProjectionPlanner.plan(plan)
+        currentModels = precomputedModels ?: NativeBlockQuoteProjectionPlanner.plan(plan)
         if (plan.status != ProjectionPlanStatus.READY || currentModels.isEmpty()) return
         if (!richPresentationEnabled) {
             accessibilityFallbacks += currentModels.size

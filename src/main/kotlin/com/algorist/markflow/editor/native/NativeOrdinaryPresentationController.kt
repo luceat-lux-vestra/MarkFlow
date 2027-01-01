@@ -94,6 +94,11 @@ internal class NativeOrdinaryPresentationController(
     private val indentedCodes = NativeIndentedCodePresentationController(editor, postMouseActivityReconciliation)
     private val lists = NativeListPresentationController(editor, postMouseActivityReconciliation)
     private var currentPlan: NativeProjectionPlan? = null
+    private var cachedSubPlans: DerivedOrdinarySubPlans? = null
+    internal var derivedSubPlanComputationsForTest: Int = 0
+        private set
+
+    internal fun cachedSubPlansIdentityForTest(): Any? = cachedSubPlans
     private var currentRichPresentationEnabled = false
     private var lastVisibleAreaWidth = editor.scrollingModel.visibleArea.width
     private var disposed = false
@@ -123,6 +128,7 @@ internal class NativeOrdinaryPresentationController(
         requireAlive()
         ApplicationManager.getApplication().assertIsDispatchThread()
         currentPlan = null
+        cachedSubPlans = null
         currentRichPresentationEnabled = false
         completeNativePresentationDisposal(
             { inline.clearHighlighters() },
@@ -141,33 +147,16 @@ internal class NativeOrdinaryPresentationController(
         ApplicationManager.getApplication().assertIsDispatchThread()
         currentPlan = plan
         currentRichPresentationEnabled = richPresentationEnabled
-        val blockQuotePlan = plan
-        val blockQuoteSourceRanges = NativeBlockQuoteProjectionPlanner.sourceRanges(blockQuotePlan)
-        val listPlan = plan.withoutBlockQuotePresentationProjections()
-        val listSourceRanges = NativeListProjectionPlanner.sourceRanges(listPlan)
-        val fencedCodePlan = plan.withoutProjectionsInside(listSourceRanges + blockQuoteSourceRanges)
-        val fencedCodeSourceRanges = NativeFencedCodeProjectionPlanner.sourceRanges(fencedCodePlan)
-        val indentedCodePlan = plan.withoutProjectionsInside(
-            listSourceRanges + blockQuoteSourceRanges + fencedCodeSourceRanges
-        )
-        val indentedCodeSourceRanges = NativeIndentedCodeProjectionPlanner.sourceRanges(indentedCodePlan)
-        val headingPlan = plan.withoutProjectionsInside(
-            listSourceRanges + blockQuoteSourceRanges + fencedCodeSourceRanges + indentedCodeSourceRanges
-        )
-        val exactSourceRanges = NativeHeadingProjectionPlanner.unsupportedSourceRanges(headingPlan) +
-            blockQuoteSourceRanges +
-            fencedCodeSourceRanges +
-            indentedCodeSourceRanges +
-            listSourceRanges
+        val subPlans = derivedSubPlansFor(plan)
         if (plan.status == ProjectionPlanStatus.READY && richPresentationEnabled) {
-            installRangeHighlighters(plan, exactSourceRanges)
-            reconcileSyntaxFolds(plan, exactSourceRanges)
+            installRangeHighlighters(subPlans.ordinaryProjections)
+            reconcileSyntaxFolds(plan, subPlans.ordinaryProjections)
         }
-        headings.applyPlan(headingPlan, richPresentationEnabled)
-        blockQuotes.applyPlan(blockQuotePlan, richPresentationEnabled)
-        fencedCodes.applyPlan(fencedCodePlan, richPresentationEnabled)
-        indentedCodes.applyPlan(indentedCodePlan, richPresentationEnabled)
-        lists.applyPlan(listPlan, richPresentationEnabled)
+        headings.applyPlan(subPlans.headingPlan, richPresentationEnabled)
+        blockQuotes.applyPlan(plan, richPresentationEnabled, precomputedModels = subPlans.blockQuoteModels)
+        fencedCodes.applyPlan(subPlans.fencedCodePlan, richPresentationEnabled)
+        indentedCodes.applyPlan(subPlans.indentedCodePlan, richPresentationEnabled)
+        lists.applyPlan(subPlans.listPlan, richPresentationEnabled)
     }
 
     fun refreshActivity(plan: NativeProjectionPlan, richPresentationEnabled: Boolean) {
@@ -177,9 +166,27 @@ internal class NativeOrdinaryPresentationController(
         currentRichPresentationEnabled = richPresentationEnabled
         inline.clearHighlighters()
         block.clearHighlighters()
-        val blockQuotePlan = plan
-        val blockQuoteSourceRanges = NativeBlockQuoteProjectionPlanner.sourceRanges(blockQuotePlan)
-        val listPlan = plan.withoutBlockQuotePresentationProjections()
+        val subPlans = derivedSubPlansFor(plan)
+        if (plan.status == ProjectionPlanStatus.READY && richPresentationEnabled) {
+            installRangeHighlighters(subPlans.ordinaryProjections)
+            reconcileSyntaxFolds(plan, subPlans.ordinaryProjections)
+        } else {
+            clearFolds()
+        }
+        headings.refreshActivity(subPlans.headingPlan, richPresentationEnabled)
+        blockQuotes.refreshActivity(plan, richPresentationEnabled)
+        fencedCodes.refreshActivity(subPlans.fencedCodePlan, richPresentationEnabled)
+        indentedCodes.refreshActivity(subPlans.indentedCodePlan, richPresentationEnabled)
+        lists.refreshActivity(subPlans.listPlan, richPresentationEnabled)
+    }
+
+    private fun derivedSubPlansFor(plan: NativeProjectionPlan): DerivedOrdinarySubPlans {
+        val cached = cachedSubPlans
+        if (cached != null && cached.sourcePlan === plan) return cached
+        derivedSubPlanComputationsForTest += 1
+        val blockQuoteModels = NativeBlockQuoteProjectionPlanner.plan(plan)
+        val blockQuoteSourceRanges = NativeBlockQuoteProjectionPlanner.sourceRanges(plan)
+        val listPlan = plan.withoutProjectionsInside(blockQuoteModels.map(NativeBlockQuoteModel::sourceRange))
         val listSourceRanges = NativeListProjectionPlanner.sourceRanges(listPlan)
         val fencedCodePlan = plan.withoutProjectionsInside(listSourceRanges + blockQuoteSourceRanges)
         val fencedCodeSourceRanges = NativeFencedCodeProjectionPlanner.sourceRanges(fencedCodePlan)
@@ -195,18 +202,32 @@ internal class NativeOrdinaryPresentationController(
             fencedCodeSourceRanges +
             indentedCodeSourceRanges +
             listSourceRanges
-        if (plan.status == ProjectionPlanStatus.READY && richPresentationEnabled) {
-            installRangeHighlighters(plan, exactSourceRanges)
-            reconcileSyntaxFolds(plan, exactSourceRanges)
+        val ordinaryProjections = if (exactSourceRanges.isEmpty() || plan.projections.isEmpty()) {
+            plan.projections
         } else {
-            clearFolds()
+            val filter = ContainedRangeFilter(exactSourceRanges)
+            plan.projections.filterNot { filter.contains(it.sourceRange) }
         }
-        headings.refreshActivity(headingPlan, richPresentationEnabled)
-        blockQuotes.refreshActivity(blockQuotePlan, richPresentationEnabled)
-        fencedCodes.refreshActivity(fencedCodePlan, richPresentationEnabled)
-        indentedCodes.refreshActivity(indentedCodePlan, richPresentationEnabled)
-        lists.refreshActivity(listPlan, richPresentationEnabled)
+        return DerivedOrdinarySubPlans(
+            sourcePlan = plan,
+            blockQuoteModels = blockQuoteModels,
+            listPlan = listPlan,
+            fencedCodePlan = fencedCodePlan,
+            indentedCodePlan = indentedCodePlan,
+            headingPlan = headingPlan,
+            ordinaryProjections = ordinaryProjections,
+        ).also { cachedSubPlans = it }
     }
+
+    private data class DerivedOrdinarySubPlans(
+        val sourcePlan: NativeProjectionPlan,
+        val blockQuoteModels: List<NativeBlockQuoteModel>,
+        val listPlan: NativeProjectionPlan,
+        val fencedCodePlan: NativeProjectionPlan,
+        val indentedCodePlan: NativeProjectionPlan,
+        val headingPlan: NativeProjectionPlan,
+        val ordinaryProjections: List<NativeProjection>,
+    )
 
     fun visualStructureListGeometryEvidence(): String = lists.visualStructureGeometryEvidence()
 
@@ -259,12 +280,7 @@ internal class NativeOrdinaryPresentationController(
         )
     }
 
-    private fun installRangeHighlighters(
-        plan: NativeProjectionPlan,
-        exactSourceHeadingRanges: List<ProjectionRange>,
-    ) {
-        val ordinaryProjections =
-            plan.projections.filterNot { projection -> projection.isInsideAny(exactSourceHeadingRanges) }
+    private fun installRangeHighlighters(ordinaryProjections: List<NativeProjection>) {
         ordinaryProjections.forEach { projection ->
             inline.installHighlighterIfSupported(projection)
             block.installHighlighterIfSupported(projection)
@@ -279,11 +295,10 @@ internal class NativeOrdinaryPresentationController(
      */
     private fun reconcileSyntaxFolds(
         plan: NativeProjectionPlan,
-        exactSourceHeadingRanges: List<ProjectionRange>,
+        ordinaryProjections: List<NativeProjection>,
     ) {
-        val desired = plan.projections
+        val desired = ordinaryProjections
             .asSequence()
-            .filterNot { projection -> projection.isInsideAny(exactSourceHeadingRanges) }
             .flatMap { projection ->
                 val owner = foldOwner(projection.kind) ?: return@flatMap emptySequence()
                 presentationFoldRanges(projection, plan.identity.source).asSequence().map { range ->
@@ -358,6 +373,7 @@ internal class NativeOrdinaryPresentationController(
         ApplicationManager.getApplication().assertIsDispatchThread()
         disposed = true
         currentPlan = null
+        cachedSubPlans = null
         currentRichPresentationEnabled = false
         completeNativePresentationDisposal(
             { editor.scrollingModel.removeVisibleAreaListener(visibleAreaListener) },
@@ -701,13 +717,11 @@ internal fun composedInlineFontRanges(projections: List<NativeProjection>): List
 internal fun NativeProjectionPlan.withoutBlockQuotePresentationProjections(): NativeProjectionPlan =
     withoutProjectionsInside(NativeBlockQuoteProjectionPlanner.presentationSourceRanges(this))
 
-private fun NativeProjectionPlan.withoutProjectionsInside(ranges: List<ProjectionRange>): NativeProjectionPlan =
-    if (ranges.isEmpty()) this else copy(projections = projections.filterNot { it.isInsideAny(ranges) })
-
-private fun NativeProjection.isInsideAny(ranges: List<ProjectionRange>): Boolean =
-    ranges.any { range ->
-        sourceRange.startOffset >= range.startOffset && sourceRange.endOffset <= range.endOffset
-    }
+private fun NativeProjectionPlan.withoutProjectionsInside(ranges: List<ProjectionRange>): NativeProjectionPlan {
+    if (ranges.isEmpty() || projections.isEmpty()) return this
+    val filter = ContainedRangeFilter(ranges)
+    return copy(projections = projections.filterNot { filter.contains(it.sourceRange) })
+}
 
 private fun blockPlaceholderFor(
     editor: Editor,
