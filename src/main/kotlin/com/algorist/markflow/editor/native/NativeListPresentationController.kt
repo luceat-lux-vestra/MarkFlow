@@ -119,17 +119,13 @@ internal object NativeListProjectionPlanner {
         val source = plan.identity.source
         val projections = plan.projections
         val lists = projections.filter { it.kind in listKinds }
-        val topLevelLists = lists.filter { candidate ->
-            lists.none { other ->
-                other !== candidate &&
-                    other.sourceRange.startOffset <= candidate.sourceRange.startOffset &&
-                    other.sourceRange.endOffset >= candidate.sourceRange.endOffset
-            }
-        }
+        val topLevelLists = filterTopLevelProjections(lists, strictOnly = false)
+        if (topLevelLists.isEmpty()) return emptyList()
+        val projectionIndex = SortedRangeIndex(projections, NativeProjection::sourceRange)
 
         return topLevelLists.mapNotNull { list ->
             if (!list.sourceRange.isInside(source)) return@mapNotNull null
-            val contained = projections.filter { it.sourceRange.isInside(list.sourceRange) }
+            val contained = projectionIndex.containedIn(list.sourceRange)
             if (contained.any { it.kind in unsupportedNestedKinds }) return@mapNotNull null
 
             val items = contained
@@ -137,8 +133,9 @@ internal object NativeListProjectionPlanner {
                 .sortedBy { it.sourceRange.startOffset }
             if (items.isEmpty()) return@mapNotNull null
 
+            val containedLists = contained.filter { it.kind in listKinds }
             val inlineProjections = contained.filter { it.kind in supportedInlineKinds }
-            val rows = items.map { item -> rowFor(item, items, lists, inlineProjections, source) }
+            val rows = items.map { item -> rowFor(item, items, containedLists, inlineProjections, source) }
             if (rows.any { it == null }) return@mapNotNull null
             val concrete = rows.filterNotNull()
             if (concrete.firstOrNull()?.depth != 0) return@mapNotNull null
@@ -160,14 +157,7 @@ internal object NativeListProjectionPlanner {
     fun sourceRanges(plan: NativeProjectionPlan): List<ProjectionRange> {
         if (plan.status != ProjectionPlanStatus.READY) return emptyList()
         val lists = plan.projections.filter { it.kind in listKinds }
-        return lists
-            .filter { candidate ->
-                lists.none { other ->
-                    other !== candidate &&
-                        other.sourceRange.startOffset <= candidate.sourceRange.startOffset &&
-                        other.sourceRange.endOffset >= candidate.sourceRange.endOffset
-                }
-            }
+        return filterTopLevelProjections(lists, strictOnly = false)
             .map { it.sourceRange }
     }
 

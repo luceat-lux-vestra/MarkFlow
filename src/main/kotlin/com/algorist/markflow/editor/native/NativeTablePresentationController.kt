@@ -113,6 +113,8 @@ internal object NativeTableProjectionPlanner {
             it.kind == NativeProjectionKind.TABLE_HEADER || it.kind == NativeProjectionKind.TABLE_ROW
         }
         val inlineProjections = plan.projections.filter { it.kind in tableInlineKinds }
+        val rowIndex = SortedRangeIndex(rows, NativeProjection::sourceRange)
+        val inlineIndex = SortedRangeIndex(inlineProjections, NativeProjection::sourceRange)
         return plan.projections
             .asSequence()
             .filter { it.kind == NativeProjectionKind.TABLE }
@@ -123,9 +125,7 @@ internal object NativeTableProjectionPlanner {
                     return@mapNotNull null
                 }
                 val alignments = tableAlignmentsFor(source, separatorRange) ?: return@mapNotNull null
-                val tableRows = rows
-                    .filter { row -> row.sourceRange.isInside(table.sourceRange) }
-                    .sortedBy { it.sourceRange.startOffset }
+                val tableRows = rowIndex.containedIn(table.sourceRange)
                 // A skipped or ambiguous row would conceal source without representing its cells.
                 // Never install part of the table model over the complete table source range.
                 if (tableRows.map(NativeProjection::sourceRange) != metadata.rowRanges ||
@@ -140,8 +140,9 @@ internal object NativeTableProjectionPlanner {
                     return@mapNotNull null
                 }
                 if (!fitsGridBudget(tableRows.size, alignments.size)) return@mapNotNull null
+                val tableInlines = inlineIndex.intersecting(table.sourceRange)
                 val rowModels = tableRows.map { row ->
-                    row.toTableRow(source, inlineProjections, alignments.size) ?: return@mapNotNull null
+                    row.toTableRow(source, tableInlines, alignments.size) ?: return@mapNotNull null
                 }
                 NativeTableModel(table.sourceRange, rowModels, alignments)
             }
