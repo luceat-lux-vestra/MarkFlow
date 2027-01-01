@@ -108,22 +108,56 @@ internal class NativePresentationBatch(private val editor: Editor) {
         }
     }
 
+    private fun hasPendingWork(): Boolean =
+        inlaysToDispose.isNotEmpty() || postFoldingSteps.isNotEmpty() || postInlayFoldingActions.isNotEmpty()
+
     private fun drainQueues(aborted: Boolean) {
         var currentAborted = aborted
         var passes = 0
-        while (
-            !editor.isDisposed &&
-            passes < MAX_DRAIN_PASSES &&
-            (inlaysToDispose.isNotEmpty() || postFoldingSteps.isNotEmpty() || postInlayFoldingActions.isNotEmpty())
-        ) {
-            val passAborted = currentAborted
-            currentAborted = false
-            passes += 1
-            completeNativePresentationDisposal(
-                { flushInlaysAndRollbacks(passAborted) },
-                { flushPostInlayFolds() },
-            )
-        }
+        var loopCompleted = false
+        completeNativePresentationDisposal(
+            {
+                while (
+                    !editor.isDisposed &&
+                    passes < MAX_DRAIN_PASSES &&
+                    hasPendingWork()
+                ) {
+                    val passAborted = currentAborted
+                    currentAborted = false
+                    passes += 1
+                    completeNativePresentationDisposal(
+                        { flushInlaysAndRollbacks(passAborted) },
+                        { flushPostInlayFolds() },
+                    )
+                }
+                loopCompleted = true
+            },
+            {
+                if (!editor.isDisposed && hasPendingWork()) {
+                    completeNativePresentationDisposal(
+                        { flushInlaysAndRollbacks(aborted = true) },
+                        { flushPostInlayFolds() },
+                        { disposeQueuedInlaysOnly() },
+                        {
+                            if (loopCompleted) {
+                                error("NativePresentationBatch exceeded max drain passes ($MAX_DRAIN_PASSES)")
+                            }
+                        },
+                    )
+                }
+            },
+        )
+    }
+
+    private fun disposeQueuedInlaysOnly() {
+        if (editor.isDisposed || inlaysToDispose.isEmpty()) return
+        val pending = inlaysToDispose.toList()
+        val disposedMask = BooleanArray(pending.size)
+        inlaysToDispose.clear()
+        completeNativePresentationDisposal(
+            { executeInlayFlush(pending, disposedMask, emptyList()) },
+            { disposeRemainingInlays(pending, disposedMask) },
+        )
     }
 
     private fun flushInlaysAndRollbacks(aborted: Boolean) {

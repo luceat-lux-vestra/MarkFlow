@@ -227,6 +227,104 @@ class NativeFoldingBatchTest : BasePlatformTestCase() {
         assertEquals("20 aborted rollbacks must execute in one trailing folding batch", 2, listener.batchEnds)
     }
 
+    fun testDrainLimitOverflowAbortsRemainingStepsDisposesInlaysAndThrows() {
+        val source = buildString { repeat(30) { i -> append("line-$i content\n") } }
+        myFixture.configureByText("folding-batch-drain-overflow.md", source)
+        val editor = myFixture.editor
+        val doc = editor.document
+        val batch = NativePresentationBatch(editor)
+
+        val overflowInlay = checkNotNull(
+            editor.inlayModel.addInlineElement(doc.getLineStartOffset(10), true, StubInlayRenderer)
+        )
+        var overflowFold: FoldRegion? = null
+        var overflowActionRan = false
+
+        fun schedulePass(remaining: Int) {
+            batch.afterFolding {
+                batch.run {
+                    if (remaining > 0) {
+                        schedulePass(remaining - 1)
+                    } else {
+                        val fold = checkNotNull(
+                            editor.foldingModel.addFoldRegion(doc.getLineStartOffset(10), doc.getLineEndOffset(10), "")
+                        )
+                        fold.isExpanded = false
+                        overflowFold = fold
+                        batch.disposeInlay(overflowInlay)
+                        batch.afterFolding(
+                            onAbort = { if (fold.isValid) editor.foldingModel.removeFoldRegion(fold) },
+                        ) {
+                            overflowActionRan = true
+                        }
+                    }
+                }
+            }
+        }
+
+        val error = runCatching {
+            batch.run {
+                schedulePass(remaining = 3)
+            }
+        }.exceptionOrNull()
+
+        assertTrue("Expected IllegalStateException, got $error", error is IllegalStateException)
+        assertTrue(
+            "Expected drain limit message, got ${error?.message}",
+            error?.message?.contains("exceeded max drain passes") == true,
+        )
+        assertFalse("overflow step action must not execute", overflowActionRan)
+        assertFalse("overflow queued inlay must be disposed", overflowInlay.isValid)
+        assertNotNull("overflow fold should have been created on pass 4", overflowFold)
+        assertFalse("overflow fold must be rolled back", overflowFold?.isValid == true)
+        assertEquals(0, editor.foldingModel.allFoldRegions.size)
+    }
+
+    fun testMidDrainExceptionAbortsNewlyQueuedWorkAndPreservesOriginalError() {
+        val source = buildString { repeat(30) { i -> append("line-$i content\n") } }
+        myFixture.configureByText("folding-batch-mid-drain-exception.md", source)
+        val editor = myFixture.editor
+        val doc = editor.document
+        val batch = NativePresentationBatch(editor)
+
+        val deferredInlay = checkNotNull(
+            editor.inlayModel.addInlineElement(doc.getLineStartOffset(12), true, StubInlayRenderer)
+        )
+        var deferredFold: FoldRegion? = null
+        var deferredActionRan = false
+
+        val error = runCatching {
+            batch.run {
+                batch.afterFolding {
+                    batch.run {
+                        val fold = checkNotNull(
+                            editor.foldingModel.addFoldRegion(doc.getLineStartOffset(12), doc.getLineEndOffset(12), "")
+                        )
+                        fold.isExpanded = false
+                        deferredFold = fold
+                        batch.disposeInlay(deferredInlay)
+                        batch.afterFolding(
+                            onAbort = { if (fold.isValid) editor.foldingModel.removeFoldRegion(fold) },
+                        ) {
+                            deferredActionRan = true
+                        }
+                    }
+                }
+                batch.afterFolding {
+                    throw IllegalArgumentException("synthetic step failure")
+                }
+            }
+        }.exceptionOrNull()
+
+        assertTrue("Expected IllegalArgumentException, got $error", error is IllegalArgumentException)
+        assertEquals("synthetic step failure", error?.message)
+        assertFalse("deferred step action must not execute after mid-drain exception", deferredActionRan)
+        assertFalse("deferred queued inlay must be disposed", deferredInlay.isValid)
+        assertNotNull("deferred fold should have been created", deferredFold)
+        assertFalse("deferred fold must be rolled back", deferredFold?.isValid == true)
+        assertEquals(0, editor.foldingModel.allFoldRegions.size)
+    }
+
     fun testFoldRegionsOverlappingPreservesForeignFoldContainmentAndBlocking() {
         val source = buildString {
             append("# Title\n\n")
