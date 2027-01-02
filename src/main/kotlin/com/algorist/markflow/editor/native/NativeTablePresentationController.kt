@@ -725,6 +725,20 @@ internal class NativeTableInlayRenderer(
     override fun calcHeightInPixels(inlay: Inlay<*>): Int =
         layoutPolicy.tableChrome().gridHeight(model.rows.size)
 
+    internal fun rowVerticalBounds(rowIndex: Int, inlayBounds: Rectangle): IntRange? {
+        val rowCount = model.rows.size
+        if (rowIndex !in 0 until rowCount || inlayBounds.width <= 0) return null
+        val chrome = layoutPolicy.tableChrome()
+        if (inlayBounds.height != chrome.gridHeight(rowCount)) return null
+        val top = inlayBounds.y + chrome.rowHeight * rowIndex
+        val bottomExclusive = if (rowIndex == rowCount - 1) {
+            inlayBounds.y + inlayBounds.height
+        } else {
+            top + chrome.rowHeight
+        }
+        return top until bottomExclusive
+    }
+
     override fun paint(
         inlay: Inlay<*>,
         g: Graphics,

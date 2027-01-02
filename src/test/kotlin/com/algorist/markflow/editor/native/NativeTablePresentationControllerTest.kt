@@ -15,6 +15,8 @@ import java.awt.Graphics
 import java.awt.Rectangle
 import java.awt.RenderingHints
 import java.awt.image.BufferedImage
+import java.nio.file.Files
+import java.nio.file.Path
 import java.util.concurrent.TimeUnit
 import javax.swing.JComponent
 import javax.swing.JFrame
@@ -840,6 +842,71 @@ After
             assertEquals(source, editor.document.text)
         } finally {
             table.dispose()
+        }
+    }
+
+    fun testTableInlayRowVerticalBoundsAccountsForBottomBorderAndFailsClosed() {
+        val source = """| Column A | Column B | Column C |
+|----------|----------|----------|
+| A1       | B1       | C1       |
+| A2       | B2       | C2       |
+| A3       | B3       | C3       |
+
+After
+"""
+        myFixture.configureByText("table-row-bounds.md", source)
+        val editor = myFixture.editor
+        val plan = NativeMarkdownProjectionPlanner.plan(ProjectionSnapshot.capture(editor.document, 0L))
+        val model = NativeTableProjectionPlanner.plan(plan).single()
+        assertEquals(4, model.rows.size)
+
+        val renderer = NativeTableInlayRenderer(editor, model)
+        val chrome = NativePresentationLayoutPolicy(editor).tableChrome()
+        val height = chrome.gridHeight(4)
+        val bounds = Rectangle(0, 100, 300, height)
+
+        assertEquals(100 until (100 + chrome.rowHeight), renderer.rowVerticalBounds(0, bounds))
+        assertEquals(
+            (100 + 2 * chrome.rowHeight) until (100 + 3 * chrome.rowHeight),
+            renderer.rowVerticalBounds(2, bounds),
+        )
+        assertEquals(
+            (100 + 3 * chrome.rowHeight) until (100 + height),
+            renderer.rowVerticalBounds(3, bounds),
+        )
+        assertNull(renderer.rowVerticalBounds(0, Rectangle(0, 100, 300, height - 1)))
+        assertNull(renderer.rowVerticalBounds(0, Rectangle(0, 100, 300, height + 1)))
+        assertNull(renderer.rowVerticalBounds(0, Rectangle(0, 100, 0, height)))
+        assertNull(renderer.rowVerticalBounds(-1, bounds))
+        assertNull(renderer.rowVerticalBounds(4, bounds))
+
+        val singleRowModel = model.copy(rows = model.rows.take(1))
+        val singleRowRenderer = NativeTableInlayRenderer(editor, singleRowModel)
+        val singleRowHeight = chrome.gridHeight(1)
+        assertEquals(
+            100 until (100 + singleRowHeight),
+            singleRowRenderer.rowVerticalBounds(0, Rectangle(0, 100, 300, singleRowHeight)),
+        )
+        assertNull(
+            singleRowRenderer.rowVerticalBounds(0, Rectangle(0, 100, 300, singleRowHeight - 1)),
+        )
+    }
+
+    fun testDifferentialBridgeResolvesTableAnchorRowOnExamplesEg2() {
+        val source = Files.readString(Path.of("examples", "eg2.md").toAbsolutePath().normalize())
+        myFixture.configureByText("eg2.md", source)
+        val editor = myFixture.editor
+        editor.caretModel.moveToOffset(0)
+        assertTrue(NativeMarkFlowProductionLifecycle.attachOwned(editor))
+        try {
+            val report = NativeDifferentialPreviewE2EBridge.nativeSourceAnchorViewport(editor, 63)
+            assertTrue("expected collapsed line start:\n$report", report.contains("line_start_collapsed=true"))
+            assertTrue("expected table_inlay_row:\n$report", report.contains("anchor_kind=table_inlay_row"))
+            assertTrue("expected row 0:\n$report", report.contains("anchor_row_index=0"))
+            assertTrue("expected 4 rows:\n$report", report.contains("anchor_row_count=4"))
+            assertFalse("expected non-empty source range:\n$report", report.contains("anchor_source_range=none"))
+        } finally {
+            assertTrue(NativeMarkFlowProductionLifecycle.releaseOwned(editor))
         }
     }
 }

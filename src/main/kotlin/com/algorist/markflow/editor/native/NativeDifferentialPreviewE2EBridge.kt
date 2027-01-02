@@ -639,15 +639,12 @@ internal object NativeDifferentialPreviewE2EBridge {
                 candidate.offset == model.sourceRange.endOffset &&
                     (candidate.renderer as? NativeTableInlayRenderer)?.sourceRange == model.sourceRange
             } ?: return@forEach
+            val renderer = inlay.renderer as NativeTableInlayRenderer
             val bounds = inlay.bounds ?: return@forEach
-            if (bounds.width <= 0 || bounds.height <= 0 || model.rows.isEmpty() ||
-                bounds.height % model.rows.size != 0
-            ) return@forEach
-            val height = bounds.height / model.rows.size
-            if (height <= 0) return@forEach
+            val rowBounds = renderer.rowVerticalBounds(rowIndex, bounds) ?: return@forEach
             candidates += NativeAnchorRow(
                 "table_inlay_row", model.rows[rowIndex].sourceRange, rowIndex, model.rows.size,
-                bounds, bounds.y + height * rowIndex, bounds.y + height * (rowIndex + 1),
+                bounds, rowBounds.first, rowBounds.last + 1,
             )
         }
 
