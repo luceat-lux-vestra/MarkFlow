@@ -153,6 +153,7 @@ internal class NativeDerivedPresentationController(
     private val executeArtifactDecode: ((() -> Unit) -> Unit) = { task ->
         ApplicationManager.getApplication().executeOnPooledThread { task() }
     },
+    private val artifactBudget: NativePresentationArtifactBudget = NativePresentationArtifactBudget(),
 ) : Disposable {
     private val gson = Gson()
     private val pending = LinkedHashMap<String, PendingRequest>()
@@ -161,6 +162,9 @@ internal class NativeDerivedPresentationController(
     private val ownedInlays = LinkedHashMap<ProjectionKey, Inlay<*>>()
     private val errorMessages = LinkedHashMap<ProjectionKey, String>()
     private val errorInlays = LinkedHashMap<ProjectionKey, Inlay<*>>()
+    private val admissionQueue = NativeViewportAdmissionQueue<ProjectionKey, QueuedRender> {
+        it.projection.sourceRange
+    }
     private val presentationBatch = NativePresentationBatch(editor)
     private val activityTracker = NativeRangeActivityTracker<ProjectionKey, NativeDerivedProjection>(
         keyOf = ProjectionKey::of,
@@ -172,9 +176,12 @@ internal class NativeDerivedPresentationController(
     private var currentDerived = emptyList<NativeDerivedProjection>()
     private var disposed = false
     private var viewportRefreshGeneration = 0L
+    private var viewportAdmissionGeneration = 0L
     private var mermaidDecodeGeneration = 0L
     private var planDecodeGeneration = 0L
+    private var pumpingQueue = false
     private var lastObservedVisibleAreaWidth = editor.scrollingModel.visibleArea.width
+    private var lastObservedVisibleArea = Rectangle(editor.scrollingModel.visibleArea)
     private var lastRequestedPresentationWidth: Int? = null
     private var staleResultsRejected = 0L
     private var nextArtifactDecodeHoldForDiagnostics: NativeArtifactDecodeHold? = null
@@ -188,11 +195,17 @@ internal class NativeDerivedPresentationController(
     private val visibleAreaListener = object : VisibleAreaListener {
         override fun visibleAreaChanged(event: VisibleAreaEvent) {
             if (disposed || editor.isDisposed) return
-            val width = event.newRectangle.width
-            if (width == lastObservedVisibleAreaWidth) return
-            lastObservedVisibleAreaWidth = width
-            updateBlockInlayGeometry()
-            schedulePresentationWidthRefresh()
+            val newRect = event.newRectangle
+            val width = newRect.width
+            if (width != lastObservedVisibleAreaWidth) {
+                lastObservedVisibleAreaWidth = width
+                updateBlockInlayGeometry()
+                schedulePresentationWidthRefresh()
+            }
+            if (newRect != lastObservedVisibleArea) {
+                lastObservedVisibleArea = Rectangle(newRect)
+                scheduleViewportAdmission()
+            }
         }
     }
 
@@ -254,6 +267,9 @@ internal class NativeDerivedPresentationController(
         planDecodeGeneration++
         mermaidDecodeGeneration++
         viewportRefreshGeneration++
+        viewportAdmissionGeneration++
+        admissionQueue.clear()
+        artifactBudget.releaseOwner(NativeArtifactOwner.DERIVED)
         currentPlanIdentity = null
         currentPlan = null
         currentDerived = emptyList()
@@ -283,6 +299,7 @@ internal class NativeDerivedPresentationController(
         val canCarryDecoded = canCarryDecodedForPlan(plan, richEnabled, presentationWidth)
 
         cancelPendingOrRevoke()
+        admissionQueue.clear()
         presentationBatch.run {
             val carriedKeys = reconcileCarriedPresentation(canCarryDecoded, nextDerived)
 
@@ -293,6 +310,7 @@ internal class NativeDerivedPresentationController(
             if (!hasCarriedMermaid(carriedKeys)) {
                 lastRequestedPresentationWidth = null
             }
+            syncCarriedBudgetEntries(carriedKeys)
             val caretActivity = CaretActivitySnapshot.capture(editor)
             if (plan.status != ProjectionPlanStatus.READY || currentDerived.isEmpty()) {
                 activityTracker.clear()
@@ -341,12 +359,39 @@ internal class NativeDerivedPresentationController(
         canCarryDecoded: Boolean,
         nextDerived: List<NativeDerivedProjection>,
     ): Set<ProjectionKey> {
-        if (canCarryDecoded) return carryForwardStableDecoded(nextDerived)
+        if (canCarryDecoded) {
+            val carried = carryForwardStableDecoded(nextDerived)
+            if (carried.isEmpty()) {
+                artifactBudget.releaseOwner(NativeArtifactOwner.DERIVED)
+            }
+            return carried
+        }
         clearOwnedPresentation()
         clearErrorPresentation()
         decoded.clear()
         errorMessages.clear()
+        artifactBudget.releaseOwner(NativeArtifactOwner.DERIVED)
         return emptySet()
+    }
+
+    private fun syncCarriedBudgetEntries(carriedKeys: Set<ProjectionKey>) {
+        artifactBudget.releaseOwner(NativeArtifactOwner.DERIVED)
+        if (carriedKeys.isEmpty()) return
+        val viewport = artifactBudget.viewportWindow(editor)
+        currentDerived.forEach { projection ->
+            val key = ProjectionKey.of(projection)
+            if (key in carriedKeys) {
+                decoded[key]?.let { artifact ->
+                    artifactBudget.record(
+                        owner = NativeArtifactOwner.DERIVED,
+                        key = key,
+                        image = artifact.image,
+                        sourceRange = projection.sourceRange,
+                        currentViewport = viewport,
+                    ) { evictDecodedArtifact(key, projection) }
+                }
+            }
+        }
     }
 
     private fun hasCarriedMermaid(carriedKeys: Set<ProjectionKey>): Boolean =
@@ -362,7 +407,7 @@ internal class NativeDerivedPresentationController(
     ) {
         val projectionsToRender = currentDerived.filter { ProjectionKey.of(it) !in carriedKeys }
         if (projectionsToRender.isEmpty()) return
-        val selectedRuntime = runtimeForRequest() ?: run {
+        if (runtimeForRequest() == null) {
             rendererFailures += projectionsToRender.size
             return
         }
@@ -372,17 +417,21 @@ internal class NativeDerivedPresentationController(
         }
         projectionsToRender.forEach { projection ->
             // Reserve the exact derived source range while it is still expanded. This keeps exact
-            // Markdown visible while rendering is pending, but prevents later platform Markdown
-            // folding from claiming the same range before the renderer artifact arrives.
+            // Markdown visible while rendering is pending/queued, and prevents later platform
+            // Markdown folding from claiming the same range before the renderer artifact arrives.
             reserveFold(projection)
-            request(
-                selectedRuntime,
-                plan.identity,
-                projection,
-                settings,
-                presentationWidth = presentationWidth,
+            val key = ProjectionKey.of(projection)
+            admissionQueue.enqueue(
+                key,
+                QueuedRender(
+                    planIdentity = plan.identity,
+                    projection = projection,
+                    settings = settings,
+                    presentationWidth = presentationWidth,
+                ),
             )
         }
+        pumpRenderQueue()
     }
 
     private fun reconcileCarriedActivity(
@@ -434,6 +483,7 @@ internal class NativeDerivedPresentationController(
 
         // PNG decoding outlives pending renderer requests. Revoke before releasing their inlays.
         mermaidDecodeGeneration++
+        admissionQueue.removeIf { _, queued -> queued.projection.kind == NativeDerivedProjectionKind.MERMAID }
         completeNativePresentationDisposal(
             {
                 cancelPending { pendingRequest ->
@@ -445,6 +495,7 @@ internal class NativeDerivedPresentationController(
                     mermaid.forEach { projection ->
                         val key = ProjectionKey.of(projection)
                         decoded.remove(key)
+                        artifactBudget.release(NativeArtifactOwner.DERIVED, key)
                         errorMessages.remove(key)
                         releaseOwned(key)
                         removeErrorInlay(key)
@@ -454,8 +505,7 @@ internal class NativeDerivedPresentationController(
         )
 
         presentationBatch.run {
-            val selectedRuntime = runtimeForRequest()
-            if (selectedRuntime == null) {
+            if (runtimeForRequest() == null) {
                 rendererFailures += mermaid.size
                 return@run
             }
@@ -467,15 +517,86 @@ internal class NativeDerivedPresentationController(
 
             mermaid.forEach { projection ->
                 reserveFold(projection)
-                request(
-                    selectedRuntime,
-                    plan.identity,
-                    projection,
-                    settings,
-                    presentationWidth = normalizedWidth,
+                val key = ProjectionKey.of(projection)
+                admissionQueue.enqueue(
+                    key,
+                    QueuedRender(
+                        planIdentity = plan.identity,
+                        projection = projection,
+                        settings = settings,
+                        presentationWidth = normalizedWidth,
+                    ),
                 )
             }
+            pumpRenderQueue()
             refreshActivity(plan)
+        }
+    }
+
+    internal fun refreshViewportAdmission() {
+        if (disposed || editor.isDisposed) return
+        ApplicationManager.getApplication().assertIsDispatchThread()
+        val plan = currentPlan ?: return
+        if (plan.status != ProjectionPlanStatus.READY ||
+            plan.identity != currentPlanIdentity ||
+            !matchesCurrentIdentity(plan.identity) ||
+            !runCatching(richPresentationEnabled).getOrDefault(false)
+        ) {
+            return
+        }
+        val viewport = artifactBudget.viewportWindow(editor)
+        admissionQueue.promoteEvictedInViewport(viewport)
+        currentDerived.forEach { projection ->
+            val key = ProjectionKey.of(projection)
+            if (key in decoded && viewport.admits(projection.sourceRange)) {
+                artifactBudget.touch(NativeArtifactOwner.DERIVED, key)
+            }
+        }
+        pumpRenderQueue()
+    }
+
+    private fun scheduleViewportAdmission() {
+        if (disposed || editor.isDisposed) return
+        val requestGeneration = ++viewportAdmissionGeneration
+        ApplicationManager.getApplication().invokeLater {
+            if (disposed || editor.isDisposed || requestGeneration != viewportAdmissionGeneration) {
+                return@invokeLater
+            }
+            refreshViewportAdmission()
+        }
+    }
+
+    private fun pumpRenderQueue() {
+        if (pumpingQueue || disposed || editor.isDisposed) return
+        if (!runCatching(richPresentationEnabled).getOrDefault(false)) return
+        val selectedRuntime = runtimeForRequest() ?: return
+        val viewport = artifactBudget.viewportWindow(editor)
+        val anchorOffset = editor.caretModel.primaryCaret.offset
+        pumpingQueue = true
+        try {
+            currentDerived.forEach { projection ->
+                val key = ProjectionKey.of(projection)
+                if (key in decoded && viewport.admits(projection.sourceRange)) {
+                    artifactBudget.touch(NativeArtifactOwner.DERIVED, key)
+                }
+            }
+            while (!disposed && !editor.isDisposed && pending.size < artifactBudget.maxInFlightDerivedRequests) {
+                val (key, queued) = admissionQueue.pollNextAdmitted(viewport, anchorOffset) ?: break
+                if (!isCurrent(queued.planIdentity) || key in decoded) continue
+                // Reserve the exact derived source range while it is still expanded. This keeps exact
+                // Markdown visible while rendering is pending, but prevents later platform Markdown
+                // folding from claiming the same range before the renderer artifact arrives.
+                reserveFold(queued.projection)
+                request(
+                    selectedRuntime,
+                    queued.planIdentity,
+                    queued.projection,
+                    queued.settings,
+                    presentationWidth = queued.presentationWidth,
+                )
+            }
+        } finally {
+            pumpingQueue = false
         }
     }
 
@@ -718,42 +839,46 @@ internal class NativeDerivedPresentationController(
         onEdt {
             val expected = pending.remove(requestId) ?: return@onEdt
             if (disposed || editor.isDisposed) return@onEdt
-            if (result.identity != expected.rendererIdentity || !isCurrent(expected.planIdentity)) {
-                staleResultsRejected += 1
-                if (isCurrent(expected.planIdentity)) {
-                    releaseOwned(ProjectionKey.of(expected.projection))
-                }
-                return@onEdt
-            }
-            if (result.status != "success") {
-                rendererFailures += 1
-                val key = ProjectionKey.of(expected.projection)
-                releaseOwned(key)
-                LOG.warn(
-                    "MarkFlow native derived renderer failed kind=${expected.projection.kind} " +
-                        "code=${result.code ?: "unknown"} retryable=${result.retryable}"
-                )
-                if (
-                    expected.projection.kind == NativeDerivedProjectionKind.MERMAID &&
-                    expected.mermaidErrorDisplay == MERMAID_INLINE_ERROR_BOX
-                ) {
-                    val message = expected.mermaidErrorMessage.take(MAX_ERROR_MESSAGE_CHARS)
-                    errorMessages[key] = message
-                    if (!isActive(expected.projection)) {
-                        installErrorIfCurrent(expected.planIdentity, expected.projection, message)
-                    } else {
-                        activityTracker.markRevealed(key)
+            try {
+                if (result.identity != expected.rendererIdentity || !isCurrent(expected.planIdentity)) {
+                    staleResultsRejected += 1
+                    if (isCurrent(expected.planIdentity)) {
+                        releaseOwned(ProjectionKey.of(expected.projection))
                     }
+                    return@onEdt
                 }
-                return@onEdt
+                if (result.status != "success") {
+                    rendererFailures += 1
+                    val key = ProjectionKey.of(expected.projection)
+                    releaseOwned(key)
+                    LOG.warn(
+                        "MarkFlow native derived renderer failed kind=${expected.projection.kind} " +
+                            "code=${result.code ?: "unknown"} retryable=${result.retryable}"
+                    )
+                    if (
+                        expected.projection.kind == NativeDerivedProjectionKind.MERMAID &&
+                        expected.mermaidErrorDisplay == MERMAID_INLINE_ERROR_BOX
+                    ) {
+                        val message = expected.mermaidErrorMessage.take(MAX_ERROR_MESSAGE_CHARS)
+                        errorMessages[key] = message
+                        if (!isActive(expected.projection)) {
+                            installErrorIfCurrent(expected.planIdentity, expected.projection, message)
+                        } else {
+                            activityTracker.markRevealed(key)
+                        }
+                    }
+                    return@onEdt
+                }
+                val artifact = result.presentationArtifact
+                if (artifact == null) {
+                    missingArtifacts += 1
+                    releaseOwned(ProjectionKey.of(expected.projection))
+                    return@onEdt
+                }
+                decodeArtifactAsync(expected, artifact)
+            } finally {
+                pumpRenderQueue()
             }
-            val artifact = result.presentationArtifact
-            if (artifact == null) {
-                missingArtifacts += 1
-                releaseOwned(ProjectionKey.of(expected.projection))
-                return@onEdt
-            }
-            decodeArtifactAsync(expected, artifact)
         }
     }
 
@@ -800,10 +925,19 @@ internal class NativeDerivedPresentationController(
                 }
                 val key = ProjectionKey.of(expected.projection)
                 decoded[key] = decodedArtifact
-                if (!isActive(expected.projection)) {
-                    installIfCurrent(expected.planIdentity, expected.projection, decodedArtifact)
-                } else {
-                    activityTracker.markRevealed(key)
+                artifactBudget.record(
+                    owner = NativeArtifactOwner.DERIVED,
+                    key = key,
+                    image = decodedArtifact.image,
+                    sourceRange = expected.projection.sourceRange,
+                    currentViewport = artifactBudget.viewportWindow(editor),
+                ) { evictDecodedArtifact(key, expected.projection) }
+                if (key in decoded) {
+                    if (!isActive(expected.projection)) {
+                        installIfCurrent(expected.planIdentity, expected.projection, decodedArtifact)
+                    } else {
+                        activityTracker.markRevealed(key)
+                    }
                 }
             }
         }
@@ -1038,8 +1172,11 @@ internal class NativeDerivedPresentationController(
         // or runtime disposal throws. Every independent cleanup is attempted once.
         disposed = true
         viewportRefreshGeneration += 1
+        viewportAdmissionGeneration += 1
         planDecodeGeneration++
         mermaidDecodeGeneration++
+        admissionQueue.clear()
+        artifactBudget.releaseOwner(NativeArtifactOwner.DERIVED)
         val hold = nextArtifactDecodeHoldForDiagnostics
         nextArtifactDecodeHoldForDiagnostics = null
         val ownedRuntime = runtime
@@ -1066,6 +1203,36 @@ internal class NativeDerivedPresentationController(
         val application = ApplicationManager.getApplication()
         if (application.isDispatchThread) action() else application.invokeLater(action)
     }
+
+    private fun evictDecodedArtifact(key: ProjectionKey, projection: NativeDerivedProjection) {
+        decoded.remove(key)
+        releaseOwned(key)
+        val identity = currentPlanIdentity ?: return
+        if (disposed || editor.isDisposed) return
+        if (currentDerived.none { ProjectionKey.of(it) == key }) return
+        val settings = runCatching(settingsProvider).getOrNull() ?: return
+        val width = if (projection.kind == NativeDerivedProjectionKind.MERMAID) {
+            lastRequestedPresentationWidth
+        } else {
+            null
+        }
+        admissionQueue.recordEvicted(
+            key,
+            QueuedRender(
+                planIdentity = identity,
+                projection = projection,
+                settings = settings,
+                presentationWidth = width,
+            ),
+        )
+    }
+
+    private data class QueuedRender(
+        val planIdentity: ProjectionSourceIdentity,
+        val projection: NativeDerivedProjection,
+        val settings: MarkFlowRuntimeSettings,
+        val presentationWidth: Int?,
+    )
 
     private data class PendingRequest(
         val planIdentity: ProjectionSourceIdentity,

@@ -54,10 +54,14 @@ internal class NativeRawHtmlPresentationController(
     private val editor: Editor,
     private val renderer: NativeRawHtmlRenderer = NativeSwingRawHtmlRenderer,
     private val richPresentationEnabled: () -> Boolean = { !ScreenReader.isActive() },
+    private val artifactBudget: NativePresentationArtifactBudget = NativePresentationArtifactBudget(),
 ) : Disposable {
     private val pending = LinkedHashMap<Long, PendingRequest>()
     private val artifacts = LinkedHashMap<ProjectionKey, BufferedImage>()
     private val owned = LinkedHashMap<ProjectionKey, OwnedPresentation>()
+    private val admissionQueue = NativeViewportAdmissionQueue<ProjectionKey, QueuedRawHtmlRender> {
+        it.projection.sourceRange
+    }
     private val presentationBatch = NativePresentationBatch(editor)
     private val activityTracker = NativeRangeActivityTracker<ProjectionKey, NativeRawHtmlProjection>(
         keyOf = ProjectionKey::of,
@@ -67,19 +71,28 @@ internal class NativeRawHtmlPresentationController(
     private var currentProjections = emptyList<NativeRawHtmlProjection>()
     private var disposed = false
     private var generation = 0L
+    private var viewportAdmissionGeneration = 0L
+    private var pumpingQueue = false
     private var blockedPreviews = 0L
     private var rendererFailures = 0L
     private var staleResultsRejected = 0L
     private var accessibilityFallbacks = 0L
     private var lastVisibleAreaWidth = editor.scrollingModel.visibleArea.width
+    private var lastObservedVisibleArea = Rectangle(editor.scrollingModel.visibleArea)
 
     private val visibleAreaListener = object : VisibleAreaListener {
         override fun visibleAreaChanged(event: VisibleAreaEvent) {
             if (disposed || editor.isDisposed) return
-            val width = event.newRectangle.width
-            if (width == lastVisibleAreaWidth) return
-            lastVisibleAreaWidth = width
-            updateOwnedPresentationGeometry()
+            val newRect = event.newRectangle
+            val width = newRect.width
+            if (width != lastVisibleAreaWidth) {
+                lastVisibleAreaWidth = width
+                updateOwnedPresentationGeometry()
+            }
+            if (newRect != lastObservedVisibleArea) {
+                lastObservedVisibleArea = Rectangle(newRect)
+                scheduleViewportAdmission()
+            }
         }
     }
 
@@ -132,6 +145,9 @@ internal class NativeRawHtmlPresentationController(
         requireAlive()
         ApplicationManager.getApplication().assertIsDispatchThread()
         invalidatePendingGeneration(countAsStale = false)
+        viewportAdmissionGeneration += 1
+        admissionQueue.clear()
+        artifactBudget.releaseOwner(NativeArtifactOwner.RAW_HTML)
         currentIdentity = null
         currentProjections = emptyList()
         artifacts.clear()
@@ -145,6 +161,9 @@ internal class NativeRawHtmlPresentationController(
         check(matchesDocument(plan.identity)) { "raw HTML plan is stale before application" }
 
         invalidatePendingGeneration(countAsStale = false)
+        viewportAdmissionGeneration += 1
+        admissionQueue.clear()
+        artifactBudget.releaseOwner(NativeArtifactOwner.RAW_HTML)
         val nextProjections = NativeRawHtmlProjectionPlanner.plan(plan)
         val richEnabled = runCatching(richPresentationEnabled).getOrDefault(false)
         val caretActivity = CaretActivitySnapshot.capture(editor)
@@ -163,7 +182,60 @@ internal class NativeRawHtmlPresentationController(
                 accessibilityFallbacks += currentProjections.size
                 return@run
             }
-            currentProjections.forEach { projection -> request(plan.identity, projection) }
+            val currentGen = generation
+            currentProjections.forEach { projection ->
+                admissionQueue.enqueue(
+                    ProjectionKey.of(projection),
+                    QueuedRawHtmlRender(currentGen, plan.identity, projection),
+                )
+            }
+            pumpRenderQueue()
+        }
+    }
+
+    internal fun refreshViewportAdmission() {
+        if (disposed || editor.isDisposed) return
+        ApplicationManager.getApplication().assertIsDispatchThread()
+        val identity = currentIdentity ?: return
+        if (!runCatching(richPresentationEnabled).getOrDefault(false) || !isCurrent(identity)) return
+        val viewport = artifactBudget.viewportWindow(editor)
+        admissionQueue.promoteEvictedInViewport(viewport)
+        currentProjections.forEach { projection ->
+            val key = ProjectionKey.of(projection)
+            if (key in artifacts && viewport.admits(projection.sourceRange)) {
+                artifactBudget.touch(NativeArtifactOwner.RAW_HTML, key)
+            }
+        }
+        pumpRenderQueue()
+    }
+
+    private fun scheduleViewportAdmission() {
+        if (disposed || editor.isDisposed) return
+        val requestGen = ++viewportAdmissionGeneration
+        ApplicationManager.getApplication().invokeLater {
+            if (disposed || editor.isDisposed || requestGen != viewportAdmissionGeneration) {
+                return@invokeLater
+            }
+            refreshViewportAdmission()
+        }
+    }
+
+    private fun pumpRenderQueue() {
+        if (pumpingQueue || disposed || editor.isDisposed) return
+        if (!runCatching(richPresentationEnabled).getOrDefault(false)) return
+        val viewport = artifactBudget.viewportWindow(editor)
+        val anchorOffset = editor.caretModel.primaryCaret.offset
+        pumpingQueue = true
+        try {
+            while (!disposed && !editor.isDisposed && pending.size < artifactBudget.maxInFlightRawHtmlRenders) {
+                val (key, queued) = admissionQueue.pollNextAdmitted(viewport, anchorOffset) ?: break
+                if (queued.generation != generation || !isCurrent(queued.identity) || key in artifacts) {
+                    continue
+                }
+                request(queued.identity, queued.projection)
+            }
+        } finally {
+            pumpingQueue = false
         }
     }
 
@@ -196,14 +268,18 @@ internal class NativeRawHtmlPresentationController(
     private fun onRenderResult(requestId: Long, result: NativeRawHtmlRenderResult) {
         val expected = pending.remove(requestId) ?: return
         if (disposed || editor.isDisposed) return
-        if (isStaleRenderResult(expected)) {
-            staleResultsRejected += 1
-            return
-        }
-        when (result) {
-            is NativeRawHtmlRenderResult.Blocked -> blockedPreviews += 1
-            is NativeRawHtmlRenderResult.Failure -> rendererFailures += 1
-            is NativeRawHtmlRenderResult.Success -> handleRenderedImage(expected, result.image)
+        try {
+            if (isStaleRenderResult(expected)) {
+                staleResultsRejected += 1
+                return
+            }
+            when (result) {
+                is NativeRawHtmlRenderResult.Blocked -> blockedPreviews += 1
+                is NativeRawHtmlRenderResult.Failure -> rendererFailures += 1
+                is NativeRawHtmlRenderResult.Success -> handleRenderedImage(expected, result.image)
+            }
+        } finally {
+            pumpRenderQueue()
         }
     }
 
@@ -226,10 +302,32 @@ internal class NativeRawHtmlPresentationController(
         }
         val key = ProjectionKey.of(expected.projection)
         artifacts[key] = image
-        if (!isActive(expected.projection)) {
-            installIfCurrent(expected.identity, expected.projection, image)
-        } else {
-            activityTracker.markRevealed(key)
+        artifactBudget.record(
+            owner = NativeArtifactOwner.RAW_HTML,
+            key = key,
+            image = image,
+            sourceRange = expected.projection.sourceRange,
+            currentViewport = artifactBudget.viewportWindow(editor),
+        ) { evictDecodedArtifact(key, expected.generation, expected.identity, expected.projection) }
+        if (key in artifacts) {
+            if (!isActive(expected.projection)) {
+                installIfCurrent(expected.identity, expected.projection, image)
+            } else {
+                activityTracker.markRevealed(key)
+            }
+        }
+    }
+
+    private fun evictDecodedArtifact(
+        key: ProjectionKey,
+        requestGeneration: Long,
+        identity: ProjectionSourceIdentity,
+        projection: NativeRawHtmlProjection,
+    ) {
+        artifacts.remove(key)
+        removeOwned(key)
+        if (!disposed && !editor.isDisposed && requestGeneration == generation && currentIdentity == identity) {
+            admissionQueue.recordEvicted(key, QueuedRawHtmlRender(requestGeneration, identity, projection))
         }
     }
 
@@ -352,6 +450,9 @@ internal class NativeRawHtmlPresentationController(
         if (disposed || editor.isDisposed) return
         ApplicationManager.getApplication().assertIsDispatchThread()
         invalidatePendingGeneration(countAsStale = true)
+        viewportAdmissionGeneration += 1
+        admissionQueue.clear()
+        artifactBudget.releaseOwner(NativeArtifactOwner.RAW_HTML)
         clearOwnedPresentation()
         artifacts.clear()
         currentProjections = emptyList()
@@ -404,6 +505,9 @@ internal class NativeRawHtmlPresentationController(
         }
         disposed = true
         invalidatePendingGeneration(countAsStale = false)
+        viewportAdmissionGeneration += 1
+        admissionQueue.clear()
+        artifactBudget.releaseOwner(NativeArtifactOwner.RAW_HTML)
         artifacts.clear()
         currentProjections = emptyList()
         currentIdentity = null
@@ -420,6 +524,12 @@ internal class NativeRawHtmlPresentationController(
         val application = ApplicationManager.getApplication()
         if (application.isDispatchThread) action() else application.invokeLater(action)
     }
+
+    private data class QueuedRawHtmlRender(
+        val generation: Long,
+        val identity: ProjectionSourceIdentity,
+        val projection: NativeRawHtmlProjection,
+    )
 
     private data class PendingRequest(
         val generation: Long,

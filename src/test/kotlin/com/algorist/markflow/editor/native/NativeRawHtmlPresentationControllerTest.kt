@@ -91,7 +91,11 @@ class NativeRawHtmlPresentationControllerTest : BasePlatformTestCase() {
         val stamp = myFixture.editor.document.modificationStamp
         var enabled = true
         val renderer = DeferredRenderer()
-        val controller = NativeRawHtmlPresentationController(myFixture.editor, renderer) { enabled }
+        val controller = NativeRawHtmlPresentationController(
+            editor = myFixture.editor,
+            renderer = renderer,
+            richPresentationEnabled = { enabled },
+        )
         Disposer.register(testRootDisposable, controller)
         val current = plan()
         controller.applyPlan(current)

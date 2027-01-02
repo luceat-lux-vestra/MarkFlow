@@ -50,14 +50,24 @@ internal object NativeMarkFlowProductionLifecycle {
         val constructionCleanup = NativePresentationConstructionCleanupState()
         return try {
             val richEnabled = { !ScreenReader.isActive() && foldingLease?.sourceVisibilityRequired != true }
-            hostResources = NativeHostResourcePresentationController(editor, richPresentationEnabled = richEnabled)
+            val artifactBudget = NativePresentationArtifactBudget()
+            hostResources = NativeHostResourcePresentationController(
+                editor = editor,
+                richPresentationEnabled = richEnabled,
+                artifactBudget = artifactBudget,
+            )
             derivedPresentation = NativeDerivedPresentationController(
                 editor = editor,
                 runtime = null,
                 runtimeProvider = ::createRendererRuntimeOrNull,
                 richPresentationEnabled = richEnabled,
+                artifactBudget = artifactBudget,
             )
-            rawHtmlPresentation = NativeRawHtmlPresentationController(editor, richPresentationEnabled = richEnabled)
+            rawHtmlPresentation = NativeRawHtmlPresentationController(
+                editor = editor,
+                richPresentationEnabled = richEnabled,
+                artifactBudget = artifactBudget,
+            )
             val controller = NativePresentationController(
                 editor = editor,
                 configGeneration = {

@@ -67,12 +67,16 @@ internal class NativeHostResourcePresentationController(
     private val imageResolver: (Path, String) -> NativeLocalImageResult = NativeLocalImageResolver::resolve,
     private val externalNavigator: (URI) -> Unit = { uri -> BrowserUtil.browse(uri.toString()) },
     private val richPresentationEnabled: () -> Boolean = { !ScreenReader.isActive() },
+    private val artifactBudget: NativePresentationArtifactBudget = NativePresentationArtifactBudget(),
 ) : Disposable {
     private var currentPlanIdentity: ProjectionSourceIdentity? = null
     private var currentResources = emptyList<NativeHostResourceProjection>()
     private var navigationSnapshot: NavigationSnapshot? = null
     private val decodedImages = LinkedHashMap<ResourceKey, NativeLocalImageArtifact>()
     private val ownedImages = LinkedHashMap<ResourceKey, OwnedImagePresentation>()
+    private val admissionQueue = NativeViewportAdmissionQueue<ResourceKey, QueuedImageLoad> {
+        it.projection.sourceRange
+    }
     private val presentationBatch = NativePresentationBatch(editor)
     private val imageActivityTracker = NativeRangeActivityTracker<ResourceKey, NativeHostResourceProjection>(
         keyOf = ResourceKey::of,
@@ -80,6 +84,8 @@ internal class NativeHostResourcePresentationController(
     )
     private var disposed = false
     private var requestGeneration = 0L
+    private var viewportAdmissionGeneration = 0L
+    private var pumpingImageLoads = false
     private var pendingImageLoads = 0
     private var staleImageResultsRejected = 0L
     private var imageFailures = 0L
@@ -87,14 +93,21 @@ internal class NativeHostResourcePresentationController(
     private var navigationAccepted = 0L
     private var navigationRejected = 0L
     private var lastVisibleAreaWidth = editor.scrollingModel.visibleArea.width
+    private var lastObservedVisibleArea = Rectangle(editor.scrollingModel.visibleArea)
 
     private val visibleAreaListener = object : VisibleAreaListener {
         override fun visibleAreaChanged(event: VisibleAreaEvent) {
             if (disposed || editor.isDisposed) return
-            val width = event.newRectangle.width
-            if (width == lastVisibleAreaWidth) return
-            lastVisibleAreaWidth = width
-            updateOwnedImageGeometry()
+            val newRect = event.newRectangle
+            val width = newRect.width
+            if (width != lastVisibleAreaWidth) {
+                lastVisibleAreaWidth = width
+                updateOwnedImageGeometry()
+            }
+            if (newRect != lastObservedVisibleArea) {
+                lastObservedVisibleArea = Rectangle(newRect)
+                scheduleViewportAdmission()
+            }
         }
     }
 
@@ -139,7 +152,10 @@ internal class NativeHostResourcePresentationController(
         requireAlive()
         ApplicationManager.getApplication().assertIsDispatchThread()
         requestGeneration += 1
+        viewportAdmissionGeneration += 1
         pendingImageLoads = 0
+        admissionQueue.clear()
+        artifactBudget.releaseOwner(NativeArtifactOwner.HOST_RESOURCE)
         currentPlanIdentity = null
         currentResources = emptyList()
         decodedImages.clear()
@@ -159,7 +175,10 @@ internal class NativeHostResourcePresentationController(
         requireAlive()
         ApplicationManager.getApplication().assertIsDispatchThread()
         requestGeneration += 1
+        viewportAdmissionGeneration += 1
         pendingImageLoads = 0
+        admissionQueue.clear()
+        artifactBudget.releaseOwner(NativeArtifactOwner.HOST_RESOURCE)
         // Replacement, including degraded or failed planning, invalidates old
         // navigation authority; only successful parser-derived intents replace it.
         navigationSnapshot = null
@@ -210,14 +229,71 @@ internal class NativeHostResourcePresentationController(
 
         val generation = requestGeneration
         imageProjections.forEach { projection ->
-            pendingImageLoads += 1
-            ApplicationManager.getApplication().executeOnPooledThread {
-                val result = runCatching { imageResolver(documentPath, projection.target) }
-                    .getOrElse { NativeLocalImageResult.Failure(com.algorist.markflow.trust.NativeLocalImageFailureCode.DECODE_FAILED) }
-                ApplicationManager.getApplication().invokeLater {
-                    onImageResult(generation, plan.identity, projection, result)
+            admissionQueue.enqueue(
+                ResourceKey.of(projection),
+                QueuedImageLoad(
+                    generation = generation,
+                    planIdentity = plan.identity,
+                    documentPath = documentPath,
+                    projection = projection,
+                ),
+            )
+        }
+        pumpImageLoadQueue()
+    }
+
+    internal fun refreshViewportAdmission() {
+        if (disposed || editor.isDisposed) return
+        ApplicationManager.getApplication().assertIsDispatchThread()
+        val identity = currentPlanIdentity ?: return
+        if (!isCurrent(identity)) return
+        val viewport = artifactBudget.viewportWindow(editor)
+        admissionQueue.promoteEvictedInViewport(viewport)
+        currentResources.forEach { projection ->
+            if (projection.kind == NativeHostResourceKind.LOCAL_IMAGE) {
+                val key = ResourceKey.of(projection)
+                if (key in decodedImages && viewport.admits(projection.sourceRange)) {
+                    artifactBudget.touch(NativeArtifactOwner.HOST_RESOURCE, key)
                 }
             }
+        }
+        pumpImageLoadQueue()
+    }
+
+    private fun scheduleViewportAdmission() {
+        if (disposed || editor.isDisposed) return
+        val requestGen = ++viewportAdmissionGeneration
+        ApplicationManager.getApplication().invokeLater {
+            if (disposed || editor.isDisposed || requestGen != viewportAdmissionGeneration) {
+                return@invokeLater
+            }
+            refreshViewportAdmission()
+        }
+    }
+
+    private fun pumpImageLoadQueue() {
+        if (pumpingImageLoads || disposed || editor.isDisposed) return
+        if (!runCatching(richPresentationEnabled).getOrDefault(false)) return
+        val viewport = artifactBudget.viewportWindow(editor)
+        val anchorOffset = editor.caretModel.primaryCaret.offset
+        pumpingImageLoads = true
+        try {
+            while (!disposed && !editor.isDisposed && pendingImageLoads < artifactBudget.maxInFlightImageLoads) {
+                val (key, load) = admissionQueue.pollNextAdmitted(viewport, anchorOffset) ?: break
+                if (load.generation != requestGeneration || !isCurrent(load.planIdentity) || key in decodedImages) {
+                    continue
+                }
+                pendingImageLoads += 1
+                ApplicationManager.getApplication().executeOnPooledThread {
+                    val result = runCatching { imageResolver(load.documentPath, load.projection.target) }
+                        .getOrElse { NativeLocalImageResult.Failure(com.algorist.markflow.trust.NativeLocalImageFailureCode.DECODE_FAILED) }
+                    ApplicationManager.getApplication().invokeLater {
+                        onImageResult(load.generation, load.planIdentity, load.documentPath, load.projection, result)
+                    }
+                }
+            }
+        } finally {
+            pumpingImageLoads = false
         }
     }
 
@@ -325,33 +401,69 @@ internal class NativeHostResourcePresentationController(
     private fun onImageResult(
         generation: Long,
         planIdentity: ProjectionSourceIdentity,
+        documentPath: Path,
         projection: NativeHostResourceProjection,
         result: NativeLocalImageResult,
     ) {
         if (disposed || editor.isDisposed) return
         ApplicationManager.getApplication().assertIsDispatchThread()
-        if (generation == requestGeneration && pendingImageLoads > 0) {
-            pendingImageLoads -= 1
-        }
-        if (generation != requestGeneration || !isCurrent(planIdentity)) {
-            staleImageResultsRejected += 1
-            return
-        }
-        when (result) {
-            is NativeLocalImageResult.Failure -> {
-                imageFailures += 1
+        try {
+            if (generation == requestGeneration && pendingImageLoads > 0) {
+                pendingImageLoads -= 1
+            }
+            if (generation != requestGeneration || !isCurrent(planIdentity)) {
+                staleImageResultsRejected += 1
                 return
             }
+            when (result) {
+                is NativeLocalImageResult.Failure -> {
+                    imageFailures += 1
+                    return
+                }
 
-            is NativeLocalImageResult.Success -> {
-                val key = ResourceKey.of(projection)
-                decodedImages[key] = result.artifact
-                if (!isActive(projection)) {
-                    installIfCurrent(planIdentity, projection, result.artifact)
-                } else {
-                    imageActivityTracker.markRevealed(key)
+                is NativeLocalImageResult.Success -> {
+                    val key = ResourceKey.of(projection)
+                    decodedImages[key] = result.artifact
+                    artifactBudget.record(
+                        owner = NativeArtifactOwner.HOST_RESOURCE,
+                        key = key,
+                        image = result.artifact.image,
+                        sourceRange = projection.sourceRange,
+                        currentViewport = artifactBudget.viewportWindow(editor),
+                    ) { evictDecodedImage(key, generation, planIdentity, documentPath, projection) }
+                    if (key in decodedImages) {
+                        if (!isActive(projection)) {
+                            installIfCurrent(planIdentity, projection, result.artifact)
+                        } else {
+                            imageActivityTracker.markRevealed(key)
+                        }
+                    }
                 }
             }
+        } finally {
+            pumpImageLoadQueue()
+        }
+    }
+
+    private fun evictDecodedImage(
+        key: ResourceKey,
+        generation: Long,
+        planIdentity: ProjectionSourceIdentity,
+        documentPath: Path,
+        projection: NativeHostResourceProjection,
+    ) {
+        decodedImages.remove(key)
+        removeOwnedImage(key)
+        if (!disposed && !editor.isDisposed && generation == requestGeneration && currentPlanIdentity == planIdentity) {
+            admissionQueue.recordEvicted(
+                key,
+                QueuedImageLoad(
+                    generation = generation,
+                    planIdentity = planIdentity,
+                    documentPath = documentPath,
+                    projection = projection,
+                ),
+            )
         }
     }
 
@@ -461,7 +573,10 @@ internal class NativeHostResourcePresentationController(
         }
         disposed = true
         requestGeneration += 1
+        viewportAdmissionGeneration += 1
         pendingImageLoads = 0
+        admissionQueue.clear()
+        artifactBudget.releaseOwner(NativeArtifactOwner.HOST_RESOURCE)
         decodedImages.clear()
         currentResources = emptyList()
         currentPlanIdentity = null
@@ -474,6 +589,13 @@ internal class NativeHostResourcePresentationController(
             { clearOwnedImages() },
         )
     }
+
+    private data class QueuedImageLoad(
+        val generation: Long,
+        val planIdentity: ProjectionSourceIdentity,
+        val documentPath: Path,
+        val projection: NativeHostResourceProjection,
+    )
 
     private data class NavigationSnapshot(
         val identity: ProjectionSourceIdentity,
