@@ -59,6 +59,10 @@ internal class NativeRawHtmlPresentationController(
     private val artifacts = LinkedHashMap<ProjectionKey, BufferedImage>()
     private val owned = LinkedHashMap<ProjectionKey, OwnedPresentation>()
     private val presentationBatch = NativePresentationBatch(editor)
+    private val activityTracker = NativeRangeActivityTracker<ProjectionKey, NativeRawHtmlProjection>(
+        keyOf = ProjectionKey::of,
+        rangeOf = NativeRawHtmlProjection::sourceRange,
+    )
     private var currentIdentity: ProjectionSourceIdentity? = null
     private var currentProjections = emptyList<NativeRawHtmlProjection>()
     private var disposed = false
@@ -131,6 +135,7 @@ internal class NativeRawHtmlPresentationController(
         currentIdentity = null
         currentProjections = emptyList()
         artifacts.clear()
+        activityTracker.clear()
         clearOwnedPresentation()
     }
 
@@ -141,14 +146,20 @@ internal class NativeRawHtmlPresentationController(
 
         invalidatePendingGeneration(countAsStale = false)
         val nextProjections = NativeRawHtmlProjectionPlanner.plan(plan)
+        val richEnabled = runCatching(richPresentationEnabled).getOrDefault(false)
+        val caretActivity = CaretActivitySnapshot.capture(editor)
         presentationBatch.run {
             clearOwnedPresentation()
             artifacts.clear()
             currentIdentity = plan.identity
             currentProjections = nextProjections
 
-            if (plan.status != ProjectionPlanStatus.READY || currentProjections.isEmpty()) return@run
-            if (!runCatching(richPresentationEnabled).getOrDefault(false)) {
+            if (plan.status != ProjectionPlanStatus.READY || currentProjections.isEmpty()) {
+                activityTracker.clear()
+                return@run
+            }
+            activityTracker.reset(currentProjections, caretActivity, richEnabled)
+            if (!richEnabled) {
                 accessibilityFallbacks += currentProjections.size
                 return@run
             }
@@ -217,6 +228,8 @@ internal class NativeRawHtmlPresentationController(
         artifacts[key] = image
         if (!isActive(expected.projection)) {
             installIfCurrent(expected.identity, expected.projection, image)
+        } else {
+            activityTracker.markRevealed(key)
         }
     }
 
@@ -233,8 +246,7 @@ internal class NativeRawHtmlPresentationController(
         removeOwned(key)
 
         val document = editor.document
-        val sourceBefore = document.immutableCharSequence.toString()
-        val stampBefore = document.modificationStamp
+        val neutralityGuard = NativeDocumentNeutralityGuard(document)
         val foldingModel = editor.foldingModel
         var fold: FoldRegion? = null
         foldingModel.runBatchFoldingOperationDoNotCollapseCaret {
@@ -288,12 +300,7 @@ internal class NativeRawHtmlPresentationController(
             }
             owned[key] = OwnedPresentation(installedFold, inlay)
 
-            check(document.modificationStamp == stampBefore) {
-                "raw HTML derived presentation changed the authoritative Document modification stamp"
-            }
-            check(document.immutableCharSequence.toString() == sourceBefore) {
-                "raw HTML derived presentation changed the authoritative Document source"
-            }
+            neutralityGuard.verifyUnchanged("raw HTML derived presentation")
         }
     }
 
@@ -305,14 +312,33 @@ internal class NativeRawHtmlPresentationController(
             invalidateForSourceChange()
             return
         }
+        val richEnabled = runCatching(richPresentationEnabled).getOrDefault(false)
+        val caretActivity = CaretActivitySnapshot.capture(editor)
+        val delta = activityTracker.computeDelta(
+            caretActivity,
+            richEnabled,
+            hasOwned = owned.isNotEmpty(),
+        ) ?: return
 
         presentationBatch.run {
-            currentProjections.forEach { projection ->
-                val key = ProjectionKey.of(projection)
-                if (isActive(projection)) {
-                    removeOwned(key)
-                } else {
-                    artifacts[key]?.let { image -> installIfCurrent(identity, projection, image) }
+            when (delta) {
+                NativeRangeActivityTracker.Delta.DisableRich -> clearOwnedPresentation()
+                is NativeRangeActivityTracker.Delta.FullEnable -> {
+                    currentProjections.forEach { projection ->
+                        val key = ProjectionKey.of(projection)
+                        if (key in delta.activeKeys) {
+                            removeOwned(key)
+                        } else {
+                            artifacts[key]?.let { image -> installIfCurrent(identity, projection, image) }
+                        }
+                    }
+                }
+                is NativeRangeActivityTracker.Delta.Incremental -> {
+                    delta.toActivate.forEach(::removeOwned)
+                    delta.toDeactivate.forEach { projection ->
+                        val key = ProjectionKey.of(projection)
+                        artifacts[key]?.let { image -> installIfCurrent(identity, projection, image) }
+                    }
                 }
             }
         }
@@ -334,6 +360,7 @@ internal class NativeRawHtmlPresentationController(
         artifacts.clear()
         currentProjections = emptyList()
         currentIdentity = null
+        activityTracker.clear()
     }
 
     private fun invalidatePendingGeneration(countAsStale: Boolean) {
@@ -346,7 +373,7 @@ internal class NativeRawHtmlPresentationController(
         currentIdentity == identity && matchesDocument(identity)
 
     private fun matchesDocument(identity: ProjectionSourceIdentity): Boolean =
-        ProjectionSnapshot.capture(editor.document, identity.configGeneration).identity == identity
+        identity.matchesDocument(editor.document)
 
     private fun clearOwnedPresentation() {
         presentationBatch.run {
@@ -384,6 +411,7 @@ internal class NativeRawHtmlPresentationController(
         artifacts.clear()
         currentProjections = emptyList()
         currentIdentity = null
+        activityTracker.clear()
         completeNativePresentationDisposal(
             { editor.scrollingModel.removeVisibleAreaListener(visibleAreaListener) },
             { editor.contentComponent.removePropertyChangeListener("font", fontListener) },

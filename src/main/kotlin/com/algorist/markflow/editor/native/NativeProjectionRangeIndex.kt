@@ -1,5 +1,8 @@
 package com.algorist.markflow.editor.native
 
+import com.intellij.openapi.application.ReadAction
+import com.intellij.openapi.editor.Editor
+
 /**
  * Shared O(N log N) interval-indexing primitives for native Markdown sub-planners (#739 P0-1).
  *
@@ -150,6 +153,18 @@ internal class SortedRangeIndex<T>(
         return collectIntersecting(1, 0, cap, hi, query.startOffset, null) ?: emptyList()
     }
 
+    /** Boundary-inclusive query: all indexed ranges satisfying `startOffset <= offset <= endOffset`. */
+    fun touching(offset: Int): List<T> {
+        if (sortedItems.isEmpty()) return emptyList()
+        val hi = upperBound(starts, offset)
+        if (hi == 0) return emptyList()
+        return collectTouching(1, 0, cap, hi, offset, null) ?: emptyList()
+    }
+
+    companion object {
+        fun <T> empty(): SortedRangeIndex<T> = SortedRangeIndex(emptyList()) { error("empty index") }
+    }
+
     private fun collectContained(
         node: Int,
         left: Int,
@@ -203,6 +218,202 @@ internal class SortedRangeIndex<T>(
         val mid = (left + right) ushr 1
         val afterLeft = collectIntersecting(node shl 1, left, mid, qHi, minEndExclusive, acc)
         return collectIntersecting((node shl 1) or 1, mid, right, qHi, minEndExclusive, afterLeft)
+    }
+
+    private fun collectTouching(
+        node: Int,
+        left: Int,
+        right: Int,
+        qHi: Int,
+        minEndInclusive: Int,
+        acc: MutableList<T>?,
+    ): MutableList<T>? {
+        if (left >= qHi || maxEndTree[node] < minEndInclusive) return acc
+        if (node >= cap) {
+            val list = acc ?: mutableListOf()
+            list.add(sortedItems[node - cap])
+            return list
+        }
+        val mid = (left + right) ushr 1
+        val afterLeft = collectTouching(node shl 1, left, mid, qHi, minEndInclusive, acc)
+        return collectTouching((node shl 1) or 1, mid, right, qHi, minEndInclusive, afterLeft)
+    }
+}
+
+/**
+ * Immutable snapshot of all carets and selections in an editor, captured in a single read action
+ * per activity refresh (#739 P0-3).
+ */
+internal class CaretActivitySnapshot private constructor(
+    private val caretOffsets: IntArray,
+    private val selectionStarts: IntArray,
+    private val selectionEnds: IntArray,
+    private val minOffset: Int,
+    private val maxOffset: Int,
+) {
+    fun isActive(range: ProjectionRange): Boolean {
+        if (range.endOffset < minOffset || range.startOffset > maxOffset) return false
+        for (offset in caretOffsets) {
+            if (range.touches(offset)) return true
+        }
+        for (i in selectionStarts.indices) {
+            if (range.intersects(selectionStarts[i], selectionEnds[i])) return true
+        }
+        return false
+    }
+
+    fun <T> queryActive(index: SortedRangeIndex<T>, inclusiveEnd: Boolean = true): List<T> {
+        if (caretOffsets.isEmpty() && selectionStarts.isEmpty()) return emptyList()
+        if (caretOffsets.size == 1 && selectionStarts.isEmpty()) {
+            val offset = caretOffsets[0]
+            return if (inclusiveEnd) {
+                index.touching(offset)
+            } else {
+                index.intersecting(ProjectionRange(offset, offset + 1))
+            }
+        }
+        val result = LinkedHashSet<T>()
+        for (offset in caretOffsets) {
+            val hits = if (inclusiveEnd) {
+                index.touching(offset)
+            } else {
+                index.intersecting(ProjectionRange(offset, offset + 1))
+            }
+            hits.forEach { result.add(it) }
+        }
+        for (i in selectionStarts.indices) {
+            index.intersecting(ProjectionRange(selectionStarts[i], selectionEnds[i])).forEach { result.add(it) }
+        }
+        return if (result.isEmpty()) emptyList() else result.toList()
+    }
+
+    companion object {
+        fun capture(editor: Editor): CaretActivitySnapshot =
+            ReadAction.computeBlocking<CaretActivitySnapshot, RuntimeException> {
+                val carets = editor.caretModel.allCarets
+                val offsets = IntArray(carets.size)
+                var min = Int.MAX_VALUE
+                var max = Int.MIN_VALUE
+                var selectionCount = 0
+                for (i in carets.indices) {
+                    val caret = carets[i]
+                    val offset = caret.offset
+                    offsets[i] = offset
+                    if (offset < min) min = offset
+                    if (offset > max) max = offset
+                    if (caret.hasSelection()) {
+                        selectionCount += 1
+                    }
+                }
+                val selStarts = IntArray(selectionCount)
+                val selEnds = IntArray(selectionCount)
+                var s = 0
+                for (i in carets.indices) {
+                    val caret = carets[i]
+                    if (caret.hasSelection()) {
+                        val start = caret.selectionStart
+                        val end = caret.selectionEnd
+                        if (end > start) {
+                            selStarts[s] = start
+                            selEnds[s] = end
+                            if (start < min) min = start
+                            if (end > max) max = end
+                            s += 1
+                        }
+                    }
+                }
+                val finalStarts = if (s == selectionCount) selStarts else selStarts.copyOf(s)
+                val finalEnds = if (s == selectionCount) selEnds else selEnds.copyOf(s)
+                CaretActivitySnapshot(offsets, finalStarts, finalEnds, min, max)
+            }
+    }
+}
+
+/**
+ * Per-controller range-local caret activity tracker (#739 P0-3).
+ *
+ * Indexes model ranges once per `applyPlan` and computes only newly activated/deactivated keys on
+ * subsequent caret moves, avoiding O(M) scans and unnecessary `presentationBatch.run` calls.
+ */
+internal class NativeRangeActivityTracker<K : Any, M : Any>(
+    private val keyOf: (M) -> K,
+    private val rangeOf: (M) -> ProjectionRange,
+    private val inclusiveEnd: Boolean = true,
+) {
+    sealed interface Delta<out K : Any, out M : Any> {
+        data object DisableRich : Delta<Nothing, Nothing>
+        data class FullEnable<K : Any>(val activeKeys: Set<K>) : Delta<K, Nothing>
+        data class Incremental<K : Any, M : Any>(
+            val toActivate: List<K>,
+            val toDeactivate: List<M>,
+        ) : Delta<K, M>
+    }
+
+    private var index: SortedRangeIndex<M> = SortedRangeIndex.empty()
+    private val modelsByKey = LinkedHashMap<K, M>()
+    private var activeKeys = LinkedHashSet<K>()
+    private var lastRichEnabled = false
+
+    fun reset(
+        models: List<M>,
+        caretActivity: CaretActivitySnapshot,
+        richEnabled: Boolean,
+    ): Set<K> {
+        modelsByKey.clear()
+        for (model in models) {
+            modelsByKey[keyOf(model)] = model
+        }
+        index = if (models.isEmpty()) SortedRangeIndex.empty() else SortedRangeIndex(models, rangeOf)
+        lastRichEnabled = richEnabled
+        activeKeys = if (richEnabled) {
+            caretActivity.queryActive(index, inclusiveEnd).mapTo(LinkedHashSet(), keyOf)
+        } else {
+            LinkedHashSet()
+        }
+        return activeKeys
+    }
+
+    fun clear() {
+        index = SortedRangeIndex.empty()
+        modelsByKey.clear()
+        activeKeys.clear()
+        lastRichEnabled = false
+    }
+
+    fun markRevealed(key: K) {
+        if (key in modelsByKey) {
+            activeKeys.add(key)
+        }
+    }
+
+    fun computeDelta(
+        caretActivity: CaretActivitySnapshot,
+        richEnabled: Boolean,
+        hasOwned: Boolean = false,
+    ): Delta<K, M>? {
+        if (!richEnabled) {
+            val wasRich = lastRichEnabled
+            lastRichEnabled = false
+            activeKeys.clear()
+            return if (wasRich || hasOwned) Delta.DisableRich else null
+        }
+        val nextActive = caretActivity.queryActive(index, inclusiveEnd).mapTo(LinkedHashSet(), keyOf)
+        if (!lastRichEnabled) {
+            lastRichEnabled = true
+            activeKeys = nextActive
+            return Delta.FullEnable(nextActive)
+        }
+        val toActivate = mutableListOf<K>()
+        for (key in nextActive) {
+            if (key !in activeKeys) toActivate.add(key)
+        }
+        val toDeactivate = mutableListOf<M>()
+        for (key in activeKeys) {
+            if (key !in nextActive) modelsByKey[key]?.let(toDeactivate::add)
+        }
+        activeKeys = nextActive
+        if (toActivate.isEmpty() && toDeactivate.isEmpty()) return null
+        return Delta.Incremental(toActivate, toDeactivate)
     }
 }
 
@@ -259,6 +470,16 @@ private fun lowerBound(array: IntArray, target: Int): Int {
     while (lo < hi) {
         val mid = (lo + hi) ushr 1
         if (array[mid] < target) lo = mid + 1 else hi = mid
+    }
+    return lo
+}
+
+private fun upperBound(array: IntArray, target: Int): Int {
+    var lo = 0
+    var hi = array.size
+    while (lo < hi) {
+        val mid = (lo + hi) ushr 1
+        if (array[mid] <= target) lo = mid + 1 else hi = mid
     }
     return lo
 }

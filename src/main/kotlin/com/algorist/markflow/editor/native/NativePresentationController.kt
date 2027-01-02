@@ -273,8 +273,7 @@ internal class NativePresentationController(
             if (!matchesCurrentIdentity(plan.identity)) return ProjectionApplyResult.STALE_REJECTED
         }
         val document = editor.document
-        val sourceBefore = document.immutableCharSequence.toString()
-        val stampBefore = document.modificationStamp
+        val neutralityGuard = NativeDocumentNeutralityGuard(document)
 
         // Restore prior folding policy before OFF reapplication, or suspend folding
         // before clearing own presentation on ON. This lease never acts on regions.
@@ -308,12 +307,7 @@ internal class NativePresentationController(
         rawHtmlPresentation?.applyPlan(plan)
         refreshesApplied += 1
 
-        check(document.modificationStamp == stampBefore) {
-            "derived presentation changed the authoritative Document modification stamp"
-        }
-        check(document.immutableCharSequence.toString() == sourceBefore) {
-            "derived presentation changed the authoritative Document source"
-        }
+        neutralityGuard.verifyUnchanged("native Markdown presentation")
 
         return if (plan.status == ProjectionPlanStatus.READY) {
             ProjectionApplyResult.APPLIED
@@ -621,7 +615,7 @@ internal class NativePresentationController(
     }
 
     private fun matchesCurrentIdentity(identity: ProjectionSourceIdentity): Boolean =
-        ProjectionSnapshot.capture(editor.document, configGeneration()).identity == identity
+        identity.matchesDocument(editor.document, configGeneration())
 
     private fun refreshActivityPresentation() {
         if (disposed || editor.isDisposed) return
@@ -638,19 +632,17 @@ internal class NativePresentationController(
         val plan = currentPlan ?: return
         if (!matchesCurrentIdentity(plan.identity)) return
 
-        val document = editor.document
-        val sourceBefore = document.immutableCharSequence.toString()
-        val stampBefore = document.modificationStamp
+        val neutralityGuard = NativeDocumentNeutralityGuard(editor.document)
+        val caretActivity = CaretActivitySnapshot.capture(editor)
 
         val richEnabled = isRichPresentationEnabled()
-        ordinaryPresentation.refreshActivity(plan, richEnabled)
-        footnotePresentation.refreshActivity(plan, richEnabled)
-        tablePresentation.refreshActivity(plan)
-        hostResources?.refreshActivity(plan)
-        derivedPresentation?.refreshActivity(plan)
+        ordinaryPresentation.refreshActivity(plan, richEnabled, caretActivity)
+        footnotePresentation.refreshActivity(plan, richEnabled, caretActivity)
+        tablePresentation.refreshActivity(plan, caretActivity)
+        hostResources?.refreshActivity(plan, caretActivity)
+        derivedPresentation?.refreshActivity(plan, caretActivity)
 
-        check(document.modificationStamp == stampBefore)
-        check(document.immutableCharSequence.toString() == sourceBefore)
+        neutralityGuard.verifyUnchanged("native presentation activity refresh")
     }
 
     private fun isRichPresentationEnabled(): Boolean =

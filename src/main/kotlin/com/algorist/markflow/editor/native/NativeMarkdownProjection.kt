@@ -18,7 +18,31 @@ internal data class ProjectionSourceIdentity(
     val modificationStamp: Long,
     val source: String,
     val configGeneration: Long,
-)
+) {
+    // Remembered immutable Document CharSequence snapshot (DocumentImpl.getImmutableCharSequence
+    // returns an immutable snapshot in idea/263.7307.200). Enables O(1) reference equality on the
+    // hot path while keeping exact char-by-char verification whenever the reference differs.
+    @Volatile
+    private var capturedCharSequence: CharSequence? = null
+
+    internal fun withCapturedCharSequence(chars: CharSequence): ProjectionSourceIdentity = apply {
+        capturedCharSequence = chars
+    }
+
+    internal fun matchesDocument(
+        document: Document,
+        currentConfigGeneration: Long = configGeneration,
+    ): Boolean {
+        if (currentConfigGeneration != configGeneration) return false
+        if (document.modificationStamp != modificationStamp) return false
+        val currentChars = document.immutableCharSequence
+        if (currentChars.length != source.length) return false
+        if (capturedCharSequence === currentChars) return true
+        if (!charSequenceEquals(currentChars, source)) return false
+        capturedCharSequence = currentChars
+        return true
+    }
+}
 
 /** Immutable input captured atomically from the authoritative IntelliJ [Document]. */
 internal data class ProjectionSnapshot(
@@ -30,14 +54,46 @@ internal data class ProjectionSnapshot(
     companion object {
         fun capture(document: Document, configGeneration: Long): ProjectionSnapshot =
             ReadAction.computeBlocking<ProjectionSnapshot, RuntimeException> {
+                val chars = document.immutableCharSequence
                 ProjectionSnapshot(
                     ProjectionSourceIdentity(
                         modificationStamp = document.modificationStamp,
-                        source = document.immutableCharSequence.toString(),
+                        source = chars.toString(),
                         configGeneration = configGeneration,
-                    )
+                    ).withCapturedCharSequence(chars)
                 )
             }
+    }
+}
+
+internal fun charSequenceEquals(first: CharSequence, second: CharSequence): Boolean {
+    if (first === second) return true
+    val length = first.length
+    if (length != second.length) return false
+    for (i in 0 until length) {
+        if (first[i] != second[i]) return false
+    }
+    return true
+}
+
+/**
+ * Verifies source neutrality around derived presentation mutations without allocating a full
+ * Document `String` copy on every element.
+ */
+internal class NativeDocumentNeutralityGuard(
+    private val document: Document,
+) {
+    private val stampBefore: Long = document.modificationStamp
+    private val charsBefore: CharSequence = document.immutableCharSequence
+
+    fun verifyUnchanged(subject: String) {
+        check(document.modificationStamp == stampBefore) {
+            "$subject changed the authoritative Document modification stamp"
+        }
+        val charsAfter = document.immutableCharSequence
+        check(charsAfter === charsBefore || charSequenceEquals(charsAfter, charsBefore)) {
+            "$subject changed the authoritative Document source"
+        }
     }
 }
 

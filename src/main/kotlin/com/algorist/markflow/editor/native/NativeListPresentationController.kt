@@ -464,8 +464,14 @@ internal class NativeListPresentationController(
 ) : Disposable {
     private var currentPlanIdentity: ProjectionSourceIdentity? = null
     private var currentModels = emptyList<NativeListModel>()
+    private data class IndexedListModel(val index: Int, val model: NativeListModel)
+
     private val owned = LinkedHashMap<ListKey, OwnedListPresentation>()
     private val presentationBatch = NativePresentationBatch(editor)
+    private val activityTracker = NativeRangeActivityTracker<ListKey, IndexedListModel>(
+        keyOf = { ListKey.of(it.model) },
+        rangeOf = { it.model.sourceRange },
+    )
     private var accessibilityFallbacks = 0L
     private var mouseReveals = 0L
     private var taskToggles = 0L
@@ -494,29 +500,46 @@ internal class NativeListPresentationController(
             clearOwned()
             currentPlanIdentity = plan.identity
             currentModels = nextModels
-            if (plan.status != ProjectionPlanStatus.READY || currentModels.isEmpty()) return@run
+            val caretActivity = CaretActivitySnapshot.capture(editor)
+            if (plan.status != ProjectionPlanStatus.READY || currentModels.isEmpty()) {
+                activityTracker.clear()
+                return@run
+            }
+            val indexed = currentModels.mapIndexed(::IndexedListModel)
+            val activeKeys = activityTracker.reset(indexed, caretActivity, richPresentationEnabled)
             if (!richPresentationEnabled) {
                 accessibilityFallbacks += currentModels.size
                 return@run
             }
-            currentModels.forEachIndexed { modelIndex, model ->
-                if (!isActive(model)) installIfCurrent(plan.identity, model, modelIndex)
+            indexed.forEach { item ->
+                if (ListKey.of(item.model) !in activeKeys) installIfCurrent(plan.identity, item.model, item.index)
             }
         }
     }
 
-    fun refreshActivity(plan: NativeProjectionPlan, richPresentationEnabled: Boolean) {
+    fun refreshActivity(
+        plan: NativeProjectionPlan,
+        richPresentationEnabled: Boolean,
+        caretActivity: CaretActivitySnapshot = CaretActivitySnapshot.capture(editor),
+    ) {
         if (disposed || editor.isDisposed) return
         ApplicationManager.getApplication().assertIsDispatchThread()
         if (plan.identity != currentPlanIdentity || !matchesCurrentIdentity(plan.identity)) return
+        val delta = activityTracker.computeDelta(caretActivity, richPresentationEnabled, hasOwned = owned.isNotEmpty())
+            ?: return
         presentationBatch.run {
-            if (!richPresentationEnabled) {
-                clearOwned()
-                return@run
-            }
-            currentModels.forEachIndexed { modelIndex, model ->
-                val key = ListKey.of(model)
-                if (isActive(model)) removeOwned(key) else installIfCurrent(plan.identity, model, modelIndex)
+            when (delta) {
+                NativeRangeActivityTracker.Delta.DisableRich -> clearOwned()
+                is NativeRangeActivityTracker.Delta.FullEnable -> {
+                    currentModels.forEachIndexed { modelIndex, model ->
+                        val key = ListKey.of(model)
+                        if (key in delta.activeKeys) removeOwned(key) else installIfCurrent(plan.identity, model, modelIndex)
+                    }
+                }
+                is NativeRangeActivityTracker.Delta.Incremental -> {
+                    delta.toActivate.forEach(::removeOwned)
+                    delta.toDeactivate.forEach { item -> installIfCurrent(plan.identity, item.model, item.index) }
+                }
             }
         }
     }
@@ -526,6 +549,7 @@ internal class NativeListPresentationController(
         ApplicationManager.getApplication().assertIsDispatchThread()
         currentModels = emptyList()
         currentPlanIdentity = null
+        activityTracker.clear()
         clearOwned()
     }
 
@@ -703,6 +727,7 @@ internal class NativeListPresentationController(
         event: EditorMouseEvent,
     ): Boolean {
         removeOwned(key)
+        activityTracker.markRevealed(key)
         editor.selectionModel.removeSelection()
         val contentOffset = renderer.contentOffset(rowIndex).coerceIn(0, editor.document.textLength)
         editor.caretModel.primaryCaret.moveToOffset(contentOffset)
@@ -718,10 +743,9 @@ internal class NativeListPresentationController(
         if (owned[key]?.let(::isFullyConcealed) == true) return
         removeOwned(key)
 
-        val sourceBefore = editor.document.immutableCharSequence.toString()
-        val stampBefore = editor.document.modificationStamp
-        val presentationRange = nativePresentationRangeWithFollowingBlankLine(model.sourceRange, sourceBefore)
-        val foldRanges = listFoldRanges(model, presentationRange, sourceBefore) ?: return
+        val neutralityGuard = NativeDocumentNeutralityGuard(editor.document)
+        val presentationRange = nativePresentationRangeWithFollowingBlankLine(model.sourceRange, identity.source)
+        val foldRanges = listFoldRanges(model, presentationRange, identity.source) ?: return
         val (installedFolds, coverageFolds) = installListFolds(model, foldRanges) ?: return
 
         presentationBatch.afterFolding(onAbort = { removeFolds(installedFolds) }) {
@@ -756,12 +780,7 @@ internal class NativeListPresentationController(
             }
             owned[key] = OwnedListPresentation(installedFolds, coverageFolds, inlay)
 
-            check(editor.document.modificationStamp == stampBefore) {
-                "native list presentation changed the authoritative Document modification stamp"
-            }
-            check(editor.document.immutableCharSequence.toString() == sourceBefore) {
-                "native list presentation changed the authoritative Document source"
-            }
+            neutralityGuard.verifyUnchanged("native list presentation")
         }
     }
 
@@ -901,7 +920,7 @@ internal class NativeListPresentationController(
         currentPlanIdentity == identity && matchesCurrentIdentity(identity)
 
     private fun matchesCurrentIdentity(identity: ProjectionSourceIdentity): Boolean =
-        ProjectionSnapshot.capture(editor.document, identity.configGeneration).identity == identity
+        identity.matchesDocument(editor.document)
 
     private fun isActive(model: NativeListModel): Boolean {
         val range = model.sourceRange

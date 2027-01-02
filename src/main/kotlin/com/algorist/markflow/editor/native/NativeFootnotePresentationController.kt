@@ -130,7 +130,12 @@ internal class NativeFootnotePresentationController(
     private var currentPlanIdentity: ProjectionSourceIdentity? = null
     private var currentModels = emptyList<NativeFootnotePresentationModel>()
     private val owned = LinkedHashMap<FootnoteKey, OwnedFootnotePresentation>()
+    private val deferredInstallKeys = LinkedHashSet<FootnoteKey>()
     private val presentationBatch = NativePresentationBatch(editor)
+    private val activityTracker = NativeRangeActivityTracker<FootnoteKey, NativeFootnotePresentationModel>(
+        keyOf = FootnoteKey::of,
+        rangeOf = NativeFootnotePresentationModel::sourceRange,
+    )
     private var mouseReveals = 0L
     private var accessibilityFallbacks = 0L
     private var disposed = false
@@ -151,6 +156,8 @@ internal class NativeFootnotePresentationController(
         ApplicationManager.getApplication().assertIsDispatchThread()
         currentPlanIdentity = null
         currentModels = emptyList()
+        deferredInstallKeys.clear()
+        activityTracker.clear()
         clearOwned()
     }
 
@@ -158,38 +165,83 @@ internal class NativeFootnotePresentationController(
         requireAlive()
         ApplicationManager.getApplication().assertIsDispatchThread()
         val nextModels = NativeFootnoteProjectionPlanner.plan(plan)
+        val caretActivity = CaretActivitySnapshot.capture(editor)
         presentationBatch.run {
             clearOwned()
+            deferredInstallKeys.clear()
             currentPlanIdentity = plan.identity
             currentModels = nextModels
-            if (plan.status != ProjectionPlanStatus.READY || currentModels.isEmpty()) return@run
+            if (plan.status != ProjectionPlanStatus.READY || currentModels.isEmpty()) {
+                activityTracker.clear()
+                return@run
+            }
+            val activeKeys = activityTracker.reset(currentModels, caretActivity, richPresentationEnabled)
             if (!richPresentationEnabled) {
                 accessibilityFallbacks += currentModels.size
                 return@run
             }
             var foreignFolds: ForeignFoldIndex? = null
             val getForeignFolds = { foreignFolds ?: snapshotForeignFolds().also { foreignFolds = it } }
-            currentModels.filterNot(::isActive).forEach { model ->
-                installIfCurrent(plan.identity, model, getForeignFolds)
+            currentModels.forEach { model ->
+                if (FootnoteKey.of(model) !in activeKeys) {
+                    installIfCurrent(plan.identity, model, getForeignFolds)
+                }
             }
         }
     }
 
-    fun refreshActivity(plan: NativeProjectionPlan, richPresentationEnabled: Boolean) {
+    fun refreshActivity(
+        plan: NativeProjectionPlan,
+        richPresentationEnabled: Boolean,
+        caretActivity: CaretActivitySnapshot = CaretActivitySnapshot.capture(editor),
+    ) {
         if (disposed || editor.isDisposed) return
         ApplicationManager.getApplication().assertIsDispatchThread()
         if (plan.identity != currentPlanIdentity || !matchesCurrentIdentity(plan.identity)) return
-        presentationBatch.run {
-            if (!richPresentationEnabled) {
-                clearOwned()
-                return@run
+        val delta = activityTracker.computeDelta(caretActivity, richPresentationEnabled, hasOwned = owned.isNotEmpty())
+        if (delta == null) {
+            if (!richPresentationEnabled || deferredInstallKeys.isEmpty()) return
+            presentationBatch.run {
+                val retryKeys = deferredInstallKeys.toList()
+                deferredInstallKeys.clear()
+                var foreignFolds: ForeignFoldIndex? = null
+                val getForeignFolds = { foreignFolds ?: snapshotForeignFolds().also { foreignFolds = it } }
+                val modelsByKey = currentModels.associateBy(FootnoteKey::of)
+                retryKeys.forEach { key ->
+                    val model = modelsByKey[key] ?: return@forEach
+                    if (!isActive(model)) installIfCurrent(plan.identity, model, getForeignFolds)
+                }
             }
-
-            var foreignFolds: ForeignFoldIndex? = null
-            val getForeignFolds = { foreignFolds ?: snapshotForeignFolds().also { foreignFolds = it } }
-            currentModels.forEach { model ->
-                val key = FootnoteKey.of(model)
-                if (isActive(model)) removeOwned(key) else installIfCurrent(plan.identity, model, getForeignFolds)
+            return
+        }
+        presentationBatch.run {
+            when (delta) {
+                NativeRangeActivityTracker.Delta.DisableRich -> {
+                    deferredInstallKeys.clear()
+                    clearOwned()
+                }
+                is NativeRangeActivityTracker.Delta.FullEnable -> {
+                    deferredInstallKeys.clear()
+                    var foreignFolds: ForeignFoldIndex? = null
+                    val getForeignFolds = { foreignFolds ?: snapshotForeignFolds().also { foreignFolds = it } }
+                    currentModels.forEach { model ->
+                        val key = FootnoteKey.of(model)
+                        if (key in delta.activeKeys) removeOwned(key) else installIfCurrent(plan.identity, model, getForeignFolds)
+                    }
+                }
+                is NativeRangeActivityTracker.Delta.Incremental -> {
+                    delta.toActivate.forEach { key ->
+                        deferredInstallKeys.remove(key)
+                        removeOwned(key)
+                    }
+                    if (delta.toDeactivate.isNotEmpty()) {
+                        var foreignFolds: ForeignFoldIndex? = null
+                        val getForeignFolds = { foreignFolds ?: snapshotForeignFolds().also { foreignFolds = it } }
+                        delta.toDeactivate.forEach { model ->
+                            installIfCurrent(plan.identity, model, getForeignFolds)
+                        }
+                    }
+                }
             }
         }
     }
@@ -218,6 +270,7 @@ internal class NativeFootnotePresentationController(
         if (currentPlanIdentity?.let(::matchesCurrentIdentity) != true) return false
 
         removeOwned(key)
+        activityTracker.markRevealed(key)
         editor.selectionModel.removeSelection()
         editor.caretModel.primaryCaret.moveToOffset(
             renderer.revealOffset.coerceIn(0, editor.document.textLength)
@@ -250,9 +303,12 @@ internal class NativeFootnotePresentationController(
         model: NativeFootnotePresentationModel.Reference,
         foreignFolds: ForeignFoldIndex,
     ) {
-        if (!isCurrent(identity) || foreignFolds.hasBlockingOverlap(model.sourceRange)) return
-        val sourceBefore = editor.document.immutableCharSequence.toString()
-        val stampBefore = editor.document.modificationStamp
+        if (!isCurrent(identity)) return
+        if (foreignFolds.hasBlockingOverlap(model.sourceRange)) {
+            deferredInstallKeys.add(key)
+            return
+        }
+        val neutralityGuard = NativeDocumentNeutralityGuard(editor.document)
 
         val fold = addCollapsedFold(model.sourceRange) ?: return
         val renderer = NativeFootnoteMarkerRenderer(
@@ -279,7 +335,8 @@ internal class NativeFootnotePresentationController(
                 inlay = inlay,
                 highlighter = null,
             )
-            checkSourceUnchanged(sourceBefore, stampBefore)
+            deferredInstallKeys.remove(key)
+            neutralityGuard.verifyUnchanged("native footnote presentation")
         }
     }
 
@@ -291,10 +348,12 @@ internal class NativeFootnotePresentationController(
     ) {
         if (!isCurrent(identity)) return
         val prefixRange = ProjectionRange(model.sourceRange.startOffset, model.bodyRange.startOffset)
-        if (foreignFolds.hasBlockingOverlap(prefixRange)) return
+        if (foreignFolds.hasBlockingOverlap(prefixRange)) {
+            deferredInstallKeys.add(key)
+            return
+        }
 
-        val sourceBefore = editor.document.immutableCharSequence.toString()
-        val stampBefore = editor.document.modificationStamp
+        val neutralityGuard = NativeDocumentNeutralityGuard(editor.document)
         val fold = addCollapsedFold(prefixRange) ?: return
 
         val renderer = NativeFootnoteMarkerRenderer(
@@ -328,7 +387,8 @@ internal class NativeFootnotePresentationController(
                 inlay = inlay,
                 highlighter = highlighter,
             )
-            checkSourceUnchanged(sourceBefore, stampBefore)
+            deferredInstallKeys.remove(key)
+            neutralityGuard.verifyUnchanged("native footnote presentation")
         }
     }
 
@@ -449,7 +509,7 @@ internal class NativeFootnotePresentationController(
         currentPlanIdentity == identity && matchesCurrentIdentity(identity)
 
     private fun matchesCurrentIdentity(identity: ProjectionSourceIdentity): Boolean =
-        ProjectionSnapshot.capture(editor.document, identity.configGeneration).identity == identity
+        identity.matchesDocument(editor.document)
 
     private fun isActive(model: NativeFootnotePresentationModel): Boolean =
         editor.caretModel.allCarets.any { caret ->
@@ -480,15 +540,6 @@ internal class NativeFootnotePresentationController(
         if (editor.isDisposed || !fold.isValid) return
         presentationBatch.runAfterInlayFolding {
             if (fold.isValid) editor.foldingModel.removeFoldRegion(fold)
-        }
-    }
-
-    private fun checkSourceUnchanged(sourceBefore: String, stampBefore: Long) {
-        check(editor.document.modificationStamp == stampBefore) {
-            "native footnote presentation changed the authoritative Document modification stamp"
-        }
-        check(editor.document.immutableCharSequence.toString() == sourceBefore) {
-            "native footnote presentation changed the authoritative Document source"
         }
     }
 

@@ -123,6 +123,10 @@ internal class NativeIndentedCodePresentationController(
     private var currentModels = emptyList<NativeIndentedCodeModel>()
     private val owned = LinkedHashMap<CodeKey, OwnedCodePresentation>()
     private val presentationBatch = NativePresentationBatch(editor)
+    private val activityTracker = NativeRangeActivityTracker<CodeKey, NativeIndentedCodeModel>(
+        keyOf = CodeKey::of,
+        rangeOf = NativeIndentedCodeModel::sourceRange,
+    )
     private var accessibilityFallbacks = 0L
     private var mouseReveals = 0L
     private var disposed = false
@@ -160,27 +164,45 @@ internal class NativeIndentedCodePresentationController(
             clearOwned()
             currentPlanIdentity = plan.identity
             currentModels = nextModels
-            if (plan.status != ProjectionPlanStatus.READY || currentModels.isEmpty()) return@run
+            val caretActivity = CaretActivitySnapshot.capture(editor)
+            if (plan.status != ProjectionPlanStatus.READY || currentModels.isEmpty()) {
+                activityTracker.clear()
+                return@run
+            }
+            val activeKeys = activityTracker.reset(currentModels, caretActivity, richPresentationEnabled)
             if (!richPresentationEnabled) {
                 accessibilityFallbacks += currentModels.size
                 return@run
             }
-            currentModels.filterNot(::isActive).forEach { model -> installIfCurrent(plan.identity, model) }
+            currentModels.forEach { model ->
+                if (CodeKey.of(model) !in activeKeys) installIfCurrent(plan.identity, model)
+            }
         }
     }
 
-    fun refreshActivity(plan: NativeProjectionPlan, richPresentationEnabled: Boolean) {
+    fun refreshActivity(
+        plan: NativeProjectionPlan,
+        richPresentationEnabled: Boolean,
+        caretActivity: CaretActivitySnapshot = CaretActivitySnapshot.capture(editor),
+    ) {
         if (disposed || editor.isDisposed) return
         ApplicationManager.getApplication().assertIsDispatchThread()
         if (plan.identity != currentPlanIdentity || !matchesCurrentIdentity(plan.identity)) return
+        val delta = activityTracker.computeDelta(caretActivity, richPresentationEnabled, hasOwned = owned.isNotEmpty())
+            ?: return
         presentationBatch.run {
-            if (!richPresentationEnabled) {
-                clearOwned()
-                return@run
-            }
-            currentModels.forEach { model ->
-                val key = CodeKey.of(model)
-                if (isActive(model)) removeOwned(key) else installIfCurrent(plan.identity, model)
+            when (delta) {
+                NativeRangeActivityTracker.Delta.DisableRich -> clearOwned()
+                is NativeRangeActivityTracker.Delta.FullEnable -> {
+                    currentModels.forEach { model ->
+                        val key = CodeKey.of(model)
+                        if (key in delta.activeKeys) removeOwned(key) else installIfCurrent(plan.identity, model)
+                    }
+                }
+                is NativeRangeActivityTracker.Delta.Incremental -> {
+                    delta.toActivate.forEach(::removeOwned)
+                    delta.toDeactivate.forEach { model -> installIfCurrent(plan.identity, model) }
+                }
             }
         }
     }
@@ -190,6 +212,7 @@ internal class NativeIndentedCodePresentationController(
         ApplicationManager.getApplication().assertIsDispatchThread()
         currentModels = emptyList()
         currentPlanIdentity = null
+        activityTracker.clear()
         clearOwned()
     }
 
@@ -213,6 +236,7 @@ internal class NativeIndentedCodePresentationController(
         if (!presentation.inlay.isValid || presentation.inlay.renderer !== renderer) return false
 
         removeOwned(key)
+        activityTracker.markRevealed(key)
         editor.selectionModel.removeSelection()
         editor.caretModel.primaryCaret.moveToOffset(renderer.contentOffset)
         mouseReveals += 1
@@ -227,9 +251,8 @@ internal class NativeIndentedCodePresentationController(
         if (owned[key]?.let(::isFullyConcealed) == true) return
         removeOwned(key)
 
-        val sourceBefore = editor.document.immutableCharSequence.toString()
-        val stampBefore = editor.document.modificationStamp
-        val foldRanges = codeFoldRanges(model, sourceBefore) ?: return
+        val neutralityGuard = NativeDocumentNeutralityGuard(editor.document)
+        val foldRanges = codeFoldRanges(model, identity.source) ?: return
         val installedFolds = mutableListOf<FoldRegion>()
         val coverageFolds = mutableListOf<FoldRegion>()
         var foldsInstalled = true
@@ -295,12 +318,7 @@ internal class NativeIndentedCodePresentationController(
             }
             owned[key] = OwnedCodePresentation(installedFolds.toList(), coverageFolds.toList(), inlay)
 
-            check(editor.document.modificationStamp == stampBefore) {
-                "native indented-code presentation changed the authoritative Document modification stamp"
-            }
-            check(editor.document.immutableCharSequence.toString() == sourceBefore) {
-                "native indented-code presentation changed the authoritative Document source"
-            }
+            neutralityGuard.verifyUnchanged("native indented-code presentation")
         }
     }
 
@@ -343,7 +361,7 @@ internal class NativeIndentedCodePresentationController(
         currentPlanIdentity == identity && matchesCurrentIdentity(identity)
 
     private fun matchesCurrentIdentity(identity: ProjectionSourceIdentity): Boolean =
-        ProjectionSnapshot.capture(editor.document, identity.configGeneration).identity == identity
+        identity.matchesDocument(editor.document)
 
     private fun isActive(model: NativeIndentedCodeModel): Boolean {
         val range = model.sourceRange

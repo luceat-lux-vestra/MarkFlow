@@ -426,6 +426,11 @@ internal class NativeTablePresentationController(
         }
     }
     private val presentationBatch = NativePresentationBatch(editor)
+    private val activityTracker = NativeRangeActivityTracker<TableKey, NativeTableModel>(
+        keyOf = TableKey::of,
+        rangeOf = NativeTableModel::sourceRange,
+        inclusiveEnd = false,
+    )
 
     init {
         ApplicationManager.getApplication().assertIsDispatchThread()
@@ -445,6 +450,7 @@ internal class NativeTablePresentationController(
         ApplicationManager.getApplication().assertIsDispatchThread()
         currentPlanIdentity = null
         currentModels = emptyList()
+        activityTracker.clear()
         clearOwned()
     }
 
@@ -452,31 +458,50 @@ internal class NativeTablePresentationController(
         requireAlive()
         ApplicationManager.getApplication().assertIsDispatchThread()
         val nextModels = NativeTableProjectionPlanner.plan(plan)
+        val richEnabled = runCatching(richPresentationEnabled).getOrDefault(false)
+        val caretActivity = CaretActivitySnapshot.capture(editor)
         presentationBatch.run {
             clearOwned()
             currentPlanIdentity = plan.identity
             currentModels = nextModels
-            if (plan.status != ProjectionPlanStatus.READY || currentModels.isEmpty()) return@run
-            if (!runCatching(richPresentationEnabled).getOrDefault(false)) {
+            if (plan.status != ProjectionPlanStatus.READY || currentModels.isEmpty()) {
+                activityTracker.clear()
+                return@run
+            }
+            val activeKeys = activityTracker.reset(currentModels, caretActivity, richEnabled)
+            if (!richEnabled) {
                 accessibilityFallbacks += currentModels.size
                 return@run
             }
-            currentModels.filterNot(::isActive).forEach { model -> installIfCurrent(plan.identity, model) }
+            currentModels.forEach { model ->
+                if (TableKey.of(model) !in activeKeys) installIfCurrent(plan.identity, model)
+            }
         }
     }
 
-    fun refreshActivity(plan: NativeProjectionPlan) {
+    fun refreshActivity(
+        plan: NativeProjectionPlan,
+        caretActivity: CaretActivitySnapshot = CaretActivitySnapshot.capture(editor),
+    ) {
         if (disposed || editor.isDisposed) return
         ApplicationManager.getApplication().assertIsDispatchThread()
         if (plan.identity != currentPlanIdentity || !matchesCurrentIdentity(plan.identity)) return
+        val richEnabled = runCatching(richPresentationEnabled).getOrDefault(false)
+        val delta = activityTracker.computeDelta(caretActivity, richEnabled, hasOwned = owned.isNotEmpty())
+            ?: return
         presentationBatch.run {
-            if (!runCatching(richPresentationEnabled).getOrDefault(false)) {
-                clearOwned()
-                return@run
-            }
-            currentModels.forEach { model ->
-                val key = TableKey.of(model)
-                if (isActive(model)) removeOwned(key) else installIfCurrent(plan.identity, model)
+            when (delta) {
+                NativeRangeActivityTracker.Delta.DisableRich -> clearOwned()
+                is NativeRangeActivityTracker.Delta.FullEnable -> {
+                    currentModels.forEach { model ->
+                        val key = TableKey.of(model)
+                        if (key in delta.activeKeys) removeOwned(key) else installIfCurrent(plan.identity, model)
+                    }
+                }
+                is NativeRangeActivityTracker.Delta.Incremental -> {
+                    delta.toActivate.forEach(::removeOwned)
+                    delta.toDeactivate.forEach { model -> installIfCurrent(plan.identity, model) }
+                }
             }
         }
     }
@@ -508,6 +533,7 @@ internal class NativeTablePresentationController(
         val presentation = owned[key] ?: return false
         if (!presentation.inlay.isValid || presentation.inlay.renderer !== renderer) return false
         removeOwned(key)
+        activityTracker.markRevealed(key)
         editor.selectionModel.removeSelection()
         editor.caretModel.primaryCaret.moveToOffset(renderer.firstContentOffset)
         mouseReveals += 1
@@ -538,9 +564,8 @@ internal class NativeTablePresentationController(
         }
         removeOwned(key)
 
-        val sourceBefore = editor.document.immutableCharSequence.toString()
-        val stampBefore = editor.document.modificationStamp
-        val foldRanges = tableFoldRanges(model, sourceBefore)
+        val neutralityGuard = NativeDocumentNeutralityGuard(editor.document)
+        val foldRanges = tableFoldRanges(model, identity.source)
         val installedFolds = mutableListOf<FoldRegion>()
         var foldsInstalled = true
         editor.foldingModel.runBatchFoldingOperationDoNotCollapseCaret {
@@ -589,12 +614,7 @@ internal class NativeTablePresentationController(
             }
             owned[key] = OwnedTablePresentation(installedFolds.toList(), inlay)
 
-            check(editor.document.modificationStamp == stampBefore) {
-                "native table presentation changed the authoritative Document modification stamp"
-            }
-            check(editor.document.immutableCharSequence.toString() == sourceBefore) {
-                "native table presentation changed the authoritative Document source"
-            }
+            neutralityGuard.verifyUnchanged("native table presentation")
         }
     }
 
@@ -618,7 +638,7 @@ internal class NativeTablePresentationController(
         currentPlanIdentity == identity && matchesCurrentIdentity(identity)
 
     private fun matchesCurrentIdentity(identity: ProjectionSourceIdentity): Boolean =
-        ProjectionSnapshot.capture(editor.document, identity.configGeneration).identity == identity
+        identity.matchesDocument(editor.document)
 
     private fun isActive(model: NativeTableModel): Boolean {
         val range = model.sourceRange
