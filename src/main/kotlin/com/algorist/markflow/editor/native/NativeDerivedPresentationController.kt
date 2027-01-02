@@ -168,7 +168,8 @@ internal class NativeDerivedPresentationController(
     private val admissionQueue = NativeViewportAdmissionQueue<ProjectionKey, QueuedRender> {
         it.projection.sourceRange
     }
-    private val presentationBatch = NativePresentationBatch(editor)
+    private val presentationBatch = artifactBudget.batchFor(editor)
+    private val completedDecodes = NativeEdtDeliveryQueue<CompletedDecode>(::flushCompletedDecodes)
     private val activityTracker = NativeRangeActivityTracker<ProjectionKey, NativeDerivedProjection>(
         keyOf = ProjectionKey::of,
         rangeOf = NativeDerivedProjection::sourceRange,
@@ -962,51 +963,22 @@ internal class NativeDerivedPresentationController(
         activeDecodes += 1
         val decodeTask: () -> Unit = {
             val decodedArtifact = decodeArtifact(artifact)
-            ApplicationManager.getApplication().invokeLater {
-                try {
-                    if (disposed || editor.isDisposed) return@invokeLater
-                    if (decodeGeneration != planDecodeGeneration ||
-                        !isCurrent(expected.planIdentity) ||
-                        (mermaidGeneration != null && mermaidGeneration != mermaidDecodeGeneration)
-                    ) {
-                        staleResultsRejected += 1
-                        // A failed decode is still stale, but cannot prove that a valid
-                        // decoded artifact was prevented from installing rich presentation.
-                        if (decodedArtifact != null) heldWitness?.acknowledgeStaleRejection()
-                        return@invokeLater
-                    }
-                    if (decodedArtifact == null) {
-                        missingArtifacts += 1
-                        releaseOwned(ProjectionKey.of(expected.projection))
-                        return@invokeLater
-                    }
-                    val key = ProjectionKey.of(expected.projection)
-                    decoded[key] = decodedArtifact
-                    val currentViewport = artifactBudget.viewportWindow(editor)
-                    artifactBudget.record(
-                        owner = NativeArtifactOwner.DERIVED,
-                        key = key,
-                        image = decodedArtifact.image,
-                        sourceRange = expected.projection.sourceRange,
-                        currentViewport = currentViewport,
-                    ) { evictedAtWindow, evictedPixels, evictedBytes ->
-                        evictDecodedArtifact(key, expected.projection, evictedAtWindow, evictedPixels, evictedBytes)
-                    }
-                    if (key in decoded) {
-                        if (!isActive(expected.projection)) {
-                            installIfCurrent(expected.planIdentity, expected.projection, decodedArtifact)
-                        } else {
-                            activityTracker.markRevealed(key)
-                        }
-                    }
-                } finally {
-                    if (!decodeCounted) {
-                        decodeCounted = true
-                        activeDecodes = max(0, activeDecodes - 1)
-                    }
-                    pumpRenderQueue()
+            val onCounted = {
+                if (!decodeCounted) {
+                    decodeCounted = true
+                    activeDecodes = max(0, activeDecodes - 1)
                 }
             }
+            completedDecodes.offer(
+                CompletedDecode(
+                    expected = expected,
+                    decodeGeneration = decodeGeneration,
+                    mermaidGeneration = mermaidGeneration,
+                    decodedArtifact = decodedArtifact,
+                    heldWitness = heldWitness,
+                    onCounted = onCounted,
+                ),
+            )
         }
         // A real accepted backend artifact has already arrived at this point. No
         // synthetic result is injected. Default production scheduling is unchanged.
@@ -1024,6 +996,73 @@ internal class NativeDerivedPresentationController(
                     activeDecodes = max(0, activeDecodes - 1)
                 }
             }
+        }
+    }
+
+    private fun flushCompletedDecodes(batch: List<CompletedDecode>) {
+        if (batch.isEmpty()) return
+        try {
+            batch.forEach { it.onCounted() }
+            if (disposed || editor.isDisposed) return
+            val toInstall = mutableListOf<Triple<ProjectionKey, PendingRequest, DecodedArtifact>>()
+            presentationBatch.run {
+                // Step A: validate, record, and resolve all evictions inside one folding batch.
+                batch.forEach { item ->
+                    recordCompletedDecode(item)?.let(toInstall::add)
+                }
+                // Step B: reserve/collapse folds and queue inlays only for surviving artifacts.
+                toInstall.forEach { (key, expected, decodedArtifact) ->
+                    if (decoded[key] !== decodedArtifact) return@forEach
+                    if (!isActive(expected.projection)) {
+                        installIfCurrent(expected.planIdentity, expected.projection, decodedArtifact)
+                    } else {
+                        activityTracker.markRevealed(key)
+                    }
+                }
+            }
+        } finally {
+            if (!disposed && !editor.isDisposed) {
+                pumpRenderQueue()
+            }
+        }
+    }
+
+    private fun recordCompletedDecode(
+        item: CompletedDecode,
+    ): Triple<ProjectionKey, PendingRequest, DecodedArtifact>? {
+        val expected = item.expected
+        val decodedArtifact = item.decodedArtifact
+        if (item.decodeGeneration != planDecodeGeneration ||
+            !isCurrent(expected.planIdentity) ||
+            (item.mermaidGeneration != null && item.mermaidGeneration != mermaidDecodeGeneration)
+        ) {
+            staleResultsRejected += 1
+            // A failed decode is still stale, but cannot prove that a valid
+            // decoded artifact was prevented from installing rich presentation.
+            if (decodedArtifact != null) item.heldWitness?.acknowledgeStaleRejection()
+            return null
+        }
+        val key = ProjectionKey.of(expected.projection)
+        if (decodedArtifact == null) {
+            missingArtifacts += 1
+            releaseOwned(key)
+            return null
+        }
+        decoded[key] = decodedArtifact
+        val currentViewport = artifactBudget.viewportWindow(editor)
+        artifactBudget.record(
+            owner = NativeArtifactOwner.DERIVED,
+            key = key,
+            image = decodedArtifact.image,
+            sourceRange = expected.projection.sourceRange,
+            currentViewport = currentViewport,
+        ) { evictedAtWindow, evictedPixels, evictedBytes ->
+            evictDecodedArtifact(key, expected.projection, evictedAtWindow, evictedPixels, evictedBytes)
+        }
+        return if (decoded[key] === decodedArtifact) {
+            Triple(key, expected, decodedArtifact)
+        } else {
+            null
         }
     }
 
@@ -1068,7 +1107,7 @@ internal class NativeDerivedPresentationController(
                 }
             },
         ) {
-            if (disposed || !isCurrent(planIdentity) || isActive(projection)) {
+            if (disposed || !isCurrent(planIdentity) || isActive(projection) || decoded[key] !== artifact) {
                 presentationBatch.runAfterInlayFolding {
                     if (fold.isValid) fold.isExpanded = true
                 }
@@ -1252,6 +1291,7 @@ internal class NativeDerivedPresentationController(
         planDecodeGeneration++
         mermaidDecodeGeneration++
         admissionQueue.clear()
+        completedDecodes.clear()
         artifactBudget.releaseOwner(NativeArtifactOwner.DERIVED)
         val hold = nextArtifactDecodeHoldForDiagnostics
         nextArtifactDecodeHoldForDiagnostics = null
@@ -1313,6 +1353,15 @@ internal class NativeDerivedPresentationController(
             evictedBytes = evictedBytes,
         )
     }
+
+    private data class CompletedDecode(
+        val expected: PendingRequest,
+        val decodeGeneration: Long,
+        val mermaidGeneration: Long?,
+        val decodedArtifact: DecodedArtifact?,
+        val heldWitness: NativeArtifactDecodeHold?,
+        val onCounted: () -> Unit,
+    )
 
     private data class QueuedRender(
         val planIdentity: ProjectionSourceIdentity,

@@ -1,10 +1,13 @@
 package com.algorist.markflow.editor.native
 
+import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.editor.Editor
 import java.awt.Point
 import java.awt.image.BufferedImage
 import java.awt.image.DataBuffer
 import java.util.LinkedHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.max
 
@@ -119,6 +122,17 @@ internal class NativePresentationArtifactBudget(
     private var livePixels = 0L
     private var liveBytes = 0L
     private var totalEvictions = 0L
+    private var sharedBatchEditor: Editor? = null
+    private var sharedBatch: NativePresentationBatch? = null
+
+    fun batchFor(editor: Editor): NativePresentationBatch {
+        val current = sharedBatch
+        if (current != null && sharedBatchEditor === editor) return current
+        return NativePresentationBatch(editor).also {
+            sharedBatchEditor = editor
+            sharedBatch = it
+        }
+    }
 
     fun viewportWindow(editor: Editor): NativeViewportWindow =
         viewportWindowProvider?.invoke() ?: NativeViewportWindow.fromEditor(editor)
@@ -412,5 +426,59 @@ internal class NativeViewportAdmissionQueue<K : Any, T : Any>(
         queued.remove(selectedKey)
         queuedFootprints.remove(selectedKey)
         return selectedKey to selectedItem
+    }
+}
+
+/**
+ * Coalesces bursts of off-EDT completions into a single EDT flush callback so that
+ * concurrent artifact arrivals and evictions share one folding/inlay batch.
+ */
+internal class NativeEdtDeliveryQueue<T : Any>(
+    private val onFlush: (List<T>) -> Unit,
+) {
+    private val pending = ConcurrentLinkedQueue<T>()
+    private val scheduled = AtomicBoolean(false)
+
+    fun offer(item: T) {
+        pending.add(item)
+        scheduleFlush()
+    }
+
+    fun clear(): List<T> {
+        val drained = mutableListOf<T>()
+        while (true) {
+            val next = pending.poll() ?: break
+            drained += next
+        }
+        return drained
+    }
+
+    private fun scheduleFlush() {
+        if (!scheduled.compareAndSet(false, true)) return
+        var submitted = false
+        try {
+            ApplicationManager.getApplication().invokeLater { flush() }
+            submitted = true
+        } finally {
+            if (!submitted) scheduled.set(false)
+        }
+    }
+
+    private fun flush() {
+        val batch = mutableListOf<T>()
+        try {
+            while (true) {
+                val next = pending.poll() ?: break
+                batch += next
+            }
+            if (batch.isNotEmpty()) {
+                onFlush(batch)
+            }
+        } finally {
+            scheduled.set(false)
+            if (!pending.isEmpty()) {
+                scheduleFlush()
+            }
+        }
     }
 }

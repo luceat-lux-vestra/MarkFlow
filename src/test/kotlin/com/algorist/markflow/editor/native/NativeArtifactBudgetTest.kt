@@ -8,6 +8,8 @@ import com.algorist.markflow.settings.state.MarkFlowRuntimeSettings
 import com.algorist.markflow.trust.NativeLocalImageArtifact
 import com.algorist.markflow.trust.NativeLocalImageResult
 import com.intellij.openapi.command.WriteCommandAction
+import com.intellij.openapi.editor.ex.FoldingListener
+import com.intellij.openapi.editor.ex.FoldingModelEx
 import com.intellij.openapi.util.Disposer
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import com.intellij.util.ui.UIUtil
@@ -763,6 +765,195 @@ class NativeArtifactBudgetTest : BasePlatformTestCase() {
         }
         assertEquals("a", queue.pollNextAdmitted(windowW, 0)?.first)
         assertNull(queue.pollNextAdmitted(windowW, 0))
+    }
+
+    fun testCoalescedDerivedDecodeAndEvictionBatchesFoldRebuildsIntoOnePassPerWave() {
+        val blocks = (0 until 32).joinToString("\n\n") { "$$\nbatch_$it\n$$" }
+        val source = "$blocks\n\n$TAIL_ANCHOR.\n"
+        myFixture.configureByText("budget-coalesced-wave.md", source)
+        val editor = myFixture.editor
+        val doc = editor.document
+        val initialStamp = doc.modificationStamp
+        editor.caretModel.moveToOffset(source.indexOf(TAIL_ANCHOR) + 2)
+
+        val pendingDecodes = ArrayDeque<() -> Unit>()
+        val budget = NativePresentationArtifactBudget(
+            maxTotalArtifacts = 8,
+            maxTotalPixels = 8L * 16L,
+            maxTotalBytes = 8L * 64L,
+            maxInFlightDerivedRequests = 24,
+        )
+        var foldProcessingEnds = 0
+        val foldingModel = editor.foldingModel as FoldingModelEx
+        foldingModel.addListener(
+            object : FoldingListener {
+                override fun onFoldProcessingEnd() {
+                    foldProcessingEnds += 1
+                }
+            },
+            testRootDisposable,
+        )
+        val controller = NativeDerivedPresentationController(
+            editor = editor,
+            runtime = ImmediatePngRuntime(width = 4, height = 4),
+            settingsProvider = { stubBudgetSettings() },
+            richPresentationEnabled = { true },
+            executeArtifactDecode = { task -> pendingDecodes.addLast(task) },
+            artifactBudget = budget,
+        )
+        try {
+            val plan = NativeMarkdownProjectionPlanner.plan(ProjectionSnapshot.capture(doc, 1L))
+            controller.applyPlan(plan)
+            assertEquals(24, pendingDecodes.size)
+
+            // Wave 1: complete all 24 decodes before pumping the EDT queue.
+            foldProcessingEnds = 0
+            val wave1 = pendingDecodes.toList()
+            pendingDecodes.clear()
+            wave1.forEach { it() }
+            drainAllEvents(iterations = 2)
+            assertTrue(
+                "expected coalesced wave-1 batching (<=2 fold passes), got $foldProcessingEnds",
+                foldProcessingEnds <= 2,
+            )
+
+            // Drain remaining waves.
+            while (pendingDecodes.isNotEmpty()) {
+                val wave = pendingDecodes.toList()
+                pendingDecodes.clear()
+                wave.forEach { it() }
+                drainAllEvents(iterations = 2)
+            }
+
+            val evidence = controller.evidenceSnapshot()
+            assertEquals(8, budget.snapshot().liveArtifacts)
+            assertEquals(8, evidence.decodedArtifacts)
+            assertEquals(8, evidence.ownedInlays)
+            assertEquals(8, evidence.collapsedFolds)
+            assertEquals(8, editor.foldingModel.allFoldRegions.size)
+            assertEquals(8, editor.inlayModel.getBlockElementsInRange(0, doc.textLength).size)
+            assertEquals(source, doc.text)
+            assertEquals(initialStamp, doc.modificationStamp)
+        } finally {
+            Disposer.dispose(controller)
+        }
+        assertEquals(0, budget.snapshot().liveArtifacts)
+        assertEquals(0L, budget.snapshot().livePixels)
+        assertEquals(0L, budget.snapshot().liveBytes)
+        assertEquals(0, editor.foldingModel.allFoldRegions.size)
+        assertEquals(0, editor.inlayModel.getBlockElementsInRange(0, doc.textLength).size)
+    }
+
+    fun testCrossControllerEvictionSharesSinglePresentationBatchWithoutOrphanInlays() {
+        val source = buildString {
+            append("$$\nx_one\n$$\n\n")
+            append("$$\nx_two\n$$\n\n")
+            append("![one](one.png)\n\n")
+            append("![two](two.png)\n\n")
+            append("<div>raw-one</div>\n\n")
+            append("<div>raw-two</div>\n\n")
+            append("$TAIL_ANCHOR.\n")
+        }
+        myFixture.configureByText("budget-shared-batch.md", source)
+        val editor = myFixture.editor
+        val doc = editor.document
+        val initialStamp = doc.modificationStamp
+        editor.caretModel.moveToOffset(source.indexOf(TAIL_ANCHOR) + 2)
+
+        val budget = NativePresentationArtifactBudget(
+            maxTotalArtifacts = 2,
+            maxTotalPixels = 200L,
+            maxTotalBytes = 800L,
+        )
+        assertSame(budget.batchFor(editor), budget.batchFor(editor))
+
+        val pendingDecodes = ArrayDeque<() -> Unit>()
+        val rawHtmlCallbacks = ArrayDeque<(NativeRawHtmlRenderResult) -> Unit>()
+        val derived = NativeDerivedPresentationController(
+            editor = editor,
+            runtime = ImmediatePngRuntime(width = 10, height = 10),
+            settingsProvider = { stubBudgetSettings() },
+            richPresentationEnabled = { true },
+            executeArtifactDecode = { task -> pendingDecodes.addLast(task) },
+            artifactBudget = budget,
+        )
+        val host = NativeHostResourcePresentationController(
+            editor = editor,
+            documentPathProvider = { Path.of(DOC_PATH) },
+            imageResolver = { _, _ ->
+                NativeLocalImageResult.Success(
+                    NativeLocalImageArtifact(
+                        image = BufferedImage(10, 10, BufferedImage.TYPE_INT_ARGB),
+                        mediaType = PNG_MEDIA_TYPE,
+                    ),
+                )
+            },
+            richPresentationEnabled = { true },
+            artifactBudget = budget,
+        )
+        val rawHtml = NativeRawHtmlPresentationController(
+            editor = editor,
+            renderer = NativeRawHtmlRenderer { _, callback -> rawHtmlCallbacks.addLast(callback) },
+            richPresentationEnabled = { true },
+            artifactBudget = budget,
+        )
+        try {
+            val plan = NativeMarkdownProjectionPlanner.plan(ProjectionSnapshot.capture(doc, 1L))
+            derived.applyPlan(plan)
+            host.applyPlan(plan)
+            rawHtml.applyPlan(plan)
+
+            // Wait for background host image loads, then fire all derived + raw HTML completions together.
+            val deadline = System.currentTimeMillis() + 5_000L
+            while (System.currentTimeMillis() < deadline) {
+                UIUtil.dispatchAllInvocationEvents()
+                if (host.evidenceSnapshot().pendingImageLoads == 0) break
+                Thread.sleep(10L)
+            }
+            assertEquals(0, host.evidenceSnapshot().pendingImageLoads)
+
+            pendingDecodes.forEach { it() }
+            pendingDecodes.clear()
+            rawHtmlCallbacks.forEach { cb ->
+                cb(NativeRawHtmlRenderResult.Success(BufferedImage(10, 10, BufferedImage.TYPE_INT_ARGB)))
+            }
+            rawHtmlCallbacks.clear()
+            drainAllEvents(iterations = 3)
+
+            val snap = budget.snapshot()
+            val derivedEv = derived.evidenceSnapshot()
+            val hostEv = host.evidenceSnapshot()
+            val rawEv = rawHtml.evidenceSnapshot()
+            assertTrue("liveArtifacts=${snap.liveArtifacts} must not exceed 2", snap.liveArtifacts <= 2)
+            assertTrue("expected cross-controller evictions, got ${snap.totalEvictions}", snap.totalEvictions >= 4L)
+            assertEquals(derivedEv.decodedArtifacts + hostEv.decodedImages + rawEv.decodedArtifacts, snap.liveArtifacts)
+            assertEquals(derivedEv.decodedArtifacts, derivedEv.ownedInlays)
+            assertEquals(hostEv.decodedImages, hostEv.ownedImageInlays)
+            assertEquals(rawEv.decodedArtifacts, rawEv.ownedInlays)
+            assertEquals(derivedEv.ownedInlays, derivedEv.ownedFolds)
+            assertEquals(hostEv.ownedImageInlays, hostEv.ownedImageFolds)
+            assertEquals(rawEv.ownedInlays, rawEv.ownedFolds)
+
+            val totalInlays = editor.inlayModel.getBlockElementsInRange(0, doc.textLength).size +
+                editor.inlayModel.getInlineElementsInRange(0, doc.textLength).size
+            assertEquals(snap.liveArtifacts, totalInlays)
+            assertEquals(snap.liveArtifacts, editor.foldingModel.allFoldRegions.size)
+            assertEquals(source, doc.text)
+            assertEquals(initialStamp, doc.modificationStamp)
+        } finally {
+            Disposer.dispose(rawHtml)
+            Disposer.dispose(host)
+            Disposer.dispose(derived)
+        }
+        assertEquals(0, budget.snapshot().liveArtifacts)
+        assertEquals(0L, budget.snapshot().livePixels)
+        assertEquals(0L, budget.snapshot().liveBytes)
+        assertEquals(0, editor.foldingModel.allFoldRegions.size)
+        assertEquals(
+            0,
+            editor.inlayModel.getBlockElementsInRange(0, doc.textLength).size +
+                editor.inlayModel.getInlineElementsInRange(0, doc.textLength).size,
+        )
     }
 
     private fun drainAllEvents(iterations: Int) {
