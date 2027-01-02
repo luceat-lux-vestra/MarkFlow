@@ -80,7 +80,8 @@ internal class NativeHostResourcePresentationController(
     private val admissionQueue = NativeViewportAdmissionQueue<ResourceKey, QueuedImageLoad> {
         it.projection.sourceRange
     }
-    private val presentationBatch = NativePresentationBatch(editor)
+    private val presentationBatch = artifactBudget.batchFor(editor)
+    private val completedImageLoads = NativeEdtDeliveryQueue<CompletedImageLoad>(::flushCompletedImageLoads)
     private val imageActivityTracker = NativeRangeActivityTracker<ResourceKey, NativeHostResourceProjection>(
         keyOf = ResourceKey::of,
         rangeOf = NativeHostResourceProjection::sourceRange,
@@ -148,6 +149,11 @@ internal class NativeHostResourcePresentationController(
         editor.addEditorMouseListener(mouseListener)
         editor.scrollingModel.addVisibleAreaListener(visibleAreaListener)
         (editor.foldingModel as? FoldingModelEx)?.addListener(foldingListener, foldingListenerLifetime)
+        artifactBudget.registerViewportAdmissionListener(NativeArtifactOwner.HOST_RESOURCE) {
+            if (!disposed && !editor.isDisposed && admissionQueue.hasPendingWork()) {
+                scheduleViewportAdmission()
+            }
+        }
         editor.contentComponent.addPropertyChangeListener("font", fontListener)
         (editor as? EditorEx)?.addPropertyChangeListener(editorFontListener)
     }
@@ -201,7 +207,7 @@ internal class NativeHostResourcePresentationController(
         val imageResources = nextResources.filter { it.kind == NativeHostResourceKind.LOCAL_IMAGE }
         val richEnabled = runCatching(richPresentationEnabled).getOrDefault(false)
         val caretActivity = CaretActivitySnapshot.capture(editor)
-        presentationBatch.run {
+        presentationBatch.run(NativeArtifactOwner.HOST_RESOURCE) {
             clearOwnedImages()
             decodedImages.clear()
             currentPlanIdentity = plan.identity
@@ -319,13 +325,18 @@ internal class NativeHostResourcePresentationController(
             ApplicationManager.getApplication().executeOnPooledThread {
                 val result = runCatching { imageResolver(load.documentPath, load.projection.target) }
                     .getOrElse { NativeLocalImageResult.Failure(com.algorist.markflow.trust.NativeLocalImageFailureCode.DECODE_FAILED) }
-                ApplicationManager.getApplication().invokeLater {
-                    if (!delivered) {
-                        delivered = true
-                        inFlightImageLoads = max(0, inFlightImageLoads - 1)
-                    }
-                    onImageResult(load.generation, load.planIdentity, load.documentPath, load.projection, result)
-                }
+                completedImageLoads.offer(
+                    CompletedImageLoad(
+                        load = load,
+                        result = result,
+                        onDelivered = {
+                            if (!delivered) {
+                                delivered = true
+                                inFlightImageLoads = max(0, inFlightImageLoads - 1)
+                            }
+                        },
+                    ),
+                )
             }
             scheduled = true
         } finally {
@@ -352,6 +363,7 @@ internal class NativeHostResourcePresentationController(
             caretActivity = caretActivity,
             richEnabled = richEnabled,
             hasOwned = ownedImages.isNotEmpty(),
+            batchOwner = NativeArtifactOwner.HOST_RESOURCE,
             onDisableRich = ::clearOwnedImages,
             onFullEnable = { activeKeys ->
                 currentResources
@@ -440,62 +452,90 @@ internal class NativeHostResourcePresentationController(
         }
     }
 
-    private fun onImageResult(
-        generation: Long,
-        planIdentity: ProjectionSourceIdentity,
-        documentPath: Path,
-        projection: NativeHostResourceProjection,
-        result: NativeLocalImageResult,
-    ) {
-        if (disposed || editor.isDisposed) return
-        ApplicationManager.getApplication().assertIsDispatchThread()
+    private fun flushCompletedImageLoads(batch: List<CompletedImageLoad>) {
+        if (batch.isEmpty()) return
         try {
-            if (generation == requestGeneration && pendingImageLoads > 0) {
-                pendingImageLoads -= 1
-            }
-            if (generation != requestGeneration || !isCurrent(planIdentity)) {
-                staleImageResultsRejected += 1
-                return
-            }
-            when (result) {
-                is NativeLocalImageResult.Failure -> {
-                    imageFailures += 1
-                    return
+            var batchFailure = collectBatchDeliveryFailures(batch) { it.onDelivered() }
+            if (!disposed && !editor.isDisposed) {
+                ApplicationManager.getApplication().assertIsDispatchThread()
+                val toInstall = mutableListOf<RecordedImageLoad>()
+                presentationBatch.run(NativeArtifactOwner.HOST_RESOURCE) {
+                    val recordFailure = collectBatchDeliveryFailures(batch) { item ->
+                        recordCompletedImageLoad(item, toInstall)
+                    }
+                    batchFailure = mergeBatchDeliveryFailure(batchFailure, recordFailure)
+                    val installFailure = collectBatchDeliveryFailures(toInstall) { recorded ->
+                        installRecordedImageLoad(recorded)
+                    }
+                    batchFailure = mergeBatchDeliveryFailure(batchFailure, installFailure)
                 }
+            }
+            batchFailure?.let { throw it }
+        } finally {
+            if (!disposed && !editor.isDisposed) {
+                pumpImageLoadQueue()
+            }
+        }
+    }
 
-                is NativeLocalImageResult.Success -> {
-                    val key = ResourceKey.of(projection)
-                    decodedImages[key] = result.artifact
-                    val currentViewport = artifactBudget.viewportWindow(editor)
-                    artifactBudget.record(
-                        owner = NativeArtifactOwner.HOST_RESOURCE,
-                        key = key,
-                        image = result.artifact.image,
-                        sourceRange = projection.sourceRange,
-                        currentViewport = currentViewport,
-                    ) { evictedAtWindow, evictedPixels, evictedBytes ->
-                        evictDecodedImage(
-                            key,
-                            generation,
-                            planIdentity,
-                            documentPath,
-                            projection,
-                            evictedAtWindow,
-                            evictedPixels,
-                            evictedBytes,
-                        )
-                    }
-                    if (key in decodedImages) {
-                        if (!isActive(projection)) {
-                            installIfCurrent(planIdentity, projection, result.artifact)
-                        } else {
-                            imageActivityTracker.markRevealed(key)
-                        }
-                    }
-                }
+    private fun recordCompletedImageLoad(
+        item: CompletedImageLoad,
+        toInstall: MutableList<RecordedImageLoad>,
+    ) {
+        val load = item.load
+        if (load.generation == requestGeneration && pendingImageLoads > 0) {
+            pendingImageLoads -= 1
+        }
+        if (load.generation != requestGeneration || !isCurrent(load.planIdentity)) {
+            staleImageResultsRejected += 1
+            return
+        }
+        when (val result = item.result) {
+            is NativeLocalImageResult.Failure -> imageFailures += 1
+            is NativeLocalImageResult.Success -> recordLoadedImage(load, result.artifact, toInstall)
+        }
+    }
+
+    private fun recordLoadedImage(
+        load: QueuedImageLoad,
+        artifact: NativeLocalImageArtifact,
+        toInstall: MutableList<RecordedImageLoad>,
+    ) {
+        val key = ResourceKey.of(load.projection)
+        decodedImages[key] = artifact
+        val currentViewport = artifactBudget.viewportWindow(editor)
+        try {
+            artifactBudget.record(
+                owner = NativeArtifactOwner.HOST_RESOURCE,
+                key = key,
+                image = artifact.image,
+                sourceRange = load.projection.sourceRange,
+                currentViewport = currentViewport,
+            ) { evictedAtWindow, evictedPixels, evictedBytes ->
+                evictDecodedImage(
+                    key,
+                    load.generation,
+                    load.planIdentity,
+                    load.documentPath,
+                    load.projection,
+                    evictedAtWindow,
+                    evictedPixels,
+                    evictedBytes,
+                )
             }
         } finally {
-            pumpImageLoadQueue()
+            if (decodedImages[key] === artifact) {
+                toInstall += RecordedImageLoad(key, load, artifact)
+            }
+        }
+    }
+
+    private fun installRecordedImageLoad(recorded: RecordedImageLoad) {
+        if (decodedImages[recorded.key] !== recorded.artifact) return
+        if (!isActive(recorded.load.projection)) {
+            installIfCurrent(recorded.load.planIdentity, recorded.load.projection, recorded.artifact)
+        } else {
+            imageActivityTracker.markRevealed(recorded.key)
         }
     }
 
@@ -560,7 +600,7 @@ internal class NativeHostResourcePresentationController(
         presentationBatch.afterFolding(
             onAbort = { presentationBatch.removeFolds(listOf(installedFold)) },
         ) {
-            if (disposed || !isCurrent(planIdentity) || isActive(projection) || ownedImages[key] != null) {
+            if (!canInstallImageInlay(key, planIdentity, projection, artifact, installedFold)) {
                 presentationBatch.removeFolds(listOf(installedFold))
                 return@afterFolding
             }
@@ -579,6 +619,18 @@ internal class NativeHostResourcePresentationController(
 
             neutralityGuard.verifyUnchanged("native local-image presentation")
         }
+    }
+
+    private fun canInstallImageInlay(
+        key: ResourceKey,
+        planIdentity: ProjectionSourceIdentity,
+        projection: NativeHostResourceProjection,
+        artifact: NativeLocalImageArtifact,
+        installedFold: FoldRegion,
+    ): Boolean {
+        if (disposed || !installedFold.isValid || installedFold.isExpanded) return false
+        if (ownedImages[key] != null || decodedImages[key] !== artifact) return false
+        return isCurrent(planIdentity) && !isActive(projection)
     }
 
     private fun isCurrent(identity: ProjectionSourceIdentity): Boolean =
@@ -601,7 +653,7 @@ internal class NativeHostResourcePresentationController(
     }
 
     private fun clearOwnedImages() {
-        presentationBatch.run {
+        presentationBatch.run(NativeArtifactOwner.HOST_RESOURCE) {
             completeNativePresentationCleanup(ownedImages.keys.toList(), ::removeOwnedImage)
         }
     }
@@ -636,6 +688,8 @@ internal class NativeHostResourcePresentationController(
         viewportAdmissionGeneration += 1
         pendingImageLoads = 0
         admissionQueue.clear()
+        completedImageLoads.clear()
+        artifactBudget.unregisterViewportAdmissionListener(NativeArtifactOwner.HOST_RESOURCE)
         artifactBudget.releaseOwner(NativeArtifactOwner.HOST_RESOURCE)
         decodedImages.clear()
         currentResources = emptyList()
@@ -650,6 +704,18 @@ internal class NativeHostResourcePresentationController(
             { clearOwnedImages() },
         )
     }
+
+    private data class CompletedImageLoad(
+        val load: QueuedImageLoad,
+        val result: NativeLocalImageResult,
+        val onDelivered: () -> Unit,
+    )
+
+    private data class RecordedImageLoad(
+        val key: ResourceKey,
+        val load: QueuedImageLoad,
+        val artifact: NativeLocalImageArtifact,
+    )
 
     private data class QueuedImageLoad(
         val generation: Long,

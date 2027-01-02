@@ -416,12 +416,13 @@ internal class NativeRangeActivityTracker<K : Any, M : Any>(
         caretActivity: CaretActivitySnapshot,
         richEnabled: Boolean,
         hasOwned: Boolean = false,
+        batchOwner: Any? = null,
         onDisableRich: () -> Unit,
         onFullEnable: (Set<K>) -> Unit,
         onIncremental: (List<K>, List<M>) -> Unit,
     ): Boolean {
         val pending = planDelta(caretActivity, richEnabled, hasOwned) ?: return false
-        batch.run {
+        batch.run(batchOwner) {
             when (val delta = pending.delta) {
                 Delta.DisableRich -> onDisableRich()
                 is Delta.FullEnable -> onFullEnable(delta.activeKeys)

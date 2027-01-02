@@ -320,6 +320,7 @@ class NativeDerivedPresentationControllerTest : BasePlatformTestCase() {
             assertEquals(1, host.evidenceSnapshot().pendingImageLoads)
             assertEquals(2, htmlCallbacks.size)
             htmlCallbacks.first()(NativeRawHtmlRenderResult.Success(BufferedImage(1, 1, BufferedImage.TYPE_INT_ARGB)))
+            UIUtil.dispatchAllInvocationEvents()
             assertEquals(1, raw.evidenceSnapshot().ownedInlays)
             assertEquals(1, raw.evidenceSnapshot().pendingRequests)
             val old = runtime.rendered.toList()
@@ -345,6 +346,7 @@ class NativeDerivedPresentationControllerTest : BasePlatformTestCase() {
             awaitCleanupFixtureCondition { host.evidenceSnapshot().staleImageResultsRejected == 1L }
             val htmlStaleAfterRevocation = raw.evidenceSnapshot().staleResultsRejected
             htmlCallbacks.last()(NativeRawHtmlRenderResult.Success(BufferedImage(1, 1, BufferedImage.TYPE_INT_ARGB)))
+            UIUtil.dispatchAllInvocationEvents()
             // Raw HTML's existing protocol discards removed request IDs without
             // incrementing the stale-delivery counter; the late callback owns nothing.
             assertEquals(htmlStaleAfterRevocation, raw.evidenceSnapshot().staleResultsRejected)
@@ -425,6 +427,7 @@ class NativeDerivedPresentationControllerTest : BasePlatformTestCase() {
             htmlCallbacks.takeLast(2).forEach {
                 it(NativeRawHtmlRenderResult.Success(BufferedImage(1, 1, BufferedImage.TYPE_INT_ARGB)))
             }
+            UIUtil.dispatchAllInvocationEvents()
             assertEquals(2, raw.evidenceSnapshot().ownedInlays)
             assertEquals(6, runtime.rendered.size)
             assertEquals(source, editor.document.text)

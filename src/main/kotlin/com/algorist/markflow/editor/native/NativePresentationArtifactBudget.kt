@@ -1,10 +1,13 @@
 package com.algorist.markflow.editor.native
 
+import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.editor.Editor
 import java.awt.Point
 import java.awt.image.BufferedImage
 import java.awt.image.DataBuffer
 import java.util.LinkedHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.max
 
@@ -119,6 +122,41 @@ internal class NativePresentationArtifactBudget(
     private var livePixels = 0L
     private var liveBytes = 0L
     private var totalEvictions = 0L
+    private var sharedBatchEditor: Editor? = null
+    private var sharedBatch: NativePresentationBatch? = null
+    private val viewportAdmissionListeners = LinkedHashMap<NativeArtifactOwner, () -> Unit>()
+
+    fun batchFor(editor: Editor): NativePresentationBatch {
+        val current = sharedBatch
+        if (current != null && sharedBatchEditor === editor) return current
+        return NativePresentationBatch(editor) { completedOwners ->
+            notifyViewportAdmissionListeners(completedOwners)
+        }.also {
+            sharedBatchEditor = editor
+            sharedBatch = it
+        }
+    }
+
+    fun registerViewportAdmissionListener(owner: NativeArtifactOwner, listener: () -> Unit) {
+        viewportAdmissionListeners[owner] = listener
+    }
+
+    fun unregisterViewportAdmissionListener(owner: NativeArtifactOwner) {
+        viewportAdmissionListeners.remove(owner)
+    }
+
+    private fun notifyViewportAdmissionListeners(completedOwners: Set<Any>) {
+        if (viewportAdmissionListeners.isEmpty()) return
+        val targets = mutableListOf<() -> Unit>()
+        for ((owner, listener) in viewportAdmissionListeners) {
+            if (owner !in completedOwners) {
+                targets += listener
+            }
+        }
+        if (targets.isNotEmpty()) {
+            completeNativePresentationCleanup(targets) { it() }
+        }
+    }
 
     fun viewportWindow(editor: Editor): NativeViewportWindow =
         viewportWindowProvider?.invoke() ?: NativeViewportWindow.fromEditor(editor)
@@ -413,4 +451,80 @@ internal class NativeViewportAdmissionQueue<K : Any, T : Any>(
         queuedFootprints.remove(selectedKey)
         return selectedKey to selectedItem
     }
+}
+
+/**
+ * Coalesces bursts of off-EDT completions into a single EDT flush callback so that
+ * concurrent artifact arrivals and evictions share one folding/inlay batch.
+ */
+internal class NativeEdtDeliveryQueue<T : Any>(
+    private val onFlush: (List<T>) -> Unit,
+) {
+    private val pending = ConcurrentLinkedQueue<T>()
+    private val scheduled = AtomicBoolean(false)
+
+    fun offer(item: T) {
+        pending.add(item)
+        scheduleFlush()
+    }
+
+    fun clear() {
+        while (pending.poll() != null) {
+            // Drain queued items without retaining stale callbacks.
+        }
+    }
+
+    private fun scheduleFlush() {
+        if (!scheduled.compareAndSet(false, true)) return
+        var submitted = false
+        try {
+            ApplicationManager.getApplication().invokeLater { flush() }
+            submitted = true
+        } finally {
+            if (!submitted) scheduled.set(false)
+        }
+    }
+
+    private fun flush() {
+        val batch = mutableListOf<T>()
+        try {
+            while (true) {
+                val next = pending.poll() ?: break
+                batch += next
+            }
+            if (batch.isNotEmpty()) {
+                onFlush(batch)
+            }
+        } finally {
+            scheduled.set(false)
+            if (!pending.isEmpty()) {
+                scheduleFlush()
+            }
+        }
+    }
+}
+
+internal fun mergeBatchDeliveryFailure(
+    current: Throwable?,
+    next: Throwable?,
+): Throwable? {
+    if (next == null) return current
+    if (current == null) return next
+    return combineNativePresentationFailures(current, next)
+}
+
+internal fun <T> collectBatchDeliveryFailures(
+    items: Iterable<T>,
+    action: (T) -> Unit,
+): Throwable? {
+    var failure: Throwable? = null
+    for (item in items) {
+        val next = runCatching { action(item) }.exceptionOrNull() ?: continue
+        if (next is Error || next.isNativePresentationControlFlow()) {
+            val combined = mergeBatchDeliveryFailure(failure, next) ?: next
+            throw combined
+        }
+        failure = mergeBatchDeliveryFailure(failure, next)
+    }
+    return failure
 }
