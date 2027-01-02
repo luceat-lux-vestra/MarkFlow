@@ -879,6 +879,17 @@ After
         assertNull(renderer.rowVerticalBounds(0, Rectangle(0, 100, 0, height)))
         assertNull(renderer.rowVerticalBounds(-1, bounds))
         assertNull(renderer.rowVerticalBounds(4, bounds))
+
+        val singleRowModel = model.copy(rows = model.rows.take(1))
+        val singleRowRenderer = NativeTableInlayRenderer(editor, singleRowModel)
+        val singleRowHeight = chrome.gridHeight(1)
+        assertEquals(
+            100 until (100 + singleRowHeight),
+            singleRowRenderer.rowVerticalBounds(0, Rectangle(0, 100, 300, singleRowHeight)),
+        )
+        assertNull(
+            singleRowRenderer.rowVerticalBounds(0, Rectangle(0, 100, 300, singleRowHeight - 1)),
+        )
     }
 
     fun testDifferentialBridgeResolvesTableAnchorRowOnExamplesEg2() {
