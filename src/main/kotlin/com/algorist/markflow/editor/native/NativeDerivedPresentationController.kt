@@ -284,6 +284,43 @@ internal class NativeDerivedPresentationController(
         (editor as? EditorEx)?.addPropertyChangeListener(editorFontListener)
     }
 
+    /**
+     * Immediately drops stale visual inlays, errors, and collapsed folds while an async replan is
+     * pending, without discarding bounded decoded artifacts that the replacement plan can carry.
+     */
+    internal fun suspendVisualPresentationForAsyncReplan() {
+        requireAlive()
+        ApplicationManager.getApplication().assertIsDispatchThread()
+        planDecodeGeneration++
+        viewportRefreshGeneration++
+        viewportAdmissionGeneration++
+        admissionQueue.clear()
+        currentPlan = null
+        errorMessages.clear()
+        activityTracker.clear()
+        completeNativePresentationDisposal(
+            { cancelPending() },
+            { clearErrorPresentation() },
+            {
+                presentationBatch.run(NativeArtifactOwner.DERIVED) {
+                    completeNativePresentationDisposal(
+                        { completeNativePresentationCleanup(ownedInlays.keys.toList(), ::removeOwnedInlay) },
+                        { expandReservedFolds() },
+                    )
+                }
+            },
+        )
+    }
+
+    private fun expandReservedFolds() {
+        if (editor.isDisposed || reservedFolds.isEmpty()) return
+        editor.foldingModel.runBatchFoldingOperationDoNotCollapseCaret {
+            reservedFolds.values.forEach { fold ->
+                if (fold.isValid && !fold.isExpanded) fold.isExpanded = true
+            }
+        }
+    }
+
     fun revokeForSource() {
         requireAlive()
         ApplicationManager.getApplication().assertIsDispatchThread()

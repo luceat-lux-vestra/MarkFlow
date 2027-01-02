@@ -81,6 +81,10 @@ internal object NativeMarkFlowProductionLifecycle {
                 planner = planner,
                 recoverOwnedSiblingsAfterFailure = ::recoverOwnedSiblingsAfterFailure,
                 constructionCleanupState = constructionCleanup,
+                asyncInitialAttach = true,
+                onAsyncInitialAttachFailure = { failedController, failure ->
+                    handleAsyncInitialAttachFailure(editor, failedController, failure)
+                },
             )
             editor.putUserData(controllerKey, controller)
             true
@@ -126,6 +130,30 @@ internal object NativeMarkFlowProductionLifecycle {
             failure,
         )
         return false
+    }
+
+    private fun handleAsyncInitialAttachFailure(
+        editor: Editor,
+        controller: NativePresentationController,
+        initialFailure: Throwable,
+    ) {
+        val cleanupFailure = runCatching {
+            if (ownedControllers[editor] === controller) {
+                check(releaseOwned(editor, editorBeingReleased = false)) {
+                    "failed to release MarkFlow controller after async initial attach failure"
+                }
+            } else {
+                controller.disposeAndRetireTree()
+            }
+        }.exceptionOrNull()
+        val combined = cleanupFailure?.let { combineNativePresentationFailures(initialFailure, it) } ?: initialFailure
+        if (combined is Error || combined.isNativePresentationControlFlow() || cleanupFailure != null) {
+            throw combined
+        }
+        LOG.warn(
+            "MarkFlow native production presentation async initial attach failed; exact source editor remains available",
+            combined,
+        )
     }
 
     /**
