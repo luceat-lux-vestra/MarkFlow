@@ -11,7 +11,12 @@ import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.util.Disposer
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import com.intellij.util.ui.UIUtil
+import java.awt.Color
+import java.awt.Transparency
+import java.awt.color.ColorSpace
 import java.awt.image.BufferedImage
+import java.awt.image.ComponentColorModel
+import java.awt.image.DataBuffer
 import java.io.ByteArrayOutputStream
 import java.nio.file.Path
 import java.util.Base64
@@ -53,8 +58,10 @@ class NativeArtifactBudgetTest : BasePlatformTestCase() {
             )
             assertTrue(runtime.maxObservedInFlight < 64)
 
-            runtime.drainAll()
-            UIUtil.dispatchAllInvocationEvents()
+            while (runtime.inFlight.isNotEmpty()) {
+                runtime.drainAll()
+                UIUtil.dispatchAllInvocationEvents()
+            }
 
             val evidence = controller.evidenceSnapshot()
             assertEquals(0, evidence.pendingRequests)
@@ -295,6 +302,336 @@ class NativeArtifactBudgetTest : BasePlatformTestCase() {
         }
         assertEquals(0, budget.snapshot().liveArtifacts)
         assertEquals(0L, budget.snapshot().liveBytes)
+    }
+
+    fun testScrollingPlainMarkdownDoesNotInitializeDerivedRuntime() {
+        val source = "# Plain Heading\n\nJust prose without any math or diagrams.\n"
+        myFixture.configureByText("budget-lazy-runtime.md", source)
+        val editor = myFixture.editor
+        var providerCalls = 0
+        val controller = NativeDerivedPresentationController(
+            editor = editor,
+            runtime = null,
+            runtimeProvider = {
+                providerCalls += 1
+                ImmediatePngRuntime(width = 4, height = 4)
+            },
+            settingsProvider = { stubBudgetSettings() },
+            richPresentationEnabled = { true },
+            executeArtifactDecode = { it() },
+            artifactBudget = NativePresentationArtifactBudget(),
+        )
+        try {
+            val plan = NativeMarkdownProjectionPlanner.plan(ProjectionSnapshot.capture(editor.document, 1L))
+            controller.applyPlan(plan)
+            controller.refreshViewportAdmission()
+            assertEquals("plain Markdown scroll must not initialize JCEF runtime", 0, providerCalls)
+        } finally {
+            Disposer.dispose(controller)
+        }
+    }
+
+    fun testLateOffscreenCompletionDoesNotEvictVisiblePreview() {
+        val topFormula = "$$\ntop + 1\n$$"
+        val bottomFormula = "$$\nbottom + 2\n$$"
+        val source = "$topFormula\n\n$bottomFormula\n\n$TAIL_ANCHOR.\n"
+        myFixture.configureByText("budget-late-offscreen.md", source)
+        val editor = myFixture.editor
+        val topRange = ProjectionRange(0, topFormula.length)
+        val bottomStart = source.indexOf(bottomFormula)
+        val bottomRange = ProjectionRange(bottomStart, bottomStart + bottomFormula.length)
+        editor.caretModel.moveToOffset(source.indexOf(TAIL_ANCHOR) + 2)
+
+        var currentWindow = NativeViewportWindow(topRange.startOffset, bottomRange.endOffset, unbounded = false)
+        val budget = NativePresentationArtifactBudget(
+            maxTotalArtifacts = 1,
+            maxTotalPixels = 100L,
+            maxTotalBytes = 400L,
+            viewportWindowProvider = { currentWindow },
+        )
+        val runtime = QueuedDerivedRuntime(width = 8, height = 8)
+        val controller = NativeDerivedPresentationController(
+            editor = editor,
+            runtime = runtime,
+            settingsProvider = { stubBudgetSettings() },
+            richPresentationEnabled = { true },
+            executeArtifactDecode = { it() },
+            artifactBudget = budget,
+        )
+        try {
+            val plan = NativeMarkdownProjectionPlanner.plan(ProjectionSnapshot.capture(editor.document, 1L))
+            controller.applyPlan(plan)
+            assertEquals(2, runtime.inFlight.size)
+
+            val topReq = runtime.inFlight.entries.first { it.value.first.source.contains("top") }.value
+            val bottomReq = runtime.inFlight.entries.first { it.value.first.source.contains("bottom") }.value
+            runtime.inFlight.clear()
+
+            // Complete top while both are visible.
+            topReq.second(successResult(topReq.first, 8, 8))
+            drainAllEvents(iterations = 2)
+            assertEquals(1, controller.evidenceSnapshot().ownedInlays)
+
+            // Scroll so only top is visible, then deliver the late bottom result.
+            currentWindow = NativeViewportWindow(topRange.startOffset, topRange.endOffset, unbounded = false)
+            bottomReq.second(successResult(bottomReq.first, 8, 8))
+            drainAllEvents(iterations = 2)
+
+            assertEquals(1, budget.snapshot().liveArtifacts)
+            assertEquals(1, controller.evidenceSnapshot().ownedInlays)
+            assertEquals(1L, budget.snapshot().totalEvictions)
+            val topFold = editor.foldingModel.allFoldRegions.first { it.startOffset == topRange.startOffset }
+            val bottomFold = editor.foldingModel.allFoldRegions.firstOrNull { it.startOffset == bottomRange.startOffset }
+            assertFalse("visible top preview must stay collapsed", topFold.isExpanded)
+            assertTrue(
+                "late offscreen bottom result must be evicted cleanly without leaving a collapsed fold",
+                bottomFold == null || bottomFold.isExpanded,
+            )
+        } finally {
+            Disposer.dispose(controller)
+        }
+    }
+
+    fun testBudgetAccountsFor16BitRgbaRasterStorage() {
+        val colorModel = ComponentColorModel(
+            ColorSpace.getInstance(ColorSpace.CS_sRGB),
+            true,
+            false,
+            Transparency.TRANSLUCENT,
+            DataBuffer.TYPE_USHORT,
+        )
+        val raster = colorModel.createCompatibleWritableRaster(10, 10)
+        val image16 = BufferedImage(colorModel, raster, false, null)
+        assertEquals(800L, estimateBufferedImageBytes(image16))
+
+        val budget = NativePresentationArtifactBudget(
+            maxTotalArtifacts = 10,
+            maxTotalPixels = 10_000L,
+            maxTotalBytes = 1_000L,
+        )
+        val window = NativeViewportWindow(0, 100, unbounded = false)
+        var evictedCount = 0
+        budget.record(NativeArtifactOwner.HOST_RESOURCE, "first", image16, ProjectionRange(0, 5), window) {
+            evictedCount += 1
+        }
+        assertEquals(800L, budget.snapshot().liveBytes)
+
+        budget.record(NativeArtifactOwner.HOST_RESOURCE, "second", image16, ProjectionRange(10, 15), window) {}
+        assertEquals(1, evictedCount)
+        assertEquals(1, budget.snapshot().liveArtifacts)
+        assertEquals(800L, budget.snapshot().liveBytes)
+    }
+
+    fun testDerivedInFlightCapIncludesUnfinishedAsyncDecodes() {
+        val blocks = (0 until 30).joinToString("\n\n") { "$$\nd_$it\n$$" }
+        val source = "$blocks\n\n$TAIL_ANCHOR.\n"
+        myFixture.configureByText("budget-async-decode-cap.md", source)
+        val editor = myFixture.editor
+        editor.caretModel.moveToOffset(source.indexOf(TAIL_ANCHOR) + 2)
+
+        val pendingDecodes = ArrayDeque<() -> Unit>()
+        val budget = NativePresentationArtifactBudget(maxInFlightDerivedRequests = 4)
+        val runtime = ImmediatePngRuntime(width = 4, height = 4)
+        val controller = NativeDerivedPresentationController(
+            editor = editor,
+            runtime = runtime,
+            settingsProvider = { stubBudgetSettings() },
+            richPresentationEnabled = { true },
+            executeArtifactDecode = { task -> pendingDecodes.addLast(task) },
+            artifactBudget = budget,
+        )
+        try {
+            val plan = NativeMarkdownProjectionPlanner.plan(ProjectionSnapshot.capture(editor.document, 1L))
+            controller.applyPlan(plan)
+            drainAllEvents(iterations = 2)
+
+            assertEquals(
+                "backend completions queued for decode must hold in-flight slots",
+                4,
+                runtime.totalRequests,
+            )
+            assertEquals(4, pendingDecodes.size)
+
+            while (pendingDecodes.isNotEmpty()) {
+                val batch = pendingDecodes.toList()
+                pendingDecodes.clear()
+                batch.forEach { it() }
+                drainAllEvents(iterations = 2)
+                assertTrue(
+                    "unfinished decodes must not exceed cap",
+                    pendingDecodes.size <= 4,
+                )
+            }
+            assertEquals(30, runtime.totalRequests)
+            assertEquals(30, controller.evidenceSnapshot().decodedArtifacts)
+        } finally {
+            Disposer.dispose(controller)
+        }
+    }
+
+    fun testRawHtmlInFlightCapSurvivesPlanReplacementAndDrainsNextGeneration() {
+        val blocks1 = (0 until 6).joinToString("\n\n") { "<div>g1_$it</div>" }
+        val source = "$blocks1\n\n$TAIL_ANCHOR.\n"
+        myFixture.configureByText("budget-raw-html-inflight.md", source)
+        val editor = myFixture.editor
+        val doc = editor.document
+        editor.caretModel.moveToOffset(source.indexOf(TAIL_ANCHOR) + 2)
+
+        val callbacks = ArrayDeque<(NativeRawHtmlRenderResult) -> Unit>()
+        var totalDispatched = 0
+        val budget = NativePresentationArtifactBudget(maxInFlightRawHtmlRenders = 3)
+        val controller = NativeRawHtmlPresentationController(
+            editor = editor,
+            renderer = NativeRawHtmlRenderer { _, callback ->
+                totalDispatched += 1
+                callbacks.addLast(callback)
+            },
+            richPresentationEnabled = { true },
+            artifactBudget = budget,
+        )
+        try {
+            val plan1 = NativeMarkdownProjectionPlanner.plan(ProjectionSnapshot.capture(doc, 1L))
+            controller.applyPlan(plan1)
+            assertEquals(3, totalDispatched)
+
+            // Replace plan while 3 renders from generation 1 are still unfinished.
+            WriteCommandAction.runWriteCommandAction(project) {
+                doc.insertString(doc.textLength, "\n<div>extra</div>\n")
+            }
+            val plan2 = NativeMarkdownProjectionPlanner.plan(ProjectionSnapshot.capture(doc, 1L))
+            controller.applyPlan(plan2)
+            assertEquals("plan replacement must not exceed in-flight cap", 3, totalDispatched)
+
+            // Completing stale generation-1 callbacks frees slots and drains generation 2.
+            val staleBatch = callbacks.toList()
+            callbacks.clear()
+            staleBatch.forEach { cb ->
+                cb(NativeRawHtmlRenderResult.Success(BufferedImage(4, 4, BufferedImage.TYPE_INT_ARGB)))
+            }
+            drainAllEvents(iterations = 2)
+            assertEquals(6, totalDispatched)
+            assertEquals(0, controller.evidenceSnapshot().decodedArtifacts)
+
+            while (callbacks.isNotEmpty()) {
+                val batch = callbacks.toList()
+                callbacks.clear()
+                batch.forEach { cb ->
+                    cb(NativeRawHtmlRenderResult.Success(BufferedImage(4, 4, BufferedImage.TYPE_INT_ARGB)))
+                }
+                drainAllEvents(iterations = 2)
+            }
+            assertEquals(7, controller.evidenceSnapshot().decodedArtifacts)
+        } finally {
+            Disposer.dispose(controller)
+        }
+    }
+
+    fun testTwoVisibleArtifactsExceedingTightCapDoNotPingPongOnScroll() {
+        val topFormula = "$$\ntop + 1\n$$"
+        val bottomFormula = "$$\nbottom + 2\n$$"
+        val source = "$topFormula\n\n$bottomFormula\n\n$TAIL_ANCHOR.\n"
+        myFixture.configureByText("budget-no-pingpong.md", source)
+        val editor = myFixture.editor
+        val topRange = ProjectionRange(0, topFormula.length)
+        val bottomStart = source.indexOf(bottomFormula)
+        val bottomRange = ProjectionRange(bottomStart, bottomStart + bottomFormula.length)
+        editor.caretModel.moveToOffset(source.indexOf(TAIL_ANCHOR) + 2)
+
+        var currentWindow = NativeViewportWindow(topRange.startOffset, bottomRange.endOffset, unbounded = false)
+        val budget = NativePresentationArtifactBudget(
+            maxTotalArtifacts = 1,
+            maxTotalPixels = 100L,
+            maxTotalBytes = 400L,
+            viewportWindowProvider = { currentWindow },
+        )
+        val runtime = ImmediatePngRuntime(width = 8, height = 8)
+        val controller = NativeDerivedPresentationController(
+            editor = editor,
+            runtime = runtime,
+            settingsProvider = { stubBudgetSettings() },
+            richPresentationEnabled = { true },
+            executeArtifactDecode = { it() },
+            artifactBudget = budget,
+        )
+        try {
+            val plan = NativeMarkdownProjectionPlanner.plan(ProjectionSnapshot.capture(editor.document, 1L))
+            controller.applyPlan(plan)
+            drainAllEvents(iterations = 2)
+            assertEquals(2, runtime.totalRequests)
+            assertEquals(1L, budget.snapshot().totalEvictions)
+
+            // Repeated viewport refreshes while both remain in window must not swap/thrash.
+            currentWindow = NativeViewportWindow(topRange.startOffset, bottomRange.endOffset + 1, unbounded = false)
+            controller.refreshViewportAdmission()
+            drainAllEvents(iterations = 2)
+            assertEquals("same-window refresh must not ping-pong evicted visible artifact", 2, runtime.totalRequests)
+            assertEquals(1L, budget.snapshot().totalEvictions)
+
+            // Scrolling to isolate the evicted bottom formula cleanly re-admits it.
+            // (TAIL_ANCHOR is near bottom, so bottom completed first and was evicted by top.)
+            currentWindow = NativeViewportWindow(bottomRange.startOffset, bottomRange.endOffset, unbounded = false)
+            controller.refreshViewportAdmission()
+            drainAllEvents(iterations = 2)
+            assertEquals(3, runtime.totalRequests)
+        } finally {
+            Disposer.dispose(controller)
+        }
+    }
+
+    fun testMermaidResizeBackToPreviousWidthRequeuesDeferredOffscreenDiagram() {
+        val diagram = "```mermaid\ngraph TD\n  A-->B\n```"
+        val source = "$diagram\n\n$TAIL_ANCHOR.\n"
+        myFixture.configureByText("budget-mermaid-width.md", source)
+        val editor = myFixture.editor
+        val diagramRange = ProjectionRange(0, diagram.length)
+        val tailOffset = source.indexOf(TAIL_ANCHOR)
+        editor.caretModel.moveToOffset(tailOffset + 2)
+
+        var currentWindow = NativeViewportWindow(diagramRange.startOffset, diagramRange.endOffset, unbounded = false)
+        val requestedWidths = mutableListOf<Int>()
+        val runtime = object : DerivedRendererRuntime {
+            override fun render(
+                request: DerivedRendererRuntimeRequest,
+                callback: (DerivedRendererRuntimeResult) -> Unit,
+            ) {
+                val match = Regex("\"presentationWidthPx\":(\\d+)").find(request.configJson)
+                match?.groupValues?.get(1)?.toIntOrNull()?.let(requestedWidths::add)
+                callback(successResult(request, 8, 8))
+            }
+
+            override fun cancel(requestId: String) = Unit
+            override fun dispose() = Unit
+        }
+        val controller = NativeDerivedPresentationController(
+            editor = editor,
+            runtime = runtime,
+            settingsProvider = { stubBudgetSettings() },
+            richPresentationEnabled = { true },
+            presentationWidthProvider = { 500 },
+            executeArtifactDecode = { it() },
+            artifactBudget = NativePresentationArtifactBudget(viewportWindowProvider = { currentWindow }),
+        )
+        try {
+            val plan = NativeMarkdownProjectionPlanner.plan(ProjectionSnapshot.capture(editor.document, 1L))
+            controller.applyPlan(plan)
+            drainAllEvents(iterations = 2)
+            assertEquals(listOf(500), requestedWidths)
+
+            // Scroll off-screen, resize to 700 (deferred), then resize back to 500.
+            currentWindow = NativeViewportWindow(tailOffset, source.length, unbounded = false)
+            controller.refreshMermaidPresentationWidth(700)
+            controller.refreshMermaidPresentationWidth(500)
+            drainAllEvents(iterations = 2)
+            assertEquals(listOf(500), requestedWidths)
+
+            // Scroll back on-screen: width 500 must be dispatched cleanly.
+            currentWindow = NativeViewportWindow(diagramRange.startOffset, diagramRange.endOffset, unbounded = false)
+            controller.refreshViewportAdmission()
+            drainAllEvents(iterations = 2)
+            assertEquals(listOf(500, 500), requestedWidths)
+        } finally {
+            Disposer.dispose(controller)
+        }
     }
 
     private fun drainAllEvents(iterations: Int) {

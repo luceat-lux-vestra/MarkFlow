@@ -15,7 +15,10 @@ import com.intellij.openapi.editor.event.SelectionListener
 import com.intellij.openapi.editor.event.VisibleAreaEvent
 import com.intellij.openapi.editor.event.VisibleAreaListener
 import com.intellij.openapi.editor.ex.EditorEx
+import com.intellij.openapi.editor.ex.FoldingListener
+import com.intellij.openapi.editor.ex.FoldingModelEx
 import com.intellij.openapi.editor.markup.TextAttributes
+import com.intellij.openapi.util.Disposer
 import com.intellij.util.ui.accessibility.ScreenReader
 import java.awt.Graphics
 import java.awt.Graphics2D
@@ -69,9 +72,12 @@ internal class NativeRawHtmlPresentationController(
     )
     private var currentIdentity: ProjectionSourceIdentity? = null
     private var currentProjections = emptyList<NativeRawHtmlProjection>()
+    private val foldingListenerLifetime: Disposable =
+        Disposer.newDisposable("MarkFlow native raw-html viewport folding listener")
     private var disposed = false
     private var generation = 0L
     private var viewportAdmissionGeneration = 0L
+    private var inFlightRenders = 0
     private var pumpingQueue = false
     private var blockedPreviews = 0L
     private var rendererFailures = 0L
@@ -124,12 +130,21 @@ internal class NativeRawHtmlPresentationController(
         override fun selectionChanged(event: SelectionEvent) = reconcileActivity()
     }
 
+    private val foldingListener = object : FoldingListener {
+        override fun onFoldProcessingEnd() {
+            if (!disposed && !editor.isDisposed && !presentationBatch.isActive && admissionQueue.hasPendingWork()) {
+                scheduleViewportAdmission()
+            }
+        }
+    }
+
     init {
         ApplicationManager.getApplication().assertIsDispatchThread()
         editor.document.addDocumentListener(documentListener, this)
         editor.caretModel.addCaretListener(caretListener, this)
         editor.selectionModel.addSelectionListener(selectionListener, this)
         editor.scrollingModel.addVisibleAreaListener(visibleAreaListener)
+        (editor.foldingModel as? FoldingModelEx)?.addListener(foldingListener, foldingListenerLifetime)
         editor.contentComponent.addPropertyChangeListener("font", fontListener)
         (editor as? EditorEx)?.addPropertyChangeListener(editorFontListener)
     }
@@ -199,7 +214,10 @@ internal class NativeRawHtmlPresentationController(
         val identity = currentIdentity ?: return
         if (!runCatching(richPresentationEnabled).getOrDefault(false) || !isCurrent(identity)) return
         val viewport = artifactBudget.viewportWindow(editor)
-        admissionQueue.promoteEvictedInViewport(viewport)
+        admissionQueue.promoteEvictedInViewport(
+            viewport = viewport,
+            canAdmitWithoutEvictingVisible = artifactBudget.hasHeadroomOrOffscreenVictim(viewport),
+        )
         currentProjections.forEach { projection ->
             val key = ProjectionKey.of(projection)
             if (key in artifacts && viewport.admits(projection.sourceRange)) {
@@ -227,7 +245,7 @@ internal class NativeRawHtmlPresentationController(
         val anchorOffset = editor.caretModel.primaryCaret.offset
         pumpingQueue = true
         try {
-            while (!disposed && !editor.isDisposed && pending.size < artifactBudget.maxInFlightRawHtmlRenders) {
+            while (!disposed && !editor.isDisposed && inFlightRenders < artifactBudget.maxInFlightRawHtmlRenders) {
                 val (key, queued) = admissionQueue.pollNextAdmitted(viewport, anchorOffset) ?: break
                 if (queued.generation != generation || !isCurrent(queued.identity) || key in artifacts) {
                     continue
@@ -260,15 +278,32 @@ internal class NativeRawHtmlPresentationController(
             projection = projection,
         )
         pending[requestId] = request
-        renderer.render(projection.source) { result ->
-            onEdt { onRenderResult(requestId, result) }
+        inFlightRenders += 1
+        var delivered = false
+        try {
+            renderer.render(projection.source) { result ->
+                onEdt {
+                    if (!delivered) {
+                        delivered = true
+                        inFlightRenders = max(0, inFlightRenders - 1)
+                    }
+                    onRenderResult(requestId, result)
+                }
+            }
+        } catch (failure: Throwable) {
+            if (!delivered) {
+                delivered = true
+                inFlightRenders = max(0, inFlightRenders - 1)
+            }
+            pending.remove(requestId)
+            throw failure
         }
     }
 
     private fun onRenderResult(requestId: Long, result: NativeRawHtmlRenderResult) {
-        val expected = pending.remove(requestId) ?: return
-        if (disposed || editor.isDisposed) return
         try {
+            val expected = pending.remove(requestId) ?: return
+            if (disposed || editor.isDisposed) return
             if (isStaleRenderResult(expected)) {
                 staleResultsRejected += 1
                 return
@@ -302,13 +337,16 @@ internal class NativeRawHtmlPresentationController(
         }
         val key = ProjectionKey.of(expected.projection)
         artifacts[key] = image
+        val currentViewport = artifactBudget.viewportWindow(editor)
         artifactBudget.record(
             owner = NativeArtifactOwner.RAW_HTML,
             key = key,
             image = image,
             sourceRange = expected.projection.sourceRange,
-            currentViewport = artifactBudget.viewportWindow(editor),
-        ) { evictDecodedArtifact(key, expected.generation, expected.identity, expected.projection) }
+            currentViewport = currentViewport,
+        ) { evictedAtWindow ->
+            evictDecodedArtifact(key, expected.generation, expected.identity, expected.projection, evictedAtWindow)
+        }
         if (key in artifacts) {
             if (!isActive(expected.projection)) {
                 installIfCurrent(expected.identity, expected.projection, image)
@@ -323,11 +361,16 @@ internal class NativeRawHtmlPresentationController(
         requestGeneration: Long,
         identity: ProjectionSourceIdentity,
         projection: NativeRawHtmlProjection,
+        evictedAtWindow: NativeViewportWindow,
     ) {
         artifacts.remove(key)
         removeOwned(key)
         if (!disposed && !editor.isDisposed && requestGeneration == generation && currentIdentity == identity) {
-            admissionQueue.recordEvicted(key, QueuedRawHtmlRender(requestGeneration, identity, projection))
+            admissionQueue.recordEvicted(
+                key,
+                QueuedRawHtmlRender(requestGeneration, identity, projection),
+                evictedAtWindow = evictedAtWindow,
+            )
         }
     }
 
@@ -513,6 +556,7 @@ internal class NativeRawHtmlPresentationController(
         currentIdentity = null
         activityTracker.clear()
         completeNativePresentationDisposal(
+            { Disposer.dispose(foldingListenerLifetime) },
             { editor.scrollingModel.removeVisibleAreaListener(visibleAreaListener) },
             { editor.contentComponent.removePropertyChangeListener("font", fontListener) },
             { (editor as? EditorEx)?.removePropertyChangeListener(editorFontListener) },

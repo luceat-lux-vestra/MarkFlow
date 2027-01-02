@@ -16,8 +16,11 @@ import com.intellij.openapi.editor.event.EditorMouseListener
 import com.intellij.openapi.editor.event.VisibleAreaEvent
 import com.intellij.openapi.editor.event.VisibleAreaListener
 import com.intellij.openapi.editor.ex.EditorEx
+import com.intellij.openapi.editor.ex.FoldingListener
+import com.intellij.openapi.editor.ex.FoldingModelEx
 import com.intellij.openapi.editor.markup.TextAttributes
 import com.intellij.openapi.fileEditor.FileDocumentManager
+import com.intellij.openapi.util.Disposer
 import com.intellij.util.ui.accessibility.ScreenReader
 import java.awt.Graphics
 import java.awt.Graphics2D
@@ -82,11 +85,14 @@ internal class NativeHostResourcePresentationController(
         keyOf = ResourceKey::of,
         rangeOf = NativeHostResourceProjection::sourceRange,
     )
+    private val foldingListenerLifetime: Disposable =
+        Disposer.newDisposable("MarkFlow native host-resource viewport folding listener")
     private var disposed = false
     private var requestGeneration = 0L
     private var viewportAdmissionGeneration = 0L
     private var pumpingImageLoads = false
     private var pendingImageLoads = 0
+    private var inFlightImageLoads = 0
     private var staleImageResultsRejected = 0L
     private var imageFailures = 0L
     private var accessibilityFallbacks = 0L
@@ -129,10 +135,19 @@ internal class NativeHostResourcePresentationController(
         }
     }
 
+    private val foldingListener = object : FoldingListener {
+        override fun onFoldProcessingEnd() {
+            if (!disposed && !editor.isDisposed && !presentationBatch.isActive && admissionQueue.hasPendingWork()) {
+                scheduleViewportAdmission()
+            }
+        }
+    }
+
     init {
         ApplicationManager.getApplication().assertIsDispatchThread()
         editor.addEditorMouseListener(mouseListener)
         editor.scrollingModel.addVisibleAreaListener(visibleAreaListener)
+        (editor.foldingModel as? FoldingModelEx)?.addListener(foldingListener, foldingListenerLifetime)
         editor.contentComponent.addPropertyChangeListener("font", fontListener)
         (editor as? EditorEx)?.addPropertyChangeListener(editorFontListener)
     }
@@ -248,7 +263,10 @@ internal class NativeHostResourcePresentationController(
         val identity = currentPlanIdentity ?: return
         if (!isCurrent(identity)) return
         val viewport = artifactBudget.viewportWindow(editor)
-        admissionQueue.promoteEvictedInViewport(viewport)
+        admissionQueue.promoteEvictedInViewport(
+            viewport = viewport,
+            canAdmitWithoutEvictingVisible = artifactBudget.hasHeadroomOrOffscreenVictim(viewport),
+        )
         currentResources.forEach { projection ->
             if (projection.kind == NativeHostResourceKind.LOCAL_IMAGE) {
                 val key = ResourceKey.of(projection)
@@ -278,18 +296,35 @@ internal class NativeHostResourcePresentationController(
         val anchorOffset = editor.caretModel.primaryCaret.offset
         pumpingImageLoads = true
         try {
-            while (!disposed && !editor.isDisposed && pendingImageLoads < artifactBudget.maxInFlightImageLoads) {
+            while (!disposed && !editor.isDisposed && inFlightImageLoads < artifactBudget.maxInFlightImageLoads) {
                 val (key, load) = admissionQueue.pollNextAdmitted(viewport, anchorOffset) ?: break
                 if (load.generation != requestGeneration || !isCurrent(load.planIdentity) || key in decodedImages) {
                     continue
                 }
                 pendingImageLoads += 1
-                ApplicationManager.getApplication().executeOnPooledThread {
-                    val result = runCatching { imageResolver(load.documentPath, load.projection.target) }
-                        .getOrElse { NativeLocalImageResult.Failure(com.algorist.markflow.trust.NativeLocalImageFailureCode.DECODE_FAILED) }
-                    ApplicationManager.getApplication().invokeLater {
-                        onImageResult(load.generation, load.planIdentity, load.documentPath, load.projection, result)
+                inFlightImageLoads += 1
+                var delivered = false
+                try {
+                    ApplicationManager.getApplication().executeOnPooledThread {
+                        val result = runCatching { imageResolver(load.documentPath, load.projection.target) }
+                            .getOrElse { NativeLocalImageResult.Failure(com.algorist.markflow.trust.NativeLocalImageFailureCode.DECODE_FAILED) }
+                        ApplicationManager.getApplication().invokeLater {
+                            if (!delivered) {
+                                delivered = true
+                                inFlightImageLoads = max(0, inFlightImageLoads - 1)
+                            }
+                            onImageResult(load.generation, load.planIdentity, load.documentPath, load.projection, result)
+                        }
                     }
+                } catch (failure: Throwable) {
+                    if (!delivered) {
+                        delivered = true
+                        inFlightImageLoads = max(0, inFlightImageLoads - 1)
+                    }
+                    if (load.generation == requestGeneration && pendingImageLoads > 0) {
+                        pendingImageLoads -= 1
+                    }
+                    throw failure
                 }
             }
         } finally {
@@ -424,13 +459,16 @@ internal class NativeHostResourcePresentationController(
                 is NativeLocalImageResult.Success -> {
                     val key = ResourceKey.of(projection)
                     decodedImages[key] = result.artifact
+                    val currentViewport = artifactBudget.viewportWindow(editor)
                     artifactBudget.record(
                         owner = NativeArtifactOwner.HOST_RESOURCE,
                         key = key,
                         image = result.artifact.image,
                         sourceRange = projection.sourceRange,
-                        currentViewport = artifactBudget.viewportWindow(editor),
-                    ) { evictDecodedImage(key, generation, planIdentity, documentPath, projection) }
+                        currentViewport = currentViewport,
+                    ) { evictedAtWindow ->
+                        evictDecodedImage(key, generation, planIdentity, documentPath, projection, evictedAtWindow)
+                    }
                     if (key in decodedImages) {
                         if (!isActive(projection)) {
                             installIfCurrent(planIdentity, projection, result.artifact)
@@ -451,6 +489,7 @@ internal class NativeHostResourcePresentationController(
         planIdentity: ProjectionSourceIdentity,
         documentPath: Path,
         projection: NativeHostResourceProjection,
+        evictedAtWindow: NativeViewportWindow,
     ) {
         decodedImages.remove(key)
         removeOwnedImage(key)
@@ -463,6 +502,7 @@ internal class NativeHostResourcePresentationController(
                     documentPath = documentPath,
                     projection = projection,
                 ),
+                evictedAtWindow = evictedAtWindow,
             )
         }
     }
@@ -582,6 +622,7 @@ internal class NativeHostResourcePresentationController(
         currentPlanIdentity = null
         navigationSnapshot = null
         completeNativePresentationDisposal(
+            { Disposer.dispose(foldingListenerLifetime) },
             { editor.removeEditorMouseListener(mouseListener) },
             { editor.scrollingModel.removeVisibleAreaListener(visibleAreaListener) },
             { editor.contentComponent.removePropertyChangeListener("font", fontListener) },
