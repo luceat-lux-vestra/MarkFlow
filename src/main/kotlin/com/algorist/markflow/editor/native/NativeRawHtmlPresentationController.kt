@@ -146,6 +146,11 @@ internal class NativeRawHtmlPresentationController(
         editor.selectionModel.addSelectionListener(selectionListener, this)
         editor.scrollingModel.addVisibleAreaListener(visibleAreaListener)
         (editor.foldingModel as? FoldingModelEx)?.addListener(foldingListener, foldingListenerLifetime)
+        artifactBudget.registerViewportAdmissionListener(NativeArtifactOwner.RAW_HTML) {
+            if (!disposed && !editor.isDisposed && admissionQueue.hasPendingWork()) {
+                scheduleViewportAdmission()
+            }
+        }
         editor.contentComponent.addPropertyChangeListener("font", fontListener)
         (editor as? EditorEx)?.addPropertyChangeListener(editorFontListener)
     }
@@ -183,7 +188,7 @@ internal class NativeRawHtmlPresentationController(
         val nextProjections = NativeRawHtmlProjectionPlanner.plan(plan)
         val richEnabled = runCatching(richPresentationEnabled).getOrDefault(false)
         val caretActivity = CaretActivitySnapshot.capture(editor)
-        presentationBatch.run {
+        presentationBatch.run(NativeArtifactOwner.RAW_HTML) {
             clearOwnedPresentation()
             artifacts.clear()
             currentIdentity = plan.identity
@@ -293,7 +298,7 @@ internal class NativeRawHtmlPresentationController(
                     }
                 }
                 val item = CompletedRenderResult(requestId, result, onDelivered)
-                if (ApplicationManager.getApplication().isDispatchThread) {
+                if (ApplicationManager.getApplication().isDispatchThread && presentationBatch.isActive) {
                     deliverRenderResultOnEdt(item)
                 } else {
                     completedRenderResults.offer(item)
@@ -315,10 +320,8 @@ internal class NativeRawHtmlPresentationController(
         try {
             item.onDelivered()
             if (disposed || editor.isDisposed) return
-            if (presentationBatch.isActive) {
+            presentationBatch.run(NativeArtifactOwner.RAW_HTML) {
                 processSingleRenderResult(item)
-            } else {
-                presentationBatch.run { processSingleRenderResult(item) }
             }
         } finally {
             if (!disposed && !editor.isDisposed) {
@@ -328,25 +331,29 @@ internal class NativeRawHtmlPresentationController(
     }
 
     private fun processSingleRenderResult(item: CompletedRenderResult) {
-        recordCompletedRenderResult(item)?.let { (key, expected, image) ->
-            installCompletedRenderResult(key, expected, image)
-        }
+        val toInstall = mutableListOf<RecordedRenderResult>()
+        recordCompletedRenderResult(item, toInstall)
+        toInstall.forEach(::installCompletedRenderResult)
     }
 
     private fun flushCompletedRenderResults(batch: List<CompletedRenderResult>) {
         if (batch.isEmpty()) return
         try {
-            batch.forEach { it.onDelivered() }
-            if (disposed || editor.isDisposed) return
-            val toInstall = mutableListOf<Triple<ProjectionKey, PendingRequest, BufferedImage>>()
-            presentationBatch.run {
-                batch.forEach { item ->
-                    recordCompletedRenderResult(item)?.let(toInstall::add)
-                }
-                toInstall.forEach { (key, expected, image) ->
-                    installCompletedRenderResult(key, expected, image)
+            var batchFailure = collectBatchRuntimeFailures(batch) { it.onDelivered() }
+            if (!disposed && !editor.isDisposed) {
+                val toInstall = mutableListOf<RecordedRenderResult>()
+                presentationBatch.run(NativeArtifactOwner.RAW_HTML) {
+                    val recordFailure = collectBatchRuntimeFailures(batch) { item ->
+                        recordCompletedRenderResult(item, toInstall)
+                    }
+                    batchFailure = mergeBatchRuntimeFailure(batchFailure, recordFailure)
+                    val installFailure = collectBatchRuntimeFailures(toInstall) { recorded ->
+                        installCompletedRenderResult(recorded)
+                    }
+                    batchFailure = mergeBatchRuntimeFailure(batchFailure, installFailure)
                 }
             }
+            batchFailure?.let { throw it }
         } finally {
             if (!disposed && !editor.isDisposed) {
                 pumpRenderQueue()
@@ -356,37 +363,26 @@ internal class NativeRawHtmlPresentationController(
 
     private fun recordCompletedRenderResult(
         item: CompletedRenderResult,
-    ): Triple<ProjectionKey, PendingRequest, BufferedImage>? {
-        val expected = pending.remove(item.requestId) ?: return null
+        toInstall: MutableList<RecordedRenderResult>,
+    ) {
+        val expected = pending.remove(item.requestId) ?: return
         if (isStaleRenderResult(expected)) {
             staleResultsRejected += 1
-            return null
+            return
         }
-        return when (val result = item.result) {
-            is NativeRawHtmlRenderResult.Blocked -> {
-                blockedPreviews += 1
-                null
-            }
-
-            is NativeRawHtmlRenderResult.Failure -> {
-                rendererFailures += 1
-                null
-            }
-
-            is NativeRawHtmlRenderResult.Success -> handleRenderedImage(expected, result.image)
+        when (val result = item.result) {
+            is NativeRawHtmlRenderResult.Blocked -> blockedPreviews += 1
+            is NativeRawHtmlRenderResult.Failure -> rendererFailures += 1
+            is NativeRawHtmlRenderResult.Success -> handleRenderedImage(expected, result.image, toInstall)
         }
     }
 
-    private fun installCompletedRenderResult(
-        key: ProjectionKey,
-        expected: PendingRequest,
-        image: BufferedImage,
-    ) {
-        if (artifacts[key] !== image) return
-        if (!isActive(expected.projection)) {
-            installIfCurrent(expected.identity, expected.projection, image)
+    private fun installCompletedRenderResult(recorded: RecordedRenderResult) {
+        if (artifacts[recorded.key] !== recorded.image) return
+        if (!isActive(recorded.expected.projection)) {
+            installIfCurrent(recorded.expected.identity, recorded.expected.projection, recorded.image)
         } else {
-            activityTracker.markRevealed(key)
+            activityTracker.markRevealed(recorded.key)
         }
     }
 
@@ -405,35 +401,37 @@ internal class NativeRawHtmlPresentationController(
     private fun handleRenderedImage(
         expected: PendingRequest,
         image: BufferedImage,
-    ): Triple<ProjectionKey, PendingRequest, BufferedImage>? {
+        toInstall: MutableList<RecordedRenderResult>,
+    ) {
         if (!isValidArtifactBounds(image)) {
             rendererFailures += 1
-            return null
+            return
         }
         val key = ProjectionKey.of(expected.projection)
         artifacts[key] = image
         val currentViewport = artifactBudget.viewportWindow(editor)
-        artifactBudget.record(
-            owner = NativeArtifactOwner.RAW_HTML,
-            key = key,
-            image = image,
-            sourceRange = expected.projection.sourceRange,
-            currentViewport = currentViewport,
-        ) { evictedAtWindow, evictedPixels, evictedBytes ->
-            evictDecodedArtifact(
-                key,
-                expected.generation,
-                expected.identity,
-                expected.projection,
-                evictedAtWindow,
-                evictedPixels,
-                evictedBytes,
-            )
-        }
-        return if (artifacts[key] === image) {
-            Triple(key, expected, image)
-        } else {
-            null
+        try {
+            artifactBudget.record(
+                owner = NativeArtifactOwner.RAW_HTML,
+                key = key,
+                image = image,
+                sourceRange = expected.projection.sourceRange,
+                currentViewport = currentViewport,
+            ) { evictedAtWindow, evictedPixels, evictedBytes ->
+                evictDecodedArtifact(
+                    key,
+                    expected.generation,
+                    expected.identity,
+                    expected.projection,
+                    evictedAtWindow,
+                    evictedPixels,
+                    evictedBytes,
+                )
+            }
+        } finally {
+            if (artifacts[key] === image) {
+                toInstall += RecordedRenderResult(key, expected, image)
+            }
         }
     }
 
@@ -494,16 +492,7 @@ internal class NativeRawHtmlPresentationController(
         presentationBatch.afterFolding(
             onAbort = { presentationBatch.removeFolds(listOf(installedFold)) },
         ) {
-            if (
-                disposed ||
-                !runCatching(richPresentationEnabled).getOrDefault(false) ||
-                !isCurrent(identity) ||
-                isActive(projection) ||
-                owned[key] != null ||
-                artifacts[key] !== image ||
-                !installedFold.isValid ||
-                installedFold.isExpanded
-            ) {
+            if (!canInstallRawHtmlInlay(key, identity, projection, image, installedFold)) {
                 presentationBatch.removeFolds(listOf(installedFold))
                 return@afterFolding
             }
@@ -533,6 +522,19 @@ internal class NativeRawHtmlPresentationController(
         }
     }
 
+    private fun canInstallRawHtmlInlay(
+        key: ProjectionKey,
+        identity: ProjectionSourceIdentity,
+        projection: NativeRawHtmlProjection,
+        image: BufferedImage,
+        installedFold: FoldRegion,
+    ): Boolean {
+        if (disposed || !installedFold.isValid || installedFold.isExpanded) return false
+        if (owned[key] != null || artifacts[key] !== image) return false
+        if (!runCatching(richPresentationEnabled).getOrDefault(false)) return false
+        return isCurrent(identity) && !isActive(projection)
+    }
+
     private fun reconcileActivity() {
         if (disposed || editor.isDisposed) return
         ApplicationManager.getApplication().assertIsDispatchThread()
@@ -548,6 +550,7 @@ internal class NativeRawHtmlPresentationController(
             caretActivity = caretActivity,
             richEnabled = richEnabled,
             hasOwned = owned.isNotEmpty(),
+            batchOwner = NativeArtifactOwner.RAW_HTML,
             onDisableRich = ::clearOwnedPresentation,
             onFullEnable = { activeKeys ->
                 currentProjections.forEach { projection ->
@@ -604,7 +607,7 @@ internal class NativeRawHtmlPresentationController(
         identity.matchesDocument(editor.document)
 
     private fun clearOwnedPresentation() {
-        presentationBatch.run {
+        presentationBatch.run(NativeArtifactOwner.RAW_HTML) {
             completeNativePresentationCleanup(owned.keys.toList(), ::removeOwned)
         }
     }
@@ -639,6 +642,7 @@ internal class NativeRawHtmlPresentationController(
         viewportAdmissionGeneration += 1
         admissionQueue.clear()
         completedRenderResults.clear()
+        artifactBudget.unregisterViewportAdmissionListener(NativeArtifactOwner.RAW_HTML)
         artifactBudget.releaseOwner(NativeArtifactOwner.RAW_HTML)
         artifacts.clear()
         currentProjections = emptyList()
@@ -662,6 +666,12 @@ internal class NativeRawHtmlPresentationController(
         val requestId: Long,
         val result: NativeRawHtmlRenderResult,
         val onDelivered: () -> Unit,
+    )
+
+    private data class RecordedRenderResult(
+        val key: ProjectionKey,
+        val expected: PendingRequest,
+        val image: BufferedImage,
     )
 
     private data class QueuedRawHtmlRender(

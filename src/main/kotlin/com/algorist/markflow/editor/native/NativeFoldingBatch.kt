@@ -25,21 +25,29 @@ private data class PostFoldingStep(
  * and inlay additions in one `inlayModel.execute(true)`. Phase 3 executes queued rollbacks or
  * reentrant folding actions in one trailing folding batch.
  */
-internal class NativePresentationBatch(private val editor: Editor) {
+internal class NativePresentationBatch(
+    private val editor: Editor,
+    private val onBatchEnd: ((Set<Any>) -> Unit)? = null,
+) {
     private var active = false
     private var inInlayFlush = false
     internal val isActive: Boolean
         get() = active
+    private val batchOwners = LinkedHashSet<Any>()
     private val inlaysToDispose = mutableListOf<Inlay<*>>()
     private val postFoldingSteps = mutableListOf<PostFoldingStep>()
     private val postInlayFoldingActions = mutableListOf<() -> Unit>()
     private val failedInlayDisposals = LinkedHashSet<Inlay<*>>()
 
-    fun run(block: () -> Unit) {
+    fun run(owner: Any? = null, block: () -> Unit) {
         if (editor.isDisposed) {
+            batchOwners.clear()
             failedInlayDisposals.clear()
             block()
             return
+        }
+        if (owner != null) {
+            batchOwners += owner
         }
         if (inInlayFlush) {
             postInlayFoldingActions += block
@@ -51,6 +59,7 @@ internal class NativePresentationBatch(private val editor: Editor) {
         }
         active = true
         var bodyCompleted = false
+        var completedOwners: Set<Any> = emptySet()
         try {
             completeNativePresentationDisposal(
                 {
@@ -64,12 +73,17 @@ internal class NativePresentationBatch(private val editor: Editor) {
                 },
             )
         } finally {
+            completedOwners = if (batchOwners.isEmpty()) emptySet() else batchOwners.toSet()
+            batchOwners.clear()
             active = false
             inInlayFlush = false
             inlaysToDispose.clear()
             postFoldingSteps.clear()
             postInlayFoldingActions.clear()
             if (editor.isDisposed) failedInlayDisposals.clear()
+            if (bodyCompleted && !editor.isDisposed) {
+                onBatchEnd?.invoke(completedOwners)
+            }
         }
     }
 

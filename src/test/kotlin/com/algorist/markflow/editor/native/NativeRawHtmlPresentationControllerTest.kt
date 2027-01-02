@@ -3,6 +3,7 @@ package com.algorist.markflow.editor.native
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.util.Disposer
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
+import com.intellij.util.ui.UIUtil
 import java.awt.image.BufferedImage
 import java.nio.file.Files
 import java.nio.file.Path
@@ -102,6 +103,7 @@ class NativeRawHtmlPresentationControllerTest : BasePlatformTestCase() {
         assertEquals(1, renderer.callbacks.size)
         enabled = false
         renderer.callbacks.single()(NativeRawHtmlRenderResult.Success(onePixel()))
+        UIUtil.dispatchAllInvocationEvents()
         val withheld = controller.evidenceSnapshot()
         assertEquals(0, withheld.decodedArtifacts)
         assertEquals(0, withheld.ownedInlays)
@@ -111,6 +113,7 @@ class NativeRawHtmlPresentationControllerTest : BasePlatformTestCase() {
         enabled = true
         controller.applyPlan(current)
         renderer.callbacks.last()(NativeRawHtmlRenderResult.Success(onePixel()))
+        UIUtil.dispatchAllInvocationEvents()
         assertEquals(1, controller.evidenceSnapshot().ownedInlays)
         assertEquals(source, myFixture.editor.document.text)
         assertEquals(stamp, myFixture.editor.document.modificationStamp)
@@ -165,6 +168,7 @@ class NativeRawHtmlPresentationControllerTest : BasePlatformTestCase() {
         assertEquals(0, controller.evidenceSnapshot().ownedFolds)
 
         renderer.callbacks.single().invoke(NativeRawHtmlRenderResult.Success(onePixel()))
+        UIUtil.dispatchAllInvocationEvents()
         assertEquals(0, controller.evidenceSnapshot().ownedInlays)
         assertEquals(0, controller.evidenceSnapshot().ownedFolds)
         assertEquals(editedSource, myFixture.editor.document.text)

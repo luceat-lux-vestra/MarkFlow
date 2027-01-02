@@ -124,13 +124,37 @@ internal class NativePresentationArtifactBudget(
     private var totalEvictions = 0L
     private var sharedBatchEditor: Editor? = null
     private var sharedBatch: NativePresentationBatch? = null
+    private val viewportAdmissionListeners = LinkedHashMap<NativeArtifactOwner, () -> Unit>()
 
     fun batchFor(editor: Editor): NativePresentationBatch {
         val current = sharedBatch
         if (current != null && sharedBatchEditor === editor) return current
-        return NativePresentationBatch(editor).also {
+        return NativePresentationBatch(editor) { completedOwners ->
+            notifyViewportAdmissionListeners(completedOwners)
+        }.also {
             sharedBatchEditor = editor
             sharedBatch = it
+        }
+    }
+
+    fun registerViewportAdmissionListener(owner: NativeArtifactOwner, listener: () -> Unit) {
+        viewportAdmissionListeners[owner] = listener
+    }
+
+    fun unregisterViewportAdmissionListener(owner: NativeArtifactOwner) {
+        viewportAdmissionListeners.remove(owner)
+    }
+
+    private fun notifyViewportAdmissionListeners(completedOwners: Set<Any>) {
+        if (viewportAdmissionListeners.isEmpty()) return
+        val targets = mutableListOf<() -> Unit>()
+        for ((owner, listener) in viewportAdmissionListeners) {
+            if (owner !in completedOwners) {
+                targets += listener
+            }
+        }
+        if (targets.isNotEmpty()) {
+            completeNativePresentationCleanup(targets) { it() }
         }
     }
 
@@ -444,13 +468,10 @@ internal class NativeEdtDeliveryQueue<T : Any>(
         scheduleFlush()
     }
 
-    fun clear(): List<T> {
-        val drained = mutableListOf<T>()
-        while (true) {
-            val next = pending.poll() ?: break
-            drained += next
+    fun clear() {
+        while (pending.poll() != null) {
+            // Drain queued items without retaining stale callbacks.
         }
-        return drained
     }
 
     private fun scheduleFlush() {
@@ -481,4 +502,33 @@ internal class NativeEdtDeliveryQueue<T : Any>(
             }
         }
     }
+}
+
+internal fun mergeBatchRuntimeFailure(
+    current: RuntimeException?,
+    next: RuntimeException?,
+): RuntimeException? {
+    if (next == null) return current
+    if (current == null) return next
+    if (current !== next) current.addSuppressed(next)
+    return current
+}
+
+internal fun <T> collectBatchRuntimeFailures(
+    items: Iterable<T>,
+    action: (T) -> Unit,
+): RuntimeException? {
+    var failure: RuntimeException? = null
+    for (item in items) {
+        try {
+            action(item)
+        } catch (next: RuntimeException) {
+            if (next.isNativePresentationControlFlow()) {
+                failure?.let(next::addSuppressed)
+                throw next
+            }
+            failure = mergeBatchRuntimeFailure(failure, next)
+        }
+    }
+    return failure
 }
