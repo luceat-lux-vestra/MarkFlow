@@ -81,6 +81,7 @@ internal object NativeMarkFlowProductionLifecycle {
                 planner = planner,
                 recoverOwnedSiblingsAfterFailure = ::recoverOwnedSiblingsAfterFailure,
                 constructionCleanupState = constructionCleanup,
+                asyncInitialAttach = true,
             )
             editor.putUserData(controllerKey, controller)
             true
