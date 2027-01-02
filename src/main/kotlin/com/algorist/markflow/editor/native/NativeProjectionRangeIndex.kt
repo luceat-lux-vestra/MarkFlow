@@ -349,10 +349,21 @@ internal class NativeRangeActivityTracker<K : Any, M : Any>(
         ) : Delta<K, M>
     }
 
+    private class PendingDelta<K : Any, M : Any>(
+        val delta: Delta<K, M>,
+        private val nextRichEnabled: Boolean,
+        private val nextActiveKeys: LinkedHashSet<K>,
+        private val commitFn: (Boolean, LinkedHashSet<K>) -> Unit,
+    ) {
+        fun commit() = commitFn(nextRichEnabled, nextActiveKeys)
+    }
+
     private var index: SortedRangeIndex<M> = SortedRangeIndex.empty()
     private val modelsByKey = LinkedHashMap<K, M>()
     private var activeKeys = LinkedHashSet<K>()
     private var lastRichEnabled = false
+
+    fun modelFor(key: K): M? = modelsByKey[key]
 
     fun reset(
         models: List<M>,
@@ -391,17 +402,57 @@ internal class NativeRangeActivityTracker<K : Any, M : Any>(
         richEnabled: Boolean,
         hasOwned: Boolean = false,
     ): Delta<K, M>? {
+        val pending = planDelta(caretActivity, richEnabled, hasOwned) ?: return null
+        pending.commit()
+        return pending.delta
+    }
+
+    /**
+     * Runs the minimal delta inside [batch] and commits the updated active-key baseline ONLY after
+     * [batch.run] returns normally, so a thrown mutation failure retries cleanly on the next pass.
+     */
+    fun reconcile(
+        batch: NativePresentationBatch,
+        caretActivity: CaretActivitySnapshot,
+        richEnabled: Boolean,
+        hasOwned: Boolean = false,
+        onDisableRich: () -> Unit,
+        onFullEnable: (Set<K>) -> Unit,
+        onIncremental: (List<K>, List<M>) -> Unit,
+    ): Boolean {
+        val pending = planDelta(caretActivity, richEnabled, hasOwned) ?: return false
+        batch.run {
+            when (val delta = pending.delta) {
+                Delta.DisableRich -> onDisableRich()
+                is Delta.FullEnable -> onFullEnable(delta.activeKeys)
+                is Delta.Incremental -> onIncremental(delta.toActivate, delta.toDeactivate)
+            }
+        }
+        pending.commit()
+        return true
+    }
+
+    private fun planDelta(
+        caretActivity: CaretActivitySnapshot,
+        richEnabled: Boolean,
+        hasOwned: Boolean,
+    ): PendingDelta<K, M>? {
+        val commitFn: (Boolean, LinkedHashSet<K>) -> Unit = { rich, keys ->
+            lastRichEnabled = rich
+            activeKeys = keys
+        }
         if (!richEnabled) {
             val wasRich = lastRichEnabled
-            lastRichEnabled = false
-            activeKeys.clear()
-            return if (wasRich || hasOwned) Delta.DisableRich else null
+            if (!wasRich && !hasOwned) {
+                lastRichEnabled = false
+                activeKeys.clear()
+                return null
+            }
+            return PendingDelta(Delta.DisableRich, false, LinkedHashSet(), commitFn)
         }
         val nextActive = caretActivity.queryActive(index, inclusiveEnd).mapTo(LinkedHashSet(), keyOf)
         if (!lastRichEnabled) {
-            lastRichEnabled = true
-            activeKeys = nextActive
-            return Delta.FullEnable(nextActive)
+            return PendingDelta(Delta.FullEnable(nextActive), true, nextActive, commitFn)
         }
         val toActivate = mutableListOf<K>()
         for (key in nextActive) {
@@ -411,9 +462,8 @@ internal class NativeRangeActivityTracker<K : Any, M : Any>(
         for (key in activeKeys) {
             if (key !in nextActive) modelsByKey[key]?.let(toDeactivate::add)
         }
-        activeKeys = nextActive
         if (toActivate.isEmpty() && toDeactivate.isEmpty()) return null
-        return Delta.Incremental(toActivate, toDeactivate)
+        return PendingDelta(Delta.Incremental(toActivate, toDeactivate), true, nextActive, commitFn)
     }
 }
 
@@ -458,38 +508,27 @@ internal class ContainedRangeFilter(ranges: List<ProjectionRange>) {
     }
 }
 
+private inline fun binarySearchFirst(size: Int, predicate: (Int) -> Boolean): Int {
+    var lo = 0
+    var hi = size
+    while (lo < hi) {
+        val mid = (lo + hi) ushr 1
+        if (predicate(mid)) hi = mid else lo = mid + 1
+    }
+    return lo
+}
+
 private fun nextPowerOfTwo(n: Int): Int {
     var p = 1
     while (p < n) p = p shl 1
     return p
 }
 
-private fun lowerBound(array: IntArray, target: Int): Int {
-    var lo = 0
-    var hi = array.size
-    while (lo < hi) {
-        val mid = (lo + hi) ushr 1
-        if (array[mid] < target) lo = mid + 1 else hi = mid
-    }
-    return lo
-}
+private fun lowerBound(array: IntArray, target: Int): Int =
+    binarySearchFirst(array.size) { array[it] >= target }
 
-private fun upperBound(array: IntArray, target: Int): Int {
-    var lo = 0
-    var hi = array.size
-    while (lo < hi) {
-        val mid = (lo + hi) ushr 1
-        if (array[mid] <= target) lo = mid + 1 else hi = mid
-    }
-    return lo
-}
+private fun upperBound(array: IntArray, target: Int): Int =
+    binarySearchFirst(array.size) { array[it] > target }
 
-private fun lastLessOrEqual(array: IntArray, target: Int): Int {
-    var lo = 0
-    var hi = array.size
-    while (lo < hi) {
-        val mid = (lo + hi) ushr 1
-        if (array[mid] <= target) lo = mid + 1 else hi = mid
-    }
-    return lo - 1
-}
+private fun lastLessOrEqual(array: IntArray, target: Int): Int =
+    upperBound(array, target) - 1

@@ -1,5 +1,6 @@
 package com.algorist.markflow.editor.native
 
+import com.algorist.markflow.renderer.DerivedRendererPresentationArtifact
 import com.algorist.markflow.renderer.DerivedRendererRuntime
 import com.algorist.markflow.renderer.DerivedRendererRuntimeRequest
 import com.algorist.markflow.renderer.DerivedRendererRuntimeResult
@@ -11,9 +12,16 @@ import com.intellij.openapi.editor.ex.FoldingModelEx
 import com.intellij.openapi.editor.ex.MarkupModelEx
 import com.intellij.openapi.editor.ex.RangeHighlighterEx
 import com.intellij.openapi.editor.impl.event.MarkupModelListener
+import com.intellij.openapi.editor.markup.HighlighterLayer
 import com.intellij.openapi.util.Disposer
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
+import com.intellij.util.ui.UIUtil
 import com.intellij.util.ui.accessibility.ScreenReader
+import java.awt.Font
+import java.awt.image.BufferedImage
+import java.io.ByteArrayOutputStream
+import java.util.Base64
+import javax.imageio.ImageIO
 
 class NativeActivityPerformanceTest : BasePlatformTestCase() {
 
@@ -23,6 +31,7 @@ class NativeActivityPerformanceTest : BasePlatformTestCase() {
         val doc = myFixture.editor.document
 
         val captured = ProjectionSnapshot.capture(doc, configGeneration = 7L).identity
+        assertSame("Document.immutableCharSequence must stay reference-stable while unchanged", doc.immutableCharSequence, doc.immutableCharSequence)
         assertTrue("matching document & config must hit O(1) fast path", captured.matchesDocument(doc, 7L))
         assertFalse("config generation mismatch must fail closed", captured.matchesDocument(doc, 8L))
 
@@ -315,11 +324,144 @@ class NativeActivityPerformanceTest : BasePlatformTestCase() {
         // Now move caret back to plain anchor: tracker must emit deactivation to restore the block.
         editor.caretModel.moveToOffset(anchorOffset)
         val restoreDelta = tracker.computeDelta(CaretActivitySnapshot.capture(editor), richEnabled = true)
-        assertTrue(restoreDelta is NativeRangeActivityTracker.Delta.Incremental)
-        val inc = restoreDelta as NativeRangeActivityTracker.Delta.Incremental
+        val inc = checkNotNull(restoreDelta as? NativeRangeActivityTracker.Delta.Incremental) {
+            "Expected Incremental delta, got $restoreDelta"
+        }
         assertTrue(inc.toActivate.isEmpty())
         assertEquals(listOf(quoteRange), inc.toDeactivate)
         assertEquals(ProjectionPlanStatus.READY, plan.status)
+    }
+
+    fun testCarriedDerivedArtifactReconcilesWhenCaretActivityChangesAcrossEdit() {
+        val source = "$$\nx + y\n$$\n\nTail anchor.\n"
+        myFixture.configureByText("activity-carried-derived.md", source)
+        val editor = myFixture.editor
+        val doc = editor.document
+        val anchor = source.indexOf("Tail anchor") + 2
+        editor.caretModel.moveToOffset(anchor)
+
+        val controller = NativeDerivedPresentationController(
+            editor = editor,
+            runtime = ImmediatePngRuntime(),
+            settingsProvider = { stubActivitySettings() },
+            richPresentationEnabled = { true },
+            executeArtifactDecode = { it() },
+        )
+        try {
+            val plan1 = NativeMarkdownProjectionPlanner.plan(ProjectionSnapshot.capture(doc, 1L))
+            controller.applyPlan(plan1)
+            UIUtil.dispatchAllInvocationEvents()
+            assertEquals(1, controller.evidenceSnapshot().ownedInlays)
+
+            // Reveal the formula first.
+            editor.caretModel.moveToOffset(4)
+            controller.refreshActivity(plan1)
+            assertEquals(0, controller.evidenceSnapshot().ownedInlays)
+            assertEquals(1, controller.evidenceSnapshot().decodedArtifacts)
+
+            // Edit elsewhere AND move caret back outside in one step before applying the new plan.
+            WriteCommandAction.runWriteCommandAction(project) {
+                doc.insertString(doc.textLength, "Extra line.\n")
+            }
+            editor.caretModel.moveToOffset(doc.text.indexOf("Tail anchor") + 2)
+            val plan2 = NativeMarkdownProjectionPlanner.plan(ProjectionSnapshot.capture(doc, 1L))
+            controller.applyPlan(plan2)
+            assertEquals(1, controller.evidenceSnapshot().lastPlanCarriedArtifacts)
+            assertEquals(
+                "carried artifact must be reinstalled immediately when caret moved outside across edit",
+                1,
+                controller.evidenceSnapshot().ownedInlays,
+            )
+        } finally {
+            Disposer.dispose(controller)
+        }
+    }
+
+    fun testTouchingComposedFontSpansReconcileWithoutLosingNeighborStyle() {
+        val source = "***first*** ***second***\n\nTail anchor.\n"
+        myFixture.configureByText("activity-touching-composed.md", source)
+        val editor = myFixture.editor
+        val doc = editor.document
+        val anchor = source.indexOf("Tail anchor") + 2
+        editor.caretModel.moveToOffset(anchor)
+
+        val controller = NativeOrdinaryPresentationController(editor)
+        fun composedCount(): Int =
+            editor.markupModel.allHighlighters.count {
+                it.isValid &&
+                    it.layer == HighlighterLayer.ADDITIONAL_SYNTAX + 2 &&
+                    it.getTextAttributes(editor.colorsScheme)?.fontType == (Font.BOLD or Font.ITALIC)
+            }
+        try {
+            val plan = NativeMarkdownProjectionPlanner.plan(ProjectionSnapshot.capture(doc, 1L))
+            controller.applyPlan(plan, richPresentationEnabled = true)
+            assertEquals(2, composedCount())
+
+            editor.caretModel.moveToOffset(source.indexOf("first") + 2)
+            controller.refreshActivity(plan, richPresentationEnabled = true)
+            assertEquals("activating first span must keep second span's composed overlay", 1, composedCount())
+
+            editor.caretModel.moveToOffset(anchor)
+            controller.refreshActivity(plan, richPresentationEnabled = true)
+            assertEquals("deactivating first span must restore both composed overlays", 2, composedCount())
+        } finally {
+            Disposer.dispose(controller)
+        }
+    }
+
+    fun testDeferredFootnoteRecoversDuringIncrementalCaretMoveAfterForeignFoldRemoval() {
+        val source = "Alpha [^a] and beta [^b].\n\n[^a]: First note.\n\n[^b]: Second note.\n\nTail.\n"
+        myFixture.configureByText("activity-deferred-footnote-incremental.md", source)
+        val editor = myFixture.editor
+        val doc = editor.document
+        val tail = source.indexOf("Tail.") + 2
+        editor.caretModel.moveToOffset(tail)
+
+        val plan = NativeMarkdownProjectionPlanner.plan(ProjectionSnapshot.capture(doc, 1L))
+        val refA = plan.projections.first { it.kind == NativeProjectionKind.FOOTNOTE_REFERENCE }.sourceRange
+        val refB = plan.projections.filter { it.kind == NativeProjectionKind.FOOTNOTE_REFERENCE }[1].sourceRange
+
+        var foreignFold = checkNotNull(
+            run {
+                var region: com.intellij.openapi.editor.FoldRegion? = null
+                editor.foldingModel.runBatchFoldingOperationDoNotCollapseCaret {
+                    region = editor.foldingModel.addFoldRegion(refA.startOffset, refA.endOffset, "foreign")
+                    region?.isExpanded = false
+                }
+                region
+            }
+        )
+        val controller = NativeFootnotePresentationController(editor)
+        try {
+            controller.applyPlan(plan, richPresentationEnabled = true)
+            // [^a] blocked, [^b], [^a]:, [^b]: presented = 3
+            assertEquals(3, controller.evidenceSnapshot().fullyPresented)
+
+            // Remove foreign fold blocking [^a], then move caret into [^b] (producing Incremental delta).
+            editor.foldingModel.runBatchFoldingOperationDoNotCollapseCaret {
+                editor.foldingModel.removeFoldRegion(foreignFold)
+            }
+            editor.caretModel.moveToOffset(refB.startOffset + 2)
+            controller.refreshActivity(plan, richPresentationEnabled = true)
+            // [^a] recovered + [^b] revealed + both definitions = 3
+            val markers = editor.inlayModel.getInlineElementsInRange(0, doc.textLength)
+                .mapNotNull { it.renderer as? NativeFootnoteMarkerRenderer }
+            assertTrue(
+                "deferred footnote [^a] must recover during incremental caret move into [^b]",
+                markers.any { it.role == FootnoteRole.REFERENCE && it.sourceRange == refA },
+            )
+            assertFalse(
+                "active footnote [^b] must be revealed",
+                markers.any { it.role == FootnoteRole.REFERENCE && it.sourceRange == refB },
+            )
+        } finally {
+            Disposer.dispose(controller)
+            if (foreignFold.isValid) {
+                editor.foldingModel.runBatchFoldingOperationDoNotCollapseCaret {
+                    editor.foldingModel.removeFoldRegion(foreignFold)
+                }
+            }
+        }
     }
 
     private fun stubActivitySettings() = MarkFlowRuntimeSettings(
@@ -368,6 +510,33 @@ class NativeActivityPerformanceTest : BasePlatformTestCase() {
             added = 0
             removed = 0
         }
+    }
+
+    private class ImmediatePngRuntime : DerivedRendererRuntime {
+        override fun render(
+            request: DerivedRendererRuntimeRequest,
+            callback: (DerivedRendererRuntimeResult) -> Unit,
+        ) {
+            val image = BufferedImage(4, 4, BufferedImage.TYPE_INT_ARGB)
+            val bytes = ByteArrayOutputStream().also { ImageIO.write(image, "png", it) }.toByteArray()
+            callback(
+                DerivedRendererRuntimeResult(
+                    requestId = request.requestId,
+                    kind = request.kind.wireName,
+                    status = "success",
+                    identity = request.identity,
+                    presentationArtifact = DerivedRendererPresentationArtifact(
+                        mediaType = "image/png",
+                        contentBase64 = Base64.getEncoder().encodeToString(bytes),
+                        width = 4,
+                        height = 4,
+                    ),
+                )
+            )
+        }
+
+        override fun cancel(requestId: String) = Unit
+        override fun dispose() = Unit
     }
 
     private class NoOpDerivedRuntime : DerivedRendererRuntime {

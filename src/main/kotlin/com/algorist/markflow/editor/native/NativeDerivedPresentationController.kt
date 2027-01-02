@@ -298,11 +298,12 @@ internal class NativeDerivedPresentationController(
                 activityTracker.clear()
                 return@run
             }
-            activityTracker.reset(currentDerived, caretActivity, richEnabled)
+            val activeKeys = activityTracker.reset(currentDerived, caretActivity, richEnabled)
             if (!richEnabled) {
                 accessibilityFallbacks += currentDerived.size
                 return@run
             }
+            reconcileCarriedActivity(plan, carriedKeys, activeKeys)
             scheduleMissingDerivedRenders(plan, carriedKeys, presentationWidth)
         }
     }
@@ -360,10 +361,7 @@ internal class NativeDerivedPresentationController(
         presentationWidth: Int?,
     ) {
         val projectionsToRender = currentDerived.filter { ProjectionKey.of(it) !in carriedKeys }
-        if (projectionsToRender.isEmpty()) {
-            refreshActivity(plan)
-            return
-        }
+        if (projectionsToRender.isEmpty()) return
         val selectedRuntime = runtimeForRequest() ?: run {
             rendererFailures += projectionsToRender.size
             return
@@ -385,7 +383,35 @@ internal class NativeDerivedPresentationController(
                 presentationWidth = presentationWidth,
             )
         }
-        refreshActivity(plan)
+    }
+
+    private fun reconcileCarriedActivity(
+        plan: NativeProjectionPlan,
+        carriedKeys: Set<ProjectionKey>,
+        activeKeys: Set<ProjectionKey>,
+    ) {
+        if (carriedKeys.isEmpty()) return
+        currentDerived.forEach { projection ->
+            val key = ProjectionKey.of(projection)
+            if (key in carriedKeys) {
+                applyDerivedActivityFor(plan.identity, projection, active = key in activeKeys)
+            }
+        }
+    }
+
+    private fun applyDerivedActivityFor(
+        identity: ProjectionSourceIdentity,
+        projection: NativeDerivedProjection,
+        active: Boolean,
+    ) {
+        val key = ProjectionKey.of(projection)
+        if (active) {
+            revealOwned(key)
+            removeErrorInlay(key)
+        } else {
+            decoded[key]?.let { artifact -> installIfCurrent(identity, projection, artifact) }
+            errorMessages[key]?.let { message -> installErrorIfCurrent(identity, projection, message) }
+        }
     }
 
     internal fun refreshMermaidPresentationWidth(width: Int) {
@@ -476,46 +502,33 @@ internal class NativeDerivedPresentationController(
         ApplicationManager.getApplication().assertIsDispatchThread()
         if (plan.identity != currentPlanIdentity || !matchesCurrentIdentity(plan.identity)) return
         val richEnabled = runCatching(richPresentationEnabled).getOrDefault(false)
-        val delta = activityTracker.computeDelta(
-            caretActivity,
-            richEnabled,
+        activityTracker.reconcile(
+            batch = presentationBatch,
+            caretActivity = caretActivity,
+            richEnabled = richEnabled,
             hasOwned = ownedInlays.isNotEmpty() || errorInlays.isNotEmpty(),
-        ) ?: return
-
-        presentationBatch.run {
-            when (delta) {
-                NativeRangeActivityTracker.Delta.DisableRich -> {
-                    currentDerived.forEach { projection ->
-                        val key = ProjectionKey.of(projection)
-                        revealOwned(key)
-                        removeErrorInlay(key)
-                    }
+            onDisableRich = {
+                currentDerived.forEach { projection ->
+                    val key = ProjectionKey.of(projection)
+                    revealOwned(key)
+                    removeErrorInlay(key)
                 }
-                is NativeRangeActivityTracker.Delta.FullEnable -> {
-                    currentDerived.forEach { projection ->
-                        val key = ProjectionKey.of(projection)
-                        if (key in delta.activeKeys) {
-                            revealOwned(key)
-                            removeErrorInlay(key)
-                        } else {
-                            decoded[key]?.let { artifact -> installIfCurrent(plan.identity, projection, artifact) }
-                            errorMessages[key]?.let { message -> installErrorIfCurrent(plan.identity, projection, message) }
-                        }
-                    }
+            },
+            onFullEnable = { activeKeys ->
+                currentDerived.forEach { projection ->
+                    applyDerivedActivityFor(plan.identity, projection, active = ProjectionKey.of(projection) in activeKeys)
                 }
-                is NativeRangeActivityTracker.Delta.Incremental -> {
-                    delta.toActivate.forEach { key ->
-                        revealOwned(key)
-                        removeErrorInlay(key)
-                    }
-                    delta.toDeactivate.forEach { projection ->
-                        val key = ProjectionKey.of(projection)
-                        decoded[key]?.let { artifact -> installIfCurrent(plan.identity, projection, artifact) }
-                        errorMessages[key]?.let { message -> installErrorIfCurrent(plan.identity, projection, message) }
-                    }
+            },
+            onIncremental = { toActivate, toDeactivate ->
+                toActivate.forEach { key ->
+                    revealOwned(key)
+                    removeErrorInlay(key)
                 }
-            }
-        }
+                toDeactivate.forEach { projection ->
+                    applyDerivedActivityFor(plan.identity, projection, active = false)
+                }
+            },
+        )
     }
 
     /**

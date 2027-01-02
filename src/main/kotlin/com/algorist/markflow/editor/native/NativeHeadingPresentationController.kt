@@ -204,26 +204,23 @@ internal class NativeHeadingPresentationController(
         if (disposed || editor.isDisposed) return
         ApplicationManager.getApplication().assertIsDispatchThread()
         if (plan.identity != currentPlanIdentity || !matchesCurrentIdentity(plan.identity)) return
-        val delta = activityTracker.computeDelta(
-            caretActivity,
-            richPresentationEnabled,
+        activityTracker.reconcile(
+            batch = presentationBatch,
+            caretActivity = caretActivity,
+            richEnabled = richPresentationEnabled,
             hasOwned = owned.isNotEmpty() || customOwned.isNotEmpty(),
-        ) ?: return
-        presentationBatch.run {
-            when (delta) {
-                NativeRangeActivityTracker.Delta.DisableRich -> clearOwned()
-                is NativeRangeActivityTracker.Delta.FullEnable -> {
-                    currentModels.forEach { model ->
-                        val key = HeadingKey.of(model)
-                        if (key in delta.activeKeys) removeOwned(key) else installIfCurrent(plan.identity, model)
-                    }
+            onDisableRich = ::clearOwned,
+            onFullEnable = { activeKeys ->
+                currentModels.forEach { model ->
+                    val key = HeadingKey.of(model)
+                    if (key in activeKeys) removeOwned(key) else installIfCurrent(plan.identity, model)
                 }
-                is NativeRangeActivityTracker.Delta.Incremental -> {
-                    delta.toActivate.forEach(::removeOwned)
-                    delta.toDeactivate.forEach { model -> installIfCurrent(plan.identity, model) }
-                }
-            }
-        }
+            },
+            onIncremental = { toActivate, toDeactivate ->
+                toActivate.forEach(::removeOwned)
+                toDeactivate.forEach { model -> installIfCurrent(plan.identity, model) }
+            },
+        )
     }
 
     fun clearPresentation() {

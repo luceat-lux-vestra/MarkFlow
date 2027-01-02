@@ -229,36 +229,33 @@ internal class NativeHostResourcePresentationController(
         ApplicationManager.getApplication().assertIsDispatchThread()
         if (plan.identity != currentPlanIdentity || !matchesCurrentIdentity(plan.identity)) return
         val richEnabled = runCatching(richPresentationEnabled).getOrDefault(false)
-        val delta = imageActivityTracker.computeDelta(
-            caretActivity,
-            richEnabled,
+        imageActivityTracker.reconcile(
+            batch = presentationBatch,
+            caretActivity = caretActivity,
+            richEnabled = richEnabled,
             hasOwned = ownedImages.isNotEmpty(),
-        ) ?: return
-        presentationBatch.run {
-            when (delta) {
-                NativeRangeActivityTracker.Delta.DisableRich -> clearOwnedImages()
-                is NativeRangeActivityTracker.Delta.FullEnable -> {
-                    currentResources
-                        .asSequence()
-                        .filter { it.kind == NativeHostResourceKind.LOCAL_IMAGE }
-                        .forEach { projection ->
-                            val key = ResourceKey.of(projection)
-                            if (key in delta.activeKeys) {
-                                removeOwnedImage(key)
-                            } else {
-                                decodedImages[key]?.let { artifact -> installIfCurrent(plan.identity, projection, artifact) }
-                            }
-                        }
-                }
-                is NativeRangeActivityTracker.Delta.Incremental -> {
-                    delta.toActivate.forEach(::removeOwnedImage)
-                    delta.toDeactivate.forEach { projection ->
+            onDisableRich = ::clearOwnedImages,
+            onFullEnable = { activeKeys ->
+                currentResources
+                    .asSequence()
+                    .filter { it.kind == NativeHostResourceKind.LOCAL_IMAGE }
+                    .forEach { projection ->
                         val key = ResourceKey.of(projection)
-                        decodedImages[key]?.let { artifact -> installIfCurrent(plan.identity, projection, artifact) }
+                        if (key in activeKeys) {
+                            removeOwnedImage(key)
+                        } else {
+                            decodedImages[key]?.let { artifact -> installIfCurrent(plan.identity, projection, artifact) }
+                        }
                     }
+            },
+            onIncremental = { toActivate, toDeactivate ->
+                toActivate.forEach(::removeOwnedImage)
+                toDeactivate.forEach { projection ->
+                    val key = ResourceKey.of(projection)
+                    decodedImages[key]?.let { artifact -> installIfCurrent(plan.identity, projection, artifact) }
                 }
-            }
-        }
+            },
+        )
     }
 
     fun evidenceSnapshot(): NativeHostResourcePresentationEvidence = NativeHostResourcePresentationEvidence(

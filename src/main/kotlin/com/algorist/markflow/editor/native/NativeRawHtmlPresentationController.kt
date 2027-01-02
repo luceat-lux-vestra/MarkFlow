@@ -314,34 +314,30 @@ internal class NativeRawHtmlPresentationController(
         }
         val richEnabled = runCatching(richPresentationEnabled).getOrDefault(false)
         val caretActivity = CaretActivitySnapshot.capture(editor)
-        val delta = activityTracker.computeDelta(
-            caretActivity,
-            richEnabled,
+        activityTracker.reconcile(
+            batch = presentationBatch,
+            caretActivity = caretActivity,
+            richEnabled = richEnabled,
             hasOwned = owned.isNotEmpty(),
-        ) ?: return
-
-        presentationBatch.run {
-            when (delta) {
-                NativeRangeActivityTracker.Delta.DisableRich -> clearOwnedPresentation()
-                is NativeRangeActivityTracker.Delta.FullEnable -> {
-                    currentProjections.forEach { projection ->
-                        val key = ProjectionKey.of(projection)
-                        if (key in delta.activeKeys) {
-                            removeOwned(key)
-                        } else {
-                            artifacts[key]?.let { image -> installIfCurrent(identity, projection, image) }
-                        }
-                    }
-                }
-                is NativeRangeActivityTracker.Delta.Incremental -> {
-                    delta.toActivate.forEach(::removeOwned)
-                    delta.toDeactivate.forEach { projection ->
-                        val key = ProjectionKey.of(projection)
+            onDisableRich = ::clearOwnedPresentation,
+            onFullEnable = { activeKeys ->
+                currentProjections.forEach { projection ->
+                    val key = ProjectionKey.of(projection)
+                    if (key in activeKeys) {
+                        removeOwned(key)
+                    } else {
                         artifacts[key]?.let { image -> installIfCurrent(identity, projection, image) }
                     }
                 }
-            }
-        }
+            },
+            onIncremental = { toActivate, toDeactivate ->
+                toActivate.forEach(::removeOwned)
+                toDeactivate.forEach { projection ->
+                    val key = ProjectionKey.of(projection)
+                    artifacts[key]?.let { image -> installIfCurrent(identity, projection, image) }
+                }
+            },
+        )
     }
 
     private fun isActive(projection: NativeRawHtmlProjection): Boolean {

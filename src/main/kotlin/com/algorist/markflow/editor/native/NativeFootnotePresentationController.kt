@@ -10,11 +10,14 @@ import com.intellij.openapi.editor.colors.EditorColors
 import com.intellij.openapi.editor.event.EditorMouseEvent
 import com.intellij.openapi.editor.event.EditorMouseEventArea
 import com.intellij.openapi.editor.event.EditorMouseListener
+import com.intellij.openapi.editor.ex.FoldingListener
+import com.intellij.openapi.editor.ex.FoldingModelEx
 import com.intellij.openapi.editor.markup.HighlighterLayer
 import com.intellij.openapi.editor.markup.HighlighterTargetArea
 import com.intellij.openapi.editor.markup.RangeHighlighter
 import com.intellij.openapi.editor.markup.TextAttributes
 import com.intellij.openapi.editor.DefaultLanguageHighlighterColors
+import com.intellij.openapi.util.Disposer
 import java.awt.Font
 import java.awt.Graphics
 import java.awt.Graphics2D
@@ -132,6 +135,10 @@ internal class NativeFootnotePresentationController(
     private val owned = LinkedHashMap<FootnoteKey, OwnedFootnotePresentation>()
     private val deferredInstallKeys = LinkedHashSet<FootnoteKey>()
     private val presentationBatch = NativePresentationBatch(editor)
+    private val foldingListenerLifetime = Disposer.newDisposable("markflow-footnote-folding-listener")
+    private val tracksForeignFoldChanges = editor.foldingModel is FoldingModelEx
+    private var foreignFoldGeneration = 0L
+    private var deferredCheckedFoldGeneration = -1L
     private val activityTracker = NativeRangeActivityTracker<FootnoteKey, NativeFootnotePresentationModel>(
         keyOf = FootnoteKey::of,
         rangeOf = NativeFootnotePresentationModel::sourceRange,
@@ -139,6 +146,14 @@ internal class NativeFootnotePresentationController(
     private var mouseReveals = 0L
     private var accessibilityFallbacks = 0L
     private var disposed = false
+
+    private val foldingListener = object : FoldingListener {
+        override fun onFoldProcessingEnd() {
+            if (!disposed && !presentationBatch.isActive) {
+                foreignFoldGeneration += 1
+            }
+        }
+    }
 
     private val mouseListener = object : EditorMouseListener {
         override fun mouseClicked(event: EditorMouseEvent) {
@@ -149,6 +164,7 @@ internal class NativeFootnotePresentationController(
     init {
         ApplicationManager.getApplication().assertIsDispatchThread()
         editor.addEditorMouseListener(mouseListener)
+        (editor.foldingModel as? FoldingModelEx)?.addListener(foldingListener, foldingListenerLifetime)
     }
 
     fun revokeForSource() {
@@ -187,6 +203,7 @@ internal class NativeFootnotePresentationController(
                     installIfCurrent(plan.identity, model, getForeignFolds)
                 }
             }
+            deferredCheckedFoldGeneration = foreignFoldGeneration
         }
     }
 
@@ -198,51 +215,54 @@ internal class NativeFootnotePresentationController(
         if (disposed || editor.isDisposed) return
         ApplicationManager.getApplication().assertIsDispatchThread()
         if (plan.identity != currentPlanIdentity || !matchesCurrentIdentity(plan.identity)) return
-        val delta = activityTracker.computeDelta(caretActivity, richPresentationEnabled, hasOwned = owned.isNotEmpty())
-        if (delta == null) {
-            if (!richPresentationEnabled || deferredInstallKeys.isEmpty()) return
-            presentationBatch.run {
-                val retryKeys = deferredInstallKeys.toList()
+        val retryDeferred = richPresentationEnabled && shouldRetryDeferredInstalls()
+        var foreignFolds: ForeignFoldIndex? = null
+        val getForeignFolds = { foreignFolds ?: snapshotForeignFolds().also { foreignFolds = it } }
+        val handled = activityTracker.reconcile(
+            batch = presentationBatch,
+            caretActivity = caretActivity,
+            richEnabled = richPresentationEnabled,
+            hasOwned = owned.isNotEmpty(),
+            onDisableRich = {
                 deferredInstallKeys.clear()
-                var foreignFolds: ForeignFoldIndex? = null
-                val getForeignFolds = { foreignFolds ?: snapshotForeignFolds().also { foreignFolds = it } }
-                val modelsByKey = currentModels.associateBy(FootnoteKey::of)
-                retryKeys.forEach { key ->
-                    val model = modelsByKey[key] ?: return@forEach
-                    if (!isActive(model)) installIfCurrent(plan.identity, model, getForeignFolds)
+                clearOwned()
+            },
+            onFullEnable = { activeKeys ->
+                deferredInstallKeys.clear()
+                currentModels.forEach { model ->
+                    val key = FootnoteKey.of(model)
+                    if (key in activeKeys) removeOwned(key) else installIfCurrent(plan.identity, model, getForeignFolds)
                 }
-            }
-            return
+                deferredCheckedFoldGeneration = foreignFoldGeneration
+            },
+            onIncremental = { toActivate, toDeactivate ->
+                toActivate.forEach { key ->
+                    deferredInstallKeys.remove(key)
+                    removeOwned(key)
+                }
+                toDeactivate.forEach { model -> installIfCurrent(plan.identity, model, getForeignFolds) }
+                if (retryDeferred) retryDeferredInstallsInBatch(plan.identity, getForeignFolds)
+            },
+        )
+        if (!handled && retryDeferred) {
+            presentationBatch.run { retryDeferredInstallsInBatch(plan.identity, getForeignFolds) }
         }
-        presentationBatch.run {
-            when (delta) {
-                NativeRangeActivityTracker.Delta.DisableRich -> {
-                    deferredInstallKeys.clear()
-                    clearOwned()
-                }
-                is NativeRangeActivityTracker.Delta.FullEnable -> {
-                    deferredInstallKeys.clear()
-                    var foreignFolds: ForeignFoldIndex? = null
-                    val getForeignFolds = { foreignFolds ?: snapshotForeignFolds().also { foreignFolds = it } }
-                    currentModels.forEach { model ->
-                        val key = FootnoteKey.of(model)
-                        if (key in delta.activeKeys) removeOwned(key) else installIfCurrent(plan.identity, model, getForeignFolds)
-                    }
-                }
-                is NativeRangeActivityTracker.Delta.Incremental -> {
-                    delta.toActivate.forEach { key ->
-                        deferredInstallKeys.remove(key)
-                        removeOwned(key)
-                    }
-                    if (delta.toDeactivate.isNotEmpty()) {
-                        var foreignFolds: ForeignFoldIndex? = null
-                        val getForeignFolds = { foreignFolds ?: snapshotForeignFolds().also { foreignFolds = it } }
-                        delta.toDeactivate.forEach { model ->
-                            installIfCurrent(plan.identity, model, getForeignFolds)
-                        }
-                    }
-                }
-            }
+    }
+
+    private fun shouldRetryDeferredInstalls(): Boolean =
+        deferredInstallKeys.isNotEmpty() &&
+            (!tracksForeignFoldChanges || foreignFoldGeneration != deferredCheckedFoldGeneration)
+
+    private fun retryDeferredInstallsInBatch(
+        identity: ProjectionSourceIdentity,
+        getForeignFolds: () -> ForeignFoldIndex,
+    ) {
+        deferredCheckedFoldGeneration = foreignFoldGeneration
+        val retryKeys = deferredInstallKeys.toList()
+        deferredInstallKeys.clear()
+        retryKeys.forEach { key ->
+            val model = activityTracker.modelFor(key) ?: return@forEach
+            if (!isActive(model)) installIfCurrent(identity, model, getForeignFolds)
         }
     }
 
@@ -555,11 +575,13 @@ internal class NativeFootnotePresentationController(
             application.invokeAndWait { dispose() }
             return
         }
+        disposed = true
+        Disposer.dispose(foldingListenerLifetime)
         editor.removeEditorMouseListener(mouseListener)
+        deferredInstallKeys.clear()
         clearOwned()
         currentModels = emptyList()
         currentPlanIdentity = null
-        disposed = true
     }
 
     private data class FootnoteKey(

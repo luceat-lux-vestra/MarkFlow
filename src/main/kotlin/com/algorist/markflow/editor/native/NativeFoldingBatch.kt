@@ -28,6 +28,8 @@ private data class PostFoldingStep(
 internal class NativePresentationBatch(private val editor: Editor) {
     private var active = false
     private var inInlayFlush = false
+    internal val isActive: Boolean
+        get() = active
     private val inlaysToDispose = mutableListOf<Inlay<*>>()
     private val postFoldingSteps = mutableListOf<PostFoldingStep>()
     private val postInlayFoldingActions = mutableListOf<() -> Unit>()

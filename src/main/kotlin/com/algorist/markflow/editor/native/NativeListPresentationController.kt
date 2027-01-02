@@ -525,23 +525,23 @@ internal class NativeListPresentationController(
         if (disposed || editor.isDisposed) return
         ApplicationManager.getApplication().assertIsDispatchThread()
         if (plan.identity != currentPlanIdentity || !matchesCurrentIdentity(plan.identity)) return
-        val delta = activityTracker.computeDelta(caretActivity, richPresentationEnabled, hasOwned = owned.isNotEmpty())
-            ?: return
-        presentationBatch.run {
-            when (delta) {
-                NativeRangeActivityTracker.Delta.DisableRich -> clearOwned()
-                is NativeRangeActivityTracker.Delta.FullEnable -> {
-                    currentModels.forEachIndexed { modelIndex, model ->
-                        val key = ListKey.of(model)
-                        if (key in delta.activeKeys) removeOwned(key) else installIfCurrent(plan.identity, model, modelIndex)
-                    }
+        activityTracker.reconcile(
+            batch = presentationBatch,
+            caretActivity = caretActivity,
+            richEnabled = richPresentationEnabled,
+            hasOwned = owned.isNotEmpty(),
+            onDisableRich = ::clearOwned,
+            onFullEnable = { activeKeys ->
+                currentModels.forEachIndexed { modelIndex, model ->
+                    val key = ListKey.of(model)
+                    if (key in activeKeys) removeOwned(key) else installIfCurrent(plan.identity, model, modelIndex)
                 }
-                is NativeRangeActivityTracker.Delta.Incremental -> {
-                    delta.toActivate.forEach(::removeOwned)
-                    delta.toDeactivate.forEach { item -> installIfCurrent(plan.identity, item.model, item.index) }
-                }
-            }
-        }
+            },
+            onIncremental = { toActivate, toDeactivate ->
+                toActivate.forEach(::removeOwned)
+                toDeactivate.forEach { item -> installIfCurrent(plan.identity, item.model, item.index) }
+            },
+        )
     }
 
     fun clearPresentation() {
