@@ -23,6 +23,8 @@ import java.io.ByteArrayOutputStream
 import java.util.Base64
 import javax.imageio.ImageIO
 
+private const val TAIL_ANCHOR = "Tail anchor"
+
 class NativeActivityPerformanceTest : BasePlatformTestCase() {
 
     fun testProjectionSourceIdentityFastPathAndStaleRejection() {
@@ -325,7 +327,7 @@ class NativeActivityPerformanceTest : BasePlatformTestCase() {
         editor.caretModel.moveToOffset(anchorOffset)
         val restoreDelta = tracker.computeDelta(CaretActivitySnapshot.capture(editor), richEnabled = true)
         val inc = checkNotNull(restoreDelta as? NativeRangeActivityTracker.Delta.Incremental) {
-            "Expected Incremental delta, got $restoreDelta"
+            "Expected Incremental delta"
         }
         assertTrue(inc.toActivate.isEmpty())
         assertEquals(listOf(quoteRange), inc.toDeactivate)
@@ -333,11 +335,11 @@ class NativeActivityPerformanceTest : BasePlatformTestCase() {
     }
 
     fun testCarriedDerivedArtifactReconcilesWhenCaretActivityChangesAcrossEdit() {
-        val source = "$$\nx + y\n$$\n\nTail anchor.\n"
+        val source = "$$\nx + y\n$$\n\n$TAIL_ANCHOR.\n"
         myFixture.configureByText("activity-carried-derived.md", source)
         val editor = myFixture.editor
         val doc = editor.document
-        val anchor = source.indexOf("Tail anchor") + 2
+        val anchor = source.indexOf(TAIL_ANCHOR) + 2
         editor.caretModel.moveToOffset(anchor)
 
         val controller = NativeDerivedPresentationController(
@@ -363,7 +365,7 @@ class NativeActivityPerformanceTest : BasePlatformTestCase() {
             WriteCommandAction.runWriteCommandAction(project) {
                 doc.insertString(doc.textLength, "Extra line.\n")
             }
-            editor.caretModel.moveToOffset(doc.text.indexOf("Tail anchor") + 2)
+            editor.caretModel.moveToOffset(doc.text.indexOf(TAIL_ANCHOR) + 2)
             val plan2 = NativeMarkdownProjectionPlanner.plan(ProjectionSnapshot.capture(doc, 1L))
             controller.applyPlan(plan2)
             assertEquals(1, controller.evidenceSnapshot().lastPlanCarriedArtifacts)
@@ -378,11 +380,11 @@ class NativeActivityPerformanceTest : BasePlatformTestCase() {
     }
 
     fun testTouchingComposedFontSpansReconcileWithoutLosingNeighborStyle() {
-        val source = "***first*** ***second***\n\nTail anchor.\n"
+        val source = "***first*** ***second***\n\n$TAIL_ANCHOR.\n"
         myFixture.configureByText("activity-touching-composed.md", source)
         val editor = myFixture.editor
         val doc = editor.document
-        val anchor = source.indexOf("Tail anchor") + 2
+        val anchor = source.indexOf(TAIL_ANCHOR) + 2
         editor.caretModel.moveToOffset(anchor)
 
         val controller = NativeOrdinaryPresentationController(editor)
@@ -404,6 +406,43 @@ class NativeActivityPerformanceTest : BasePlatformTestCase() {
             editor.caretModel.moveToOffset(anchor)
             controller.refreshActivity(plan, richPresentationEnabled = true)
             assertEquals("deactivating first span must restore both composed overlays", 2, composedCount())
+        } finally {
+            Disposer.dispose(controller)
+        }
+    }
+
+    fun testNestedBoldWithManyItalicSpansReconcilesComposedOverlaysCorrectly() {
+        val innerSpans = (0 until 120).joinToString(" ") { "*w$it*" }
+        val source = "**intro $innerSpans end**\n\n$TAIL_ANCHOR.\n"
+        myFixture.configureByText("activity-nested-bold-italics.md", source)
+        val editor = myFixture.editor
+        val doc = editor.document
+        val anchor = source.indexOf(TAIL_ANCHOR) + 2
+        editor.caretModel.moveToOffset(anchor)
+
+        val controller = NativeOrdinaryPresentationController(editor)
+        fun composedCount(): Int =
+            editor.markupModel.allHighlighters.count {
+                it.isValid &&
+                    it.layer == HighlighterLayer.ADDITIONAL_SYNTAX + 2 &&
+                    it.getTextAttributes(editor.colorsScheme)?.fontType == (Font.BOLD or Font.ITALIC)
+            }
+        try {
+            val plan = NativeMarkdownProjectionPlanner.plan(ProjectionSnapshot.capture(doc, 1L))
+            controller.applyPlan(plan, richPresentationEnabled = true)
+            assertEquals(120, composedCount())
+
+            val selectionStart = source.indexOf("*w0*")
+            val selectionEnd = source.indexOf("*w119*") + "*w119*".length
+            editor.caretModel.moveToOffset(selectionStart)
+            editor.selectionModel.setSelection(selectionStart, selectionEnd)
+            controller.refreshActivity(plan, richPresentationEnabled = true)
+            assertEquals("selecting nested italic spans inside bold must clear composed overlays", 0, composedCount())
+
+            editor.selectionModel.removeSelection()
+            editor.caretModel.moveToOffset(anchor)
+            controller.refreshActivity(plan, richPresentationEnabled = true)
+            assertEquals("restoring caret to tail anchor must restore all 120 composed overlays", 120, composedCount())
         } finally {
             Disposer.dispose(controller)
         }

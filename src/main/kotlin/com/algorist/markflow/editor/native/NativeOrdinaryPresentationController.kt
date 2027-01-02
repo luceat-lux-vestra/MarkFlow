@@ -818,14 +818,20 @@ private class NativeSyntaxPresentationOwner(
         changedFontRanges: List<ProjectionRange>,
         fontIndex: SortedRangeIndex<IndexedOrdinaryProjection>,
     ): List<ProjectionRange> {
-        val raw = changedFontRanges.map { seed -> expandSingleFontCluster(seed, fontIndex) }
         val merged = mutableListOf<ProjectionRange>()
-        for (cluster in raw.sortedBy { it.startOffset }) {
+        for (seed in changedFontRanges.sortedBy { it.startOffset }) {
             val prev = merged.lastOrNull()
+            if (prev != null && seed.startOffset <= prev.endOffset && seed.endOffset <= prev.endOffset) {
+                continue
+            }
+            val cluster = expandSingleFontCluster(seed, fontIndex)
             if (prev == null || prev.endOffset < cluster.startOffset) {
                 merged += cluster
-            } else if (prev.endOffset < cluster.endOffset) {
-                merged[merged.lastIndex] = ProjectionRange(prev.startOffset, cluster.endOffset)
+            } else {
+                merged[merged.lastIndex] = ProjectionRange(
+                    minOf(prev.startOffset, cluster.startOffset),
+                    maxOf(prev.endOffset, cluster.endOffset),
+                )
             }
         }
         return merged
@@ -840,11 +846,9 @@ private class NativeSyntaxPresentationOwner(
         var expanded = true
         while (expanded) {
             expanded = false
-            val candidates = LinkedHashSet<IndexedOrdinaryProjection>()
-            fontIndex.intersecting(ProjectionRange(clusterStart, clusterEnd)).forEach(candidates::add)
-            fontIndex.touching(clusterStart).forEach(candidates::add)
-            fontIndex.touching(clusterEnd).forEach(candidates::add)
-            for (item in candidates) {
+            val currentStart = clusterStart
+            val currentEnd = clusterEnd
+            fun absorb(item: IndexedOrdinaryProjection) {
                 val r = item.projection.sourceRange
                 if (r.startOffset < clusterStart) {
                     clusterStart = r.startOffset
@@ -855,6 +859,9 @@ private class NativeSyntaxPresentationOwner(
                     expanded = true
                 }
             }
+            fontIndex.intersecting(ProjectionRange(currentStart, currentEnd)).forEach(::absorb)
+            fontIndex.touching(currentStart).forEach(::absorb)
+            fontIndex.touching(currentEnd).forEach(::absorb)
         }
         return ProjectionRange(clusterStart, clusterEnd)
     }

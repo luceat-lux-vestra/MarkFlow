@@ -227,26 +227,42 @@ internal class NativeFootnotePresentationController(
                 deferredInstallKeys.clear()
                 clearOwned()
             },
-            onFullEnable = { activeKeys ->
-                deferredInstallKeys.clear()
-                currentModels.forEach { model ->
-                    val key = FootnoteKey.of(model)
-                    if (key in activeKeys) removeOwned(key) else installIfCurrent(plan.identity, model, getForeignFolds)
-                }
-                deferredCheckedFoldGeneration = foreignFoldGeneration
-            },
+            onFullEnable = { activeKeys -> handleFullEnable(plan.identity, activeKeys, getForeignFolds) },
             onIncremental = { toActivate, toDeactivate ->
-                toActivate.forEach { key ->
-                    deferredInstallKeys.remove(key)
-                    removeOwned(key)
-                }
-                toDeactivate.forEach { model -> installIfCurrent(plan.identity, model, getForeignFolds) }
-                if (retryDeferred) retryDeferredInstallsInBatch(plan.identity, getForeignFolds)
+                handleIncremental(plan.identity, toActivate, toDeactivate, retryDeferred, getForeignFolds)
             },
         )
         if (!handled && retryDeferred) {
             presentationBatch.run { retryDeferredInstallsInBatch(plan.identity, getForeignFolds) }
         }
+    }
+
+    private fun handleFullEnable(
+        identity: ProjectionSourceIdentity,
+        activeKeys: Set<FootnoteKey>,
+        getForeignFolds: () -> ForeignFoldIndex,
+    ) {
+        deferredInstallKeys.clear()
+        currentModels.forEach { model ->
+            val key = FootnoteKey.of(model)
+            if (key in activeKeys) removeOwned(key) else installIfCurrent(identity, model, getForeignFolds)
+        }
+        deferredCheckedFoldGeneration = foreignFoldGeneration
+    }
+
+    private fun handleIncremental(
+        identity: ProjectionSourceIdentity,
+        toActivate: List<FootnoteKey>,
+        toDeactivate: List<NativeFootnotePresentationModel>,
+        retryDeferred: Boolean,
+        getForeignFolds: () -> ForeignFoldIndex,
+    ) {
+        toActivate.forEach { key ->
+            deferredInstallKeys.remove(key)
+            removeOwned(key)
+        }
+        toDeactivate.forEach { model -> installIfCurrent(identity, model, getForeignFolds) }
+        if (retryDeferred) retryDeferredInstallsInBatch(identity, getForeignFolds)
     }
 
     private fun shouldRetryDeferredInstalls(): Boolean =
