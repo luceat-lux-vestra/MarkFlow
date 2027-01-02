@@ -214,10 +214,9 @@ internal class NativeRawHtmlPresentationController(
         val identity = currentIdentity ?: return
         if (!runCatching(richPresentationEnabled).getOrDefault(false) || !isCurrent(identity)) return
         val viewport = artifactBudget.viewportWindow(editor)
-        admissionQueue.promoteEvictedInViewport(
-            viewport = viewport,
-            canAdmitWithoutEvictingVisible = artifactBudget.hasHeadroomOrOffscreenVictim(viewport),
-        )
+        admissionQueue.promoteEvictedInViewport(viewport) { extraArtifacts, extraPixels, extraBytes ->
+            artifactBudget.canFitWithoutEvictingVisible(extraArtifacts, extraPixels, extraBytes, viewport)
+        }
         currentProjections.forEach { projection ->
             val key = ProjectionKey.of(projection)
             if (key in artifacts && viewport.admits(projection.sourceRange)) {
@@ -280,6 +279,7 @@ internal class NativeRawHtmlPresentationController(
         pending[requestId] = request
         inFlightRenders += 1
         var delivered = false
+        var scheduled = false
         try {
             renderer.render(projection.source) { result ->
                 onEdt {
@@ -290,13 +290,15 @@ internal class NativeRawHtmlPresentationController(
                     onRenderResult(requestId, result)
                 }
             }
-        } catch (failure: Throwable) {
-            if (!delivered) {
-                delivered = true
-                inFlightRenders = max(0, inFlightRenders - 1)
+            scheduled = true
+        } finally {
+            if (!scheduled) {
+                if (!delivered) {
+                    delivered = true
+                    inFlightRenders = max(0, inFlightRenders - 1)
+                }
+                pending.remove(requestId)
             }
-            pending.remove(requestId)
-            throw failure
         }
     }
 
@@ -344,8 +346,16 @@ internal class NativeRawHtmlPresentationController(
             image = image,
             sourceRange = expected.projection.sourceRange,
             currentViewport = currentViewport,
-        ) { evictedAtWindow ->
-            evictDecodedArtifact(key, expected.generation, expected.identity, expected.projection, evictedAtWindow)
+        ) { evictedAtWindow, evictedPixels, evictedBytes ->
+            evictDecodedArtifact(
+                key,
+                expected.generation,
+                expected.identity,
+                expected.projection,
+                evictedAtWindow,
+                evictedPixels,
+                evictedBytes,
+            )
         }
         if (key in artifacts) {
             if (!isActive(expected.projection)) {
@@ -362,6 +372,8 @@ internal class NativeRawHtmlPresentationController(
         identity: ProjectionSourceIdentity,
         projection: NativeRawHtmlProjection,
         evictedAtWindow: NativeViewportWindow,
+        evictedPixels: Long,
+        evictedBytes: Long,
     ) {
         artifacts.remove(key)
         removeOwned(key)
@@ -370,6 +382,8 @@ internal class NativeRawHtmlPresentationController(
                 key,
                 QueuedRawHtmlRender(requestGeneration, identity, projection),
                 evictedAtWindow = evictedAtWindow,
+                evictedPixels = evictedPixels,
+                evictedBytes = evictedBytes,
             )
         }
     }

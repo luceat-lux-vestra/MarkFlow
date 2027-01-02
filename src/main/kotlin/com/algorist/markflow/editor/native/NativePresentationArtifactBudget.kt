@@ -111,7 +111,7 @@ internal class NativePresentationArtifactBudget(
         val pixels: Long,
         val bytes: Long,
         val sourceRange: ProjectionRange,
-        val onEvict: (NativeViewportWindow) -> Unit,
+        val onEvict: (evictedAtWindow: NativeViewportWindow, evictedPixels: Long, evictedBytes: Long) -> Unit,
     )
 
     // Access-ordered so iteration visits least-recently-used entries first.
@@ -123,11 +123,25 @@ internal class NativePresentationArtifactBudget(
     fun viewportWindow(editor: Editor): NativeViewportWindow =
         viewportWindowProvider?.invoke() ?: NativeViewportWindow.fromEditor(editor)
 
-    fun hasHeadroomOrOffscreenVictim(currentViewport: NativeViewportWindow): Boolean {
-        if (entries.size < maxTotalArtifacts && livePixels < maxTotalPixels && liveBytes < maxTotalBytes) {
-            return true
+    fun canFitWithoutEvictingVisible(
+        extraArtifacts: Int,
+        extraPixels: Long,
+        extraBytes: Long,
+        currentViewport: NativeViewportWindow,
+    ): Boolean {
+        var visibleArtifacts = 0
+        var visiblePixels = 0L
+        var visibleBytes = 0L
+        for (entry in entries.values) {
+            if (currentViewport.admits(entry.sourceRange)) {
+                visibleArtifacts += 1
+                visiblePixels += entry.pixels
+                visibleBytes += entry.bytes
+            }
         }
-        return entries.values.any { !currentViewport.admits(it.sourceRange) }
+        return visibleArtifacts + extraArtifacts <= maxTotalArtifacts &&
+            visiblePixels + extraPixels <= maxTotalPixels &&
+            visibleBytes + extraBytes <= maxTotalBytes
     }
 
     fun record(
@@ -136,7 +150,7 @@ internal class NativePresentationArtifactBudget(
         image: BufferedImage,
         sourceRange: ProjectionRange,
         currentViewport: NativeViewportWindow,
-        onEvict: (NativeViewportWindow) -> Unit,
+        onEvict: (evictedAtWindow: NativeViewportWindow, evictedPixels: Long, evictedBytes: Long) -> Unit,
     ) {
         val entryKey = EntryKey(owner, key)
         val pixels = image.width.toLong() * image.height.toLong()
@@ -156,7 +170,7 @@ internal class NativePresentationArtifactBudget(
         livePixels += pixels
         liveBytes += bytes
 
-        val evictionCallbacks = mutableListOf<(NativeViewportWindow) -> Unit>()
+        val evictionCallbacks = mutableListOf<() -> Unit>()
         while (entries.size > 1 && isOverBudget()) {
             val victimKey = selectVictimKey(
                 incomingKey = entryKey,
@@ -167,10 +181,10 @@ internal class NativePresentationArtifactBudget(
             livePixels = max(0L, livePixels - victim.pixels)
             liveBytes = max(0L, liveBytes - victim.bytes)
             totalEvictions += 1L
-            evictionCallbacks += victim.onEvict
+            evictionCallbacks += { victim.onEvict(currentViewport, victim.pixels, victim.bytes) }
         }
         if (evictionCallbacks.isNotEmpty()) {
-            completeNativePresentationCleanup(evictionCallbacks) { callback -> callback(currentViewport) }
+            completeNativePresentationCleanup(evictionCallbacks) { callback -> callback() }
         }
     }
 
@@ -257,7 +271,8 @@ internal class NativeViewportAdmissionQueue<K : Any, T : Any>(
     private data class EvictedEntry<T>(
         val item: T,
         val evictedOffscreen: Boolean,
-        val evictedAtWindow: NativeViewportWindow,
+        val evictedPixels: Long,
+        val evictedBytes: Long,
     )
 
     private val queued = LinkedHashMap<K, T>()
@@ -287,30 +302,48 @@ internal class NativeViewportAdmissionQueue<K : Any, T : Any>(
         evicted.entries.removeIf { (key, entry) -> predicate(key, entry.item) }
     }
 
-    fun recordEvicted(key: K, item: T, evictedAtWindow: NativeViewportWindow) {
+    fun recordEvicted(
+        key: K,
+        item: T,
+        evictedAtWindow: NativeViewportWindow,
+        evictedPixels: Long,
+        evictedBytes: Long,
+    ) {
         if (key !in queued) {
             evicted[key] = EvictedEntry(
                 item = item,
                 evictedOffscreen = !evictedAtWindow.admits(rangeOf(item)),
-                evictedAtWindow = evictedAtWindow,
+                evictedPixels = evictedPixels,
+                evictedBytes = evictedBytes,
             )
         }
     }
 
     fun promoteEvictedInViewport(
         viewport: NativeViewportWindow,
-        canAdmitWithoutEvictingVisible: Boolean,
+        canFitWithoutEvictingVisible: (extraArtifacts: Int, extraPixels: Long, extraBytes: Long) -> Boolean,
     ) {
         if (viewport.unbounded || evicted.isEmpty()) return
+        var promotedArtifacts = 0
+        var promotedPixels = 0L
+        var promotedBytes = 0L
         val iterator = evicted.entries.iterator()
         while (iterator.hasNext()) {
             val (key, entry) = iterator.next()
             if (!viewport.admits(rangeOf(entry.item))) continue
-            val shouldPromote = entry.evictedOffscreen ||
-                (viewport != entry.evictedAtWindow && canAdmitWithoutEvictingVisible)
+            val shouldPromote = entry.evictedOffscreen || canFitWithoutEvictingVisible(
+                promotedArtifacts + 1,
+                promotedPixels + entry.evictedPixels,
+                promotedBytes + entry.evictedBytes,
+            )
             if (shouldPromote) {
                 queued.putIfAbsent(key, entry.item)
                 iterator.remove()
+                if (!entry.evictedOffscreen) {
+                    promotedArtifacts += 1
+                    promotedPixels += entry.evictedPixels
+                    promotedBytes += entry.evictedBytes
+                }
             }
         }
     }

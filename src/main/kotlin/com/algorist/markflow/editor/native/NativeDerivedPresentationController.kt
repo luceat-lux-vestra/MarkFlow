@@ -347,6 +347,9 @@ internal class NativeDerivedPresentationController(
                 return@run
             }
             reconcileCarriedActivity(plan, survivingCarried, activeKeys)
+            // Intentionally pass original carriedKeys: any carried item evicted during
+            // syncCarriedBudgetEntries is already recorded in admissionQueue.evicted and
+            // re-enqueueing it in this same applyPlan pass would thrash under a tight budget.
             scheduleMissingDerivedRenders(plan, carriedKeys, presentationWidth)
         }
     }
@@ -413,7 +416,9 @@ internal class NativeDerivedPresentationController(
                         image = artifact.image,
                         sourceRange = projection.sourceRange,
                         currentViewport = viewport,
-                    ) { evictedAtWindow -> evictDecodedArtifact(key, projection, evictedAtWindow) }
+                    ) { evictedAtWindow, evictedPixels, evictedBytes ->
+                        evictDecodedArtifact(key, projection, evictedAtWindow, evictedPixels, evictedBytes)
+                    }
                 }
             }
         }
@@ -573,16 +578,10 @@ internal class NativeDerivedPresentationController(
             return
         }
         val viewport = artifactBudget.viewportWindow(editor)
-        admissionQueue.promoteEvictedInViewport(
-            viewport = viewport,
-            canAdmitWithoutEvictingVisible = artifactBudget.hasHeadroomOrOffscreenVictim(viewport),
-        )
-        currentDerived.forEach { projection ->
-            val key = ProjectionKey.of(projection)
-            if (key in decoded && viewport.admits(projection.sourceRange)) {
-                artifactBudget.touch(NativeArtifactOwner.DERIVED, key)
-            }
+        admissionQueue.promoteEvictedInViewport(viewport) { extraArtifacts, extraPixels, extraBytes ->
+            artifactBudget.canFitWithoutEvictingVisible(extraArtifacts, extraPixels, extraBytes, viewport)
         }
+        touchVisibleDecoded(viewport)
         pumpRenderQueue()
     }
 
@@ -601,43 +600,54 @@ internal class NativeDerivedPresentationController(
         if (pumpingQueue || disposed || editor.isDisposed) return
         if (!runCatching(richPresentationEnabled).getOrDefault(false)) return
         val viewport = artifactBudget.viewportWindow(editor)
-        if (decoded.isNotEmpty()) {
-            currentDerived.forEach { projection ->
-                val key = ProjectionKey.of(projection)
-                if (key in decoded && viewport.admits(projection.sourceRange)) {
-                    artifactBudget.touch(NativeArtifactOwner.DERIVED, key)
-                }
-            }
-        }
+        touchVisibleDecoded(viewport)
         // Keep JCEF initialization lazy when there is no queued work to dispatch.
         if (!admissionQueue.hasQueued()) return
         val selectedRuntime = runtimeForRequest() ?: return
         val settings = currentSettings ?: runCatching(settingsProvider).getOrNull() ?: return
         currentSettings = settings
-        val anchorOffset = editor.caretModel.primaryCaret.offset
         pumpingQueue = true
         try {
-            while (
-                !disposed &&
-                !editor.isDisposed &&
-                pending.size + activeDecodes < artifactBudget.maxInFlightDerivedRequests
-            ) {
-                val (key, queued) = admissionQueue.pollNextAdmitted(viewport, anchorOffset) ?: break
-                if (!isCurrent(queued.planIdentity) || key in decoded) continue
-                // Reserve the exact derived source range while it is still expanded. This keeps exact
-                // Markdown visible while rendering is pending, but prevents later platform Markdown
-                // folding from claiming the same range before the renderer artifact arrives.
-                reserveFold(queued.projection)
-                request(
-                    selectedRuntime,
-                    queued.planIdentity,
-                    queued.projection,
-                    settings,
-                    presentationWidth = queued.presentationWidth,
-                )
-            }
+            dispatchAdmittedRenders(selectedRuntime, settings, viewport)
         } finally {
             pumpingQueue = false
+        }
+    }
+
+    private fun touchVisibleDecoded(viewport: NativeViewportWindow) {
+        if (decoded.isEmpty()) return
+        currentDerived.forEach { projection ->
+            val key = ProjectionKey.of(projection)
+            if (key in decoded && viewport.admits(projection.sourceRange)) {
+                artifactBudget.touch(NativeArtifactOwner.DERIVED, key)
+            }
+        }
+    }
+
+    private fun dispatchAdmittedRenders(
+        selectedRuntime: DerivedRendererRuntime,
+        settings: MarkFlowRuntimeSettings,
+        viewport: NativeViewportWindow,
+    ) {
+        val anchorOffset = editor.caretModel.primaryCaret.offset
+        while (
+            !disposed &&
+            !editor.isDisposed &&
+            pending.size + activeDecodes < artifactBudget.maxInFlightDerivedRequests
+        ) {
+            val (key, queued) = admissionQueue.pollNextAdmitted(viewport, anchorOffset) ?: break
+            if (!isCurrent(queued.planIdentity) || key in decoded) continue
+            // Reserve the exact derived source range while it is still expanded. This keeps exact
+            // Markdown visible while rendering is pending, but prevents later platform Markdown
+            // folding from claiming the same range before the renderer artifact arrives.
+            reserveFold(queued.projection)
+            request(
+                selectedRuntime,
+                queued.planIdentity,
+                queued.projection,
+                settings,
+                presentationWidth = queued.presentationWidth,
+            )
         }
     }
 
@@ -976,7 +986,9 @@ internal class NativeDerivedPresentationController(
                         image = decodedArtifact.image,
                         sourceRange = expected.projection.sourceRange,
                         currentViewport = currentViewport,
-                    ) { evictedAtWindow -> evictDecodedArtifact(key, expected.projection, evictedAtWindow) }
+                    ) { evictedAtWindow, evictedPixels, evictedBytes ->
+                        evictDecodedArtifact(key, expected.projection, evictedAtWindow, evictedPixels, evictedBytes)
+                    }
                     if (key in decoded) {
                         if (!isActive(expected.projection)) {
                             installIfCurrent(expected.planIdentity, expected.projection, decodedArtifact)
@@ -999,14 +1011,15 @@ internal class NativeDerivedPresentationController(
         if (hold?.capture(expected.projection.kind.name, artifact, decodeTask) == true) {
             heldWitness = hold
         } else {
+            var scheduled = false
             try {
                 executeArtifactDecode(decodeTask)
-            } catch (failure: Throwable) {
-                if (!decodeCounted) {
+                scheduled = true
+            } finally {
+                if (!scheduled && !decodeCounted) {
                     decodeCounted = true
                     activeDecodes = max(0, activeDecodes - 1)
                 }
-                throw failure
             }
         }
     }
@@ -1272,6 +1285,8 @@ internal class NativeDerivedPresentationController(
         key: ProjectionKey,
         projection: NativeDerivedProjection,
         evictedAtWindow: NativeViewportWindow,
+        evictedPixels: Long,
+        evictedBytes: Long,
     ) {
         decoded.remove(key)
         releaseOwned(key)
@@ -1291,6 +1306,8 @@ internal class NativeDerivedPresentationController(
                 presentationWidth = width,
             ),
             evictedAtWindow = evictedAtWindow,
+            evictedPixels = evictedPixels,
+            evictedBytes = evictedBytes,
         )
     }
 

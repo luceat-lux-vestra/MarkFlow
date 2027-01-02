@@ -24,6 +24,8 @@ import javax.imageio.ImageIO
 import kotlin.math.max
 
 private const val TAIL_ANCHOR = "Tail anchor"
+private const val TOP_FORMULA = "$$\ntop + 1\n$$"
+private const val BOTTOM_FORMULA = "$$\nbottom + 2\n$$"
 private const val PNG_MEDIA_TYPE = "image/png"
 private const val SUCCESS_STATUS = "success"
 private const val DOC_PATH = "/tmp/budget-test/doc.md"
@@ -169,8 +171,8 @@ class NativeArtifactBudgetTest : BasePlatformTestCase() {
     }
 
     fun testViewportAdmissionDefersOffscreenAndAdmitsOnScrollAndReAdmitsEvicted() {
-        val topFormula = "$$\ntop + 1\n$$"
-        val bottomFormula = "$$\nbottom + 2\n$$"
+        val topFormula = TOP_FORMULA
+        val bottomFormula = BOTTOM_FORMULA
         val padding = "\n".repeat(10)
         val source = "$topFormula$padding$bottomFormula\n\n$TAIL_ANCHOR.\n"
         myFixture.configureByText("budget-viewport.md", source)
@@ -332,8 +334,8 @@ class NativeArtifactBudgetTest : BasePlatformTestCase() {
     }
 
     fun testLateOffscreenCompletionDoesNotEvictVisiblePreview() {
-        val topFormula = "$$\ntop + 1\n$$"
-        val bottomFormula = "$$\nbottom + 2\n$$"
+        val topFormula = TOP_FORMULA
+        val bottomFormula = BOTTOM_FORMULA
         val source = "$topFormula\n\n$bottomFormula\n\n$TAIL_ANCHOR.\n"
         myFixture.configureByText("budget-late-offscreen.md", source)
         val editor = myFixture.editor
@@ -411,12 +413,12 @@ class NativeArtifactBudgetTest : BasePlatformTestCase() {
         )
         val window = NativeViewportWindow(0, 100, unbounded = false)
         var evictedCount = 0
-        budget.record(NativeArtifactOwner.HOST_RESOURCE, "first", image16, ProjectionRange(0, 5), window) {
+        budget.record(NativeArtifactOwner.HOST_RESOURCE, "first", image16, ProjectionRange(0, 5), window) { _, _, _ ->
             evictedCount += 1
         }
         assertEquals(800L, budget.snapshot().liveBytes)
 
-        budget.record(NativeArtifactOwner.HOST_RESOURCE, "second", image16, ProjectionRange(10, 15), window) {}
+        budget.record(NativeArtifactOwner.HOST_RESOURCE, "second", image16, ProjectionRange(10, 15), window) { _, _, _ -> }
         assertEquals(1, evictedCount)
         assertEquals(1, budget.snapshot().liveArtifacts)
         assertEquals(800L, budget.snapshot().liveBytes)
@@ -527,8 +529,8 @@ class NativeArtifactBudgetTest : BasePlatformTestCase() {
     }
 
     fun testTwoVisibleArtifactsExceedingTightCapDoNotPingPongOnScroll() {
-        val topFormula = "$$\ntop + 1\n$$"
-        val bottomFormula = "$$\nbottom + 2\n$$"
+        val topFormula = TOP_FORMULA
+        val bottomFormula = BOTTOM_FORMULA
         val source = "$topFormula\n\n$bottomFormula\n\n$TAIL_ANCHOR.\n"
         myFixture.configureByText("budget-no-pingpong.md", source)
         val editor = myFixture.editor
@@ -632,6 +634,82 @@ class NativeArtifactBudgetTest : BasePlatformTestCase() {
         } finally {
             Disposer.dispose(controller)
         }
+    }
+
+    fun testEvictedVisibleArtifactExceedingRemainingPixelHeadroomDoesNotReloadOnScroll() {
+        val f1 = "$$\nf1 + 1\n$$"
+        val f2 = "$$\nf2 + 2\n$$"
+        val f3 = "$$\nf3 + 3\n$$"
+        val source = "$f1\n\n$f2\n\n$f3\n\n$TAIL_ANCHOR.\n"
+        myFixture.configureByText("budget-partial-headroom.md", source)
+        val editor = myFixture.editor
+        val f3End = source.indexOf(f3) + f3.length
+        editor.caretModel.moveToOffset(source.indexOf(TAIL_ANCHOR) + 2)
+
+        // Each 10x10 artifact is 100 px / 400 B. 2 fit (200 px) leaving 50 px headroom < 100 px needed for the 3rd.
+        var currentWindow = NativeViewportWindow(0, f3End, unbounded = false)
+        val budget = NativePresentationArtifactBudget(
+            maxTotalArtifacts = 10,
+            maxTotalPixels = 250L,
+            maxTotalBytes = 1000L,
+            viewportWindowProvider = { currentWindow },
+        )
+        val runtime = ImmediatePngRuntime(width = 10, height = 10)
+        val controller = NativeDerivedPresentationController(
+            editor = editor,
+            runtime = runtime,
+            settingsProvider = { stubBudgetSettings() },
+            richPresentationEnabled = { true },
+            executeArtifactDecode = { it() },
+            artifactBudget = budget,
+        )
+        try {
+            val plan = NativeMarkdownProjectionPlanner.plan(ProjectionSnapshot.capture(editor.document, 1L))
+            controller.applyPlan(plan)
+            drainAllEvents(iterations = 2)
+            assertEquals(3, runtime.totalRequests)
+            assertEquals(1L, budget.snapshot().totalEvictions)
+            assertEquals(200L, budget.snapshot().livePixels)
+
+            // Shifting viewport slightly while all 3 remain admitted must NOT reload the evicted 100 px item.
+            currentWindow = NativeViewportWindow(0, f3End + 1, unbounded = false)
+            controller.refreshViewportAdmission()
+            drainAllEvents(iterations = 2)
+            assertEquals(3, runtime.totalRequests)
+            assertEquals(1L, budget.snapshot().totalEvictions)
+        } finally {
+            Disposer.dispose(controller)
+        }
+    }
+
+    fun testVisibleEvictedArtifactRePromotesWhenReturningToIdenticalWindowAfterHeadroomFrees() {
+        val windowW = NativeViewportWindow(0, 100, unbounded = false)
+        val queue = NativeViewportAdmissionQueue<String, ProjectionRange> { it }
+        val budget = NativePresentationArtifactBudget(
+            maxTotalArtifacts = 1,
+            maxTotalPixels = 400L,
+            maxTotalBytes = 1600L,
+        )
+        val img = BufferedImage(10, 10, BufferedImage.TYPE_INT_ARGB)
+        budget.record(NativeArtifactOwner.DERIVED, "a", img, ProjectionRange(0, 10), windowW) { win, px, bytes ->
+            queue.recordEvicted("a", ProjectionRange(0, 10), win, px, bytes)
+        }
+        budget.record(NativeArtifactOwner.HOST_RESOURCE, "b", img, ProjectionRange(20, 30), windowW) { _, _, _ -> }
+        assertTrue(queue.hasPendingWork())
+
+        // While "b" occupies the single visible slot at windowW, "a" stays evicted.
+        queue.promoteEvictedInViewport(windowW) { extraA, extraPx, extraB ->
+            budget.canFitWithoutEvictingVisible(extraA, extraPx, extraB, windowW)
+        }
+        assertFalse(queue.hasQueued())
+
+        // Once "b" is released (headroom freed), returning to the exact same windowW must re-promote "a".
+        budget.releaseOwner(NativeArtifactOwner.HOST_RESOURCE)
+        queue.promoteEvictedInViewport(windowW) { extraA, extraPx, extraB ->
+            budget.canFitWithoutEvictingVisible(extraA, extraPx, extraB, windowW)
+        }
+        assertTrue(queue.hasQueued())
+        assertEquals("a", queue.pollNextAdmitted(windowW, 0)?.first)
     }
 
     private fun drainAllEvents(iterations: Int) {

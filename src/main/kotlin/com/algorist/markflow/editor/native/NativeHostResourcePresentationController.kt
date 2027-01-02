@@ -263,10 +263,9 @@ internal class NativeHostResourcePresentationController(
         val identity = currentPlanIdentity ?: return
         if (!isCurrent(identity)) return
         val viewport = artifactBudget.viewportWindow(editor)
-        admissionQueue.promoteEvictedInViewport(
-            viewport = viewport,
-            canAdmitWithoutEvictingVisible = artifactBudget.hasHeadroomOrOffscreenVictim(viewport),
-        )
+        admissionQueue.promoteEvictedInViewport(viewport) { extraArtifacts, extraPixels, extraBytes ->
+            artifactBudget.canFitWithoutEvictingVisible(extraArtifacts, extraPixels, extraBytes, viewport)
+        }
         currentResources.forEach { projection ->
             if (projection.kind == NativeHostResourceKind.LOCAL_IMAGE) {
                 val key = ResourceKey.of(projection)
@@ -301,34 +300,39 @@ internal class NativeHostResourcePresentationController(
                 if (load.generation != requestGeneration || !isCurrent(load.planIdentity) || key in decodedImages) {
                     continue
                 }
-                pendingImageLoads += 1
-                inFlightImageLoads += 1
-                var delivered = false
-                try {
-                    ApplicationManager.getApplication().executeOnPooledThread {
-                        val result = runCatching { imageResolver(load.documentPath, load.projection.target) }
-                            .getOrElse { NativeLocalImageResult.Failure(com.algorist.markflow.trust.NativeLocalImageFailureCode.DECODE_FAILED) }
-                        ApplicationManager.getApplication().invokeLater {
-                            if (!delivered) {
-                                delivered = true
-                                inFlightImageLoads = max(0, inFlightImageLoads - 1)
-                            }
-                            onImageResult(load.generation, load.planIdentity, load.documentPath, load.projection, result)
-                        }
-                    }
-                } catch (failure: Throwable) {
+                dispatchImageLoad(load)
+            }
+        } finally {
+            pumpingImageLoads = false
+        }
+    }
+
+    private fun dispatchImageLoad(load: QueuedImageLoad) {
+        pendingImageLoads += 1
+        inFlightImageLoads += 1
+        var delivered = false
+        var scheduled = false
+        try {
+            ApplicationManager.getApplication().executeOnPooledThread {
+                val result = runCatching { imageResolver(load.documentPath, load.projection.target) }
+                    .getOrElse { NativeLocalImageResult.Failure(com.algorist.markflow.trust.NativeLocalImageFailureCode.DECODE_FAILED) }
+                ApplicationManager.getApplication().invokeLater {
                     if (!delivered) {
                         delivered = true
                         inFlightImageLoads = max(0, inFlightImageLoads - 1)
                     }
-                    if (load.generation == requestGeneration && pendingImageLoads > 0) {
-                        pendingImageLoads -= 1
-                    }
-                    throw failure
+                    onImageResult(load.generation, load.planIdentity, load.documentPath, load.projection, result)
                 }
             }
+            scheduled = true
         } finally {
-            pumpingImageLoads = false
+            if (!scheduled && !delivered) {
+                delivered = true
+                inFlightImageLoads = max(0, inFlightImageLoads - 1)
+                if (load.generation == requestGeneration && pendingImageLoads > 0) {
+                    pendingImageLoads -= 1
+                }
+            }
         }
     }
 
@@ -466,8 +470,17 @@ internal class NativeHostResourcePresentationController(
                         image = result.artifact.image,
                         sourceRange = projection.sourceRange,
                         currentViewport = currentViewport,
-                    ) { evictedAtWindow ->
-                        evictDecodedImage(key, generation, planIdentity, documentPath, projection, evictedAtWindow)
+                    ) { evictedAtWindow, evictedPixels, evictedBytes ->
+                        evictDecodedImage(
+                            key,
+                            generation,
+                            planIdentity,
+                            documentPath,
+                            projection,
+                            evictedAtWindow,
+                            evictedPixels,
+                            evictedBytes,
+                        )
                     }
                     if (key in decodedImages) {
                         if (!isActive(projection)) {
@@ -490,6 +503,8 @@ internal class NativeHostResourcePresentationController(
         documentPath: Path,
         projection: NativeHostResourceProjection,
         evictedAtWindow: NativeViewportWindow,
+        evictedPixels: Long,
+        evictedBytes: Long,
     ) {
         decodedImages.remove(key)
         removeOwnedImage(key)
@@ -503,6 +518,8 @@ internal class NativeHostResourcePresentationController(
                     projection = projection,
                 ),
                 evictedAtWindow = evictedAtWindow,
+                evictedPixels = evictedPixels,
+                evictedBytes = evictedBytes,
             )
         }
     }
