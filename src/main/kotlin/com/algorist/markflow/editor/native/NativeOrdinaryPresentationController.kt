@@ -2,7 +2,6 @@ package com.algorist.markflow.editor.native
 
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
-import com.intellij.openapi.application.ReadAction
 import com.intellij.openapi.editor.DefaultLanguageHighlighterColors
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.FoldRegion
@@ -18,6 +17,7 @@ import com.intellij.openapi.editor.markup.TextAttributes
 import java.awt.Color
 import java.awt.Font
 import java.util.LinkedHashMap
+import java.util.TreeMap
 
 internal data class NativeOrdinaryPresentationEvidence(
     val inlineHighlighters: Int,
@@ -100,6 +100,10 @@ internal class NativeOrdinaryPresentationController(
 
     internal fun cachedSubPlansIdentityForTest(): Any? = cachedSubPlans
     private var currentRichPresentationEnabled = false
+    private var lastAppliedOrdinaryPlan: NativeProjectionPlan? = null
+    private var lastAppliedOrdinaryRich = false
+    private var ordinaryFoldsReconciled = false
+    private var activeOrdinaryIndices: Set<Int> = emptySet()
     private var lastVisibleAreaWidth = editor.scrollingModel.visibleArea.width
     private var disposed = false
 
@@ -130,6 +134,10 @@ internal class NativeOrdinaryPresentationController(
         currentPlan = null
         cachedSubPlans = null
         currentRichPresentationEnabled = false
+        lastAppliedOrdinaryPlan = null
+        lastAppliedOrdinaryRich = false
+        ordinaryFoldsReconciled = false
+        activeOrdinaryIndices = emptySet()
         completeNativePresentationDisposal(
             { inline.clearHighlighters() },
             { block.clearHighlighters() },
@@ -148,9 +156,21 @@ internal class NativeOrdinaryPresentationController(
         currentPlan = plan
         currentRichPresentationEnabled = richPresentationEnabled
         val subPlans = derivedSubPlansFor(plan)
+        val caretActivity = CaretActivitySnapshot.capture(editor)
         if (plan.status == ProjectionPlanStatus.READY && richPresentationEnabled) {
-            installRangeHighlighters(subPlans.ordinaryProjections)
-            reconcileSyntaxFolds(plan, subPlans.ordinaryProjections)
+            val activeIndices = caretActivity.queryActive(subPlans.ordinaryIndex)
+                .mapTo(LinkedHashSet()) { it.index }
+            installRangeHighlighters(subPlans.ordinaryProjections, activeIndices)
+            reconcileSyntaxFolds(plan, subPlans, activeIndices)
+            lastAppliedOrdinaryPlan = plan
+            lastAppliedOrdinaryRich = true
+            ordinaryFoldsReconciled = true
+            activeOrdinaryIndices = activeIndices
+        } else {
+            lastAppliedOrdinaryPlan = plan
+            lastAppliedOrdinaryRich = richPresentationEnabled
+            ordinaryFoldsReconciled = false
+            activeOrdinaryIndices = emptySet()
         }
         headings.applyPlan(subPlans.headingPlan, richPresentationEnabled)
         blockQuotes.applyPlan(plan, richPresentationEnabled, precomputedModels = subPlans.blockQuoteModels)
@@ -159,25 +179,129 @@ internal class NativeOrdinaryPresentationController(
         lists.applyPlan(subPlans.listPlan, richPresentationEnabled)
     }
 
-    fun refreshActivity(plan: NativeProjectionPlan, richPresentationEnabled: Boolean) {
+    fun refreshActivity(
+        plan: NativeProjectionPlan,
+        richPresentationEnabled: Boolean,
+        caretActivity: CaretActivitySnapshot = CaretActivitySnapshot.capture(editor),
+    ) {
         requireAlive()
         ApplicationManager.getApplication().assertIsDispatchThread()
         currentPlan = plan
         currentRichPresentationEnabled = richPresentationEnabled
+        val subPlans = derivedSubPlansFor(plan)
+        val canIncrementallyUpdate = plan === lastAppliedOrdinaryPlan &&
+            richPresentationEnabled &&
+            lastAppliedOrdinaryRich &&
+            ordinaryFoldsReconciled &&
+            plan.status == ProjectionPlanStatus.READY
+        if (canIncrementallyUpdate) {
+            applyIncrementalOrdinaryActivity(plan, subPlans, caretActivity)
+        } else {
+            applyFullOrdinaryActivity(plan, subPlans, richPresentationEnabled, caretActivity)
+        }
+        headings.refreshActivity(subPlans.headingPlan, richPresentationEnabled, caretActivity)
+        blockQuotes.refreshActivity(plan, richPresentationEnabled, caretActivity)
+        fencedCodes.refreshActivity(subPlans.fencedCodePlan, richPresentationEnabled, caretActivity)
+        indentedCodes.refreshActivity(subPlans.indentedCodePlan, richPresentationEnabled, caretActivity)
+        lists.refreshActivity(subPlans.listPlan, richPresentationEnabled, caretActivity)
+    }
+
+    private fun applyIncrementalOrdinaryActivity(
+        plan: NativeProjectionPlan,
+        subPlans: DerivedOrdinarySubPlans,
+        caretActivity: CaretActivitySnapshot,
+    ) {
+        val nextActive = caretActivity.queryActive(subPlans.ordinaryIndex)
+            .mapTo(LinkedHashSet()) { it.index }
+        val deactivated = activeOrdinaryIndices.filter { it !in nextActive }
+        val activated = nextActive.filter { it !in activeOrdinaryIndices }
+        if (deactivated.isNotEmpty() || activated.isNotEmpty()) {
+            applyIncrementalHighlighters(subPlans, activated, deactivated, nextActive)
+            applyIncrementalFolds(plan, subPlans, activated, deactivated, nextActive)
+        }
+        // Commit activeOrdinaryIndices only after highlighter and fold mutations succeed.
+        activeOrdinaryIndices = nextActive
+    }
+
+    private fun applyIncrementalHighlighters(
+        subPlans: DerivedOrdinarySubPlans,
+        activated: List<Int>,
+        deactivated: List<Int>,
+        nextActive: Set<Int>,
+    ) {
+        for (index in activated) {
+            inline.removeHighlighterFor(index)
+            block.removeHighlighterFor(index)
+        }
+        for (index in deactivated) {
+            val projection = subPlans.ordinaryProjections[index]
+            inline.installHighlighterIfSupported(index, projection, active = false)
+            block.installHighlighterIfSupported(index, projection, active = false)
+        }
+        val changedFontRanges = (activated + deactivated).mapNotNull { index ->
+            val projection = subPlans.ordinaryProjections[index]
+            projection.sourceRange.takeIf {
+                projection.kind == NativeProjectionKind.EMPHASIS ||
+                    projection.kind == NativeProjectionKind.STRONG
+            }
+        }
+        if (changedFontRanges.isNotEmpty()) {
+            inline.reconcileComposedFontHighlighters(
+                changedFontRanges,
+                subPlans.fontProjectionIndex,
+                nextActive,
+            )
+        }
+    }
+
+    private fun applyIncrementalFolds(
+        plan: NativeProjectionPlan,
+        subPlans: DerivedOrdinarySubPlans,
+        activated: List<Int>,
+        deactivated: List<Int>,
+        nextActive: Set<Int>,
+    ) {
+        val changedFolds = buildList {
+            for (index in activated) subPlans.foldsByProjectionIndex[index]?.let(::addAll)
+            for (index in deactivated) subPlans.foldsByProjectionIndex[index]?.let(::addAll)
+        }
+        if (changedFolds.isEmpty()) return
+        editor.foldingModel.runBatchFoldingOperationDoNotCollapseCaret {
+            for (entry in changedFolds) {
+                entry.owner.reconcileFoldInBatch(
+                    entry.projection,
+                    entry.range,
+                    plan.identity.source,
+                    active = entry.projectionIndex in nextActive,
+                )
+            }
+        }
+    }
+
+    private fun applyFullOrdinaryActivity(
+        plan: NativeProjectionPlan,
+        subPlans: DerivedOrdinarySubPlans,
+        richPresentationEnabled: Boolean,
+        caretActivity: CaretActivitySnapshot,
+    ) {
         inline.clearHighlighters()
         block.clearHighlighters()
-        val subPlans = derivedSubPlansFor(plan)
         if (plan.status == ProjectionPlanStatus.READY && richPresentationEnabled) {
-            installRangeHighlighters(subPlans.ordinaryProjections)
-            reconcileSyntaxFolds(plan, subPlans.ordinaryProjections)
+            val activeIndices = caretActivity.queryActive(subPlans.ordinaryIndex)
+                .mapTo(LinkedHashSet()) { it.index }
+            installRangeHighlighters(subPlans.ordinaryProjections, activeIndices)
+            reconcileSyntaxFolds(plan, subPlans, activeIndices)
+            lastAppliedOrdinaryPlan = plan
+            lastAppliedOrdinaryRich = true
+            ordinaryFoldsReconciled = true
+            activeOrdinaryIndices = activeIndices
         } else {
             clearFolds()
+            lastAppliedOrdinaryPlan = plan
+            lastAppliedOrdinaryRich = richPresentationEnabled
+            ordinaryFoldsReconciled = false
+            activeOrdinaryIndices = emptySet()
         }
-        headings.refreshActivity(subPlans.headingPlan, richPresentationEnabled)
-        blockQuotes.refreshActivity(plan, richPresentationEnabled)
-        fencedCodes.refreshActivity(subPlans.fencedCodePlan, richPresentationEnabled)
-        indentedCodes.refreshActivity(subPlans.indentedCodePlan, richPresentationEnabled)
-        lists.refreshActivity(subPlans.listPlan, richPresentationEnabled)
     }
 
     private fun derivedSubPlansFor(plan: NativeProjectionPlan): DerivedOrdinarySubPlans {
@@ -208,6 +332,31 @@ internal class NativeOrdinaryPresentationController(
             val filter = ContainedRangeFilter(exactSourceRanges)
             plan.projections.filterNot { filter.contains(it.sourceRange) }
         }
+        val indexedOrdinary = ordinaryProjections.mapIndexed { index, projection ->
+            IndexedOrdinaryProjection(index, projection)
+        }
+        val ordinaryIndex = SortedRangeIndex(indexedOrdinary) { it.projection.sourceRange }
+        val fontProjections = indexedOrdinary.filter {
+            it.projection.kind == NativeProjectionKind.EMPHASIS ||
+                it.projection.kind == NativeProjectionKind.STRONG
+        }
+        val fontProjectionIndex = if (fontProjections.isEmpty()) {
+            SortedRangeIndex.empty()
+        } else {
+            SortedRangeIndex(fontProjections) { it.projection.sourceRange }
+        }
+        val desiredByKey = LinkedHashMap<FoldKey, FoldEntry>()
+        for (item in indexedOrdinary) {
+            val owner = foldOwner(item.projection.kind) ?: continue
+            for (range in presentationFoldRanges(item.projection, plan.identity.source)) {
+                desiredByKey[FoldKey(range.startOffset, range.endOffset)] =
+                    FoldEntry(owner, item.projection, range, item.index)
+            }
+        }
+        val desiredFolds = desiredByKey.values.toList()
+        val inlineFoldKeys = desiredByKey.filterValues { it.owner === inline }.keys
+        val blockFoldKeys = desiredByKey.filterValues { it.owner === block }.keys
+        val foldsByProjectionIndex = desiredFolds.groupBy(FoldEntry::projectionIndex)
         return DerivedOrdinarySubPlans(
             sourcePlan = plan,
             blockQuoteModels = blockQuoteModels,
@@ -216,6 +365,12 @@ internal class NativeOrdinaryPresentationController(
             indentedCodePlan = indentedCodePlan,
             headingPlan = headingPlan,
             ordinaryProjections = ordinaryProjections,
+            ordinaryIndex = ordinaryIndex,
+            fontProjectionIndex = fontProjectionIndex,
+            desiredFolds = desiredFolds,
+            inlineFoldKeys = inlineFoldKeys,
+            blockFoldKeys = blockFoldKeys,
+            foldsByProjectionIndex = foldsByProjectionIndex,
         ).also { cachedSubPlans = it }
     }
 
@@ -227,6 +382,12 @@ internal class NativeOrdinaryPresentationController(
         val indentedCodePlan: NativeProjectionPlan,
         val headingPlan: NativeProjectionPlan,
         val ordinaryProjections: List<NativeProjection>,
+        val ordinaryIndex: SortedRangeIndex<IndexedOrdinaryProjection>,
+        val fontProjectionIndex: SortedRangeIndex<IndexedOrdinaryProjection>,
+        val desiredFolds: List<FoldEntry>,
+        val inlineFoldKeys: Set<FoldKey>,
+        val blockFoldKeys: Set<FoldKey>,
+        val foldsByProjectionIndex: Map<Int, List<FoldEntry>>,
     )
 
     fun visualStructureListGeometryEvidence(): String = lists.visualStructureGeometryEvidence()
@@ -280,12 +441,16 @@ internal class NativeOrdinaryPresentationController(
         )
     }
 
-    private fun installRangeHighlighters(ordinaryProjections: List<NativeProjection>) {
-        ordinaryProjections.forEach { projection ->
-            inline.installHighlighterIfSupported(projection)
-            block.installHighlighterIfSupported(projection)
+    private fun installRangeHighlighters(
+        ordinaryProjections: List<NativeProjection>,
+        activeIndices: Set<Int>,
+    ) {
+        ordinaryProjections.forEachIndexed { index, projection ->
+            val active = index in activeIndices
+            inline.installHighlighterIfSupported(index, projection, active)
+            block.installHighlighterIfSupported(index, projection, active)
         }
-        inline.installComposedFontHighlighters(ordinaryProjections)
+        inline.installComposedFontHighlighters(ordinaryProjections, activeIndices)
     }
 
     /**
@@ -295,30 +460,19 @@ internal class NativeOrdinaryPresentationController(
      */
     private fun reconcileSyntaxFolds(
         plan: NativeProjectionPlan,
-        ordinaryProjections: List<NativeProjection>,
+        subPlans: DerivedOrdinarySubPlans,
+        activeIndices: Set<Int>,
     ) {
-        val desired = ordinaryProjections
-            .asSequence()
-            .flatMap { projection ->
-                val owner = foldOwner(projection.kind) ?: return@flatMap emptySequence()
-                presentationFoldRanges(projection, plan.identity.source).asSequence().map { range ->
-                    FoldEntry(owner, projection, range)
-                }
-            }
-            .associateBy { entry -> FoldKey(entry.range.startOffset, entry.range.endOffset) }
-
-        val inlineKeys = desired
-            .filterValues { entry -> entry.owner === inline }
-            .keys
-        val blockKeys = desired
-            .filterValues { entry -> entry.owner === block }
-            .keys
-
         editor.foldingModel.runBatchFoldingOperationDoNotCollapseCaret {
-            inline.removeObsoleteFoldsInBatch(inlineKeys)
-            block.removeObsoleteFoldsInBatch(blockKeys)
-            desired.values.forEach { entry ->
-                entry.owner.reconcileFoldInBatch(entry.projection, entry.range, plan.identity.source)
+            inline.removeObsoleteFoldsInBatch(subPlans.inlineFoldKeys)
+            block.removeObsoleteFoldsInBatch(subPlans.blockFoldKeys)
+            subPlans.desiredFolds.forEach { entry ->
+                entry.owner.reconcileFoldInBatch(
+                    entry.projection,
+                    entry.range,
+                    plan.identity.source,
+                    active = entry.projectionIndex in activeIndices,
+                )
             }
         }
     }
@@ -350,6 +504,7 @@ internal class NativeOrdinaryPresentationController(
     }
 
     private fun clearFolds() {
+        ordinaryFoldsReconciled = false
         if (editor.isDisposed) {
             inline.dropFoldOwnership()
             block.dropFoldOwnership()
@@ -374,6 +529,11 @@ internal class NativeOrdinaryPresentationController(
         disposed = true
         currentPlan = null
         cachedSubPlans = null
+        lastAppliedOrdinaryPlan = null
+        lastAppliedOrdinaryRich = false
+        ordinaryFoldsReconciled = false
+        activeOrdinaryIndices = emptySet()
+        cachedSubPlans = null
         currentRichPresentationEnabled = false
         completeNativePresentationDisposal(
             { editor.scrollingModel.removeVisibleAreaListener(visibleAreaListener) },
@@ -392,7 +552,9 @@ internal class NativeOrdinaryPresentationController(
 private interface NativeOrdinaryPresentationLayerController {
     fun supportsFold(kind: NativeProjectionKind): Boolean
 
-    fun installHighlighterIfSupported(projection: NativeProjection)
+    fun installHighlighterIfSupported(index: Int, projection: NativeProjection, active: Boolean)
+
+    fun removeHighlighterFor(index: Int)
 
     fun removeObsoleteFoldsInBatch(desiredKeys: Set<FoldKey>)
 
@@ -400,6 +562,7 @@ private interface NativeOrdinaryPresentationLayerController {
         projection: NativeProjection,
         range: ProjectionRange,
         source: String,
+        active: Boolean,
     )
 
     fun clearHighlighters()
@@ -438,11 +601,21 @@ private class NativeInlinePresentationController(
 
     override fun supportsFold(kind: NativeProjectionKind): Boolean = owner.supportsFold(kind)
 
-    override fun installHighlighterIfSupported(projection: NativeProjection) =
-        owner.installHighlighterIfSupported(projection)
+    override fun installHighlighterIfSupported(index: Int, projection: NativeProjection, active: Boolean) =
+        owner.installHighlighterIfSupported(index, projection, active)
 
-    fun installComposedFontHighlighters(projections: List<NativeProjection>) {
-        owner.installComposedFontHighlighters(projections)
+    override fun removeHighlighterFor(index: Int) = owner.removeHighlighterFor(index)
+
+    fun installComposedFontHighlighters(projections: List<NativeProjection>, activeIndices: Set<Int>) {
+        owner.installComposedFontHighlighters(projections, activeIndices)
+    }
+
+    fun reconcileComposedFontHighlighters(
+        changedFontRanges: List<ProjectionRange>,
+        fontIndex: SortedRangeIndex<IndexedOrdinaryProjection>,
+        activeIndices: Set<Int>,
+    ) {
+        owner.reconcileComposedFontHighlighters(changedFontRanges, fontIndex, activeIndices)
     }
 
     override fun removeObsoleteFoldsInBatch(desiredKeys: Set<FoldKey>) =
@@ -452,7 +625,8 @@ private class NativeInlinePresentationController(
         projection: NativeProjection,
         range: ProjectionRange,
         source: String,
-    ) = owner.reconcileFoldInBatch(projection, range, source)
+        active: Boolean,
+    ) = owner.reconcileFoldInBatch(projection, range, source, active)
 
     override fun clearHighlighters() = owner.clearHighlighters()
 
@@ -488,8 +662,10 @@ private class NativeBlockPresentationController(
 
     override fun supportsFold(kind: NativeProjectionKind): Boolean = owner.supportsFold(kind)
 
-    override fun installHighlighterIfSupported(projection: NativeProjection) =
-        owner.installHighlighterIfSupported(projection)
+    override fun installHighlighterIfSupported(index: Int, projection: NativeProjection, active: Boolean) =
+        owner.installHighlighterIfSupported(index, projection, active)
+
+    override fun removeHighlighterFor(index: Int) = owner.removeHighlighterFor(index)
 
     override fun removeObsoleteFoldsInBatch(desiredKeys: Set<FoldKey>) =
         owner.removeObsoleteFoldsInBatch(desiredKeys)
@@ -498,7 +674,8 @@ private class NativeBlockPresentationController(
         projection: NativeProjection,
         range: ProjectionRange,
         source: String,
-    ) = owner.reconcileFoldInBatch(projection, range, source)
+        active: Boolean,
+    ) = owner.reconcileFoldInBatch(projection, range, source, active)
 
     override fun clearHighlighters() = owner.clearHighlighters()
 
@@ -520,10 +697,16 @@ private data class FoldKey(
     val endOffset: Int,
 )
 
+private data class IndexedOrdinaryProjection(
+    val index: Int,
+    val projection: NativeProjection,
+)
+
 private data class FoldEntry(
     val owner: NativeOrdinaryPresentationLayerController,
     val projection: NativeProjection,
     val range: ProjectionRange,
+    val projectionIndex: Int,
 )
 
 private class NativeSyntaxPresentationOwner(
@@ -534,13 +717,20 @@ private class NativeSyntaxPresentationOwner(
     private val placeholderFor: (NativeProjection, ProjectionRange, String) -> String,
     private val attributesFor: (NativeProjectionKind) -> TextAttributes? = { null },
 ) {
-    private val highlighters = mutableListOf<RangeHighlighter>()
+    private data class ComposedHighlighterEntry(
+        val range: ProjectionRange,
+        val highlighter: RangeHighlighter,
+    )
+
+    private val highlightersByIndex = LinkedHashMap<Int, List<RangeHighlighter>>()
+    private val composedHighlighters = TreeMap<Int, ComposedHighlighterEntry>()
     private val folds = LinkedHashMap<FoldKey, FoldRegion>()
 
     fun supportsFold(kind: NativeProjectionKind): Boolean = kind in foldableKinds
 
-    fun installHighlighterIfSupported(projection: NativeProjection) {
-        if (projection.kind !in highlightKinds || isActive(projection)) return
+    fun installHighlighterIfSupported(index: Int, projection: NativeProjection, active: Boolean) {
+        if (projection.kind !in highlightKinds || active) return
+        if (highlightersByIndex.containsKey(index)) return
         val ranges = when (projection.kind) {
             NativeProjectionKind.LINK -> {
                 check(projection.contentRanges.size == 1) {
@@ -560,8 +750,8 @@ private class NativeSyntaxPresentationOwner(
         } else {
             HighlighterLayer.ADDITIONAL_SYNTAX
         }
-        ranges.forEach { range ->
-            highlighters += if (semanticAttributes != null) {
+        highlightersByIndex[index] = ranges.map { range ->
+            if (semanticAttributes != null) {
                 editor.markupModel.addRangeHighlighter(
                     range.startOffset,
                     range.endOffset,
@@ -581,12 +771,21 @@ private class NativeSyntaxPresentationOwner(
         }
     }
 
-    fun installComposedFontHighlighters(projections: List<NativeProjection>) {
+    fun removeHighlighterFor(index: Int) {
+        val removed = highlightersByIndex.remove(index) ?: return
+        if (!editor.isDisposed) {
+            completeNativePresentationCleanup(removed) { highlighter ->
+                if (highlighter.isValid) editor.markupModel.removeHighlighter(highlighter)
+            }
+        }
+    }
+
+    fun installComposedFontHighlighters(projections: List<NativeProjection>, activeIndices: Set<Int>) {
         val inactiveFontProjections =
-            projections.filter {
-                it.kind in highlightKinds &&
-                    (it.kind == NativeProjectionKind.EMPHASIS || it.kind == NativeProjectionKind.STRONG) &&
-                    !isActive(it)
+            projections.filterIndexed { index, projection ->
+                projection.kind in highlightKinds &&
+                    (projection.kind == NativeProjectionKind.EMPHASIS || projection.kind == NativeProjectionKind.STRONG) &&
+                    index !in activeIndices
             }
         // The pinned native layout selects the first non-plain font type, rather than combining
         // the bold and italic bits from independent markup ranges. Only their intersections need
@@ -594,15 +793,105 @@ private class NativeSyntaxPresentationOwner(
         // This layer supplies fontType only, above the maintained link layer (+1), so hyperlink
         // foreground/effects still come from their existing independent attributes.
         for (range in composedInlineFontRanges(inactiveFontProjections)) {
-            highlighters +=
-                editor.markupModel.addRangeHighlighter(
-                    range.startOffset,
-                    range.endOffset,
-                    HighlighterLayer.ADDITIONAL_SYNTAX + 2,
-                    TextAttributes().apply { fontType = Font.BOLD or Font.ITALIC },
-                    HighlighterTargetArea.EXACT_RANGE,
-                )
+            addComposedHighlighter(range)
         }
+    }
+
+    fun reconcileComposedFontHighlighters(
+        changedFontRanges: List<ProjectionRange>,
+        fontIndex: SortedRangeIndex<IndexedOrdinaryProjection>,
+        activeIndices: Set<Int>,
+    ) {
+        if (changedFontRanges.isEmpty()) return
+        for (cluster in expandFontClusters(changedFontRanges, fontIndex)) {
+            removeComposedHighlightersTouching(cluster)
+            val inactiveInCluster = fontIndex.intersecting(cluster)
+                .filter { it.index !in activeIndices }
+                .map { it.projection }
+            for (range in composedInlineFontRanges(inactiveInCluster)) {
+                addComposedHighlighter(range)
+            }
+        }
+    }
+
+    private fun expandFontClusters(
+        changedFontRanges: List<ProjectionRange>,
+        fontIndex: SortedRangeIndex<IndexedOrdinaryProjection>,
+    ): List<ProjectionRange> {
+        val merged = mutableListOf<ProjectionRange>()
+        for (seed in changedFontRanges.sortedBy { it.startOffset }) {
+            val prev = merged.lastOrNull()
+            if (prev != null && seed.startOffset <= prev.endOffset && seed.endOffset <= prev.endOffset) {
+                continue
+            }
+            val cluster = expandSingleFontCluster(seed, fontIndex)
+            if (prev == null || prev.endOffset < cluster.startOffset) {
+                merged += cluster
+            } else {
+                merged[merged.lastIndex] = ProjectionRange(
+                    minOf(prev.startOffset, cluster.startOffset),
+                    maxOf(prev.endOffset, cluster.endOffset),
+                )
+            }
+        }
+        return merged
+    }
+
+    private fun expandSingleFontCluster(
+        seed: ProjectionRange,
+        fontIndex: SortedRangeIndex<IndexedOrdinaryProjection>,
+    ): ProjectionRange {
+        var clusterStart = seed.startOffset
+        var clusterEnd = seed.endOffset
+        var expanded = true
+        while (expanded) {
+            expanded = false
+            val currentStart = clusterStart
+            val currentEnd = clusterEnd
+            fun absorb(item: IndexedOrdinaryProjection) {
+                val r = item.projection.sourceRange
+                if (r.startOffset < clusterStart) {
+                    clusterStart = r.startOffset
+                    expanded = true
+                }
+                if (r.endOffset > clusterEnd) {
+                    clusterEnd = r.endOffset
+                    expanded = true
+                }
+            }
+            fontIndex.intersecting(ProjectionRange(currentStart, currentEnd)).forEach(::absorb)
+            fontIndex.touching(currentStart).forEach(::absorb)
+            fontIndex.touching(currentEnd).forEach(::absorb)
+        }
+        return ProjectionRange(clusterStart, clusterEnd)
+    }
+
+    private fun removeComposedHighlightersTouching(cluster: ProjectionRange) {
+        val floorKey = composedHighlighters.floorKey(cluster.startOffset)
+        val fromKey = if (floorKey != null && (composedHighlighters[floorKey]?.range?.endOffset ?: Int.MIN_VALUE) >= cluster.startOffset) {
+            floorKey
+        } else {
+            cluster.startOffset
+        }
+        val toRemove = composedHighlighters.subMap(fromKey, true, cluster.endOffset, true).keys.toList()
+        completeNativePresentationCleanup(toRemove) { key ->
+            composedHighlighters.remove(key)?.let { entry ->
+                if (!editor.isDisposed && entry.highlighter.isValid) {
+                    editor.markupModel.removeHighlighter(entry.highlighter)
+                }
+            }
+        }
+    }
+
+    private fun addComposedHighlighter(range: ProjectionRange) {
+        val highlighter = editor.markupModel.addRangeHighlighter(
+            range.startOffset,
+            range.endOffset,
+            HighlighterLayer.ADDITIONAL_SYNTAX + 2,
+            TextAttributes().apply { fontType = Font.BOLD or Font.ITALIC },
+            HighlighterTargetArea.EXACT_RANGE,
+        )
+        composedHighlighters[range.startOffset] = ComposedHighlighterEntry(range, highlighter)
     }
 
     fun removeObsoleteFoldsInBatch(desiredKeys: Set<FoldKey>) {
@@ -618,12 +907,12 @@ private class NativeSyntaxPresentationOwner(
         projection: NativeProjection,
         range: ProjectionRange,
         source: String,
+        active: Boolean,
     ) {
         check(projection.kind in foldableKinds) {
             "projection ${projection.kind} does not belong to this ordinary presentation owner"
         }
         val key = FoldKey(range.startOffset, range.endOffset)
-        val active = isActive(projection)
         val owned = folds[key]
         if (owned?.isValid == true) {
             owned.isExpanded = active
@@ -643,11 +932,16 @@ private class NativeSyntaxPresentationOwner(
 
     fun clearHighlighters() {
         if (!editor.isDisposed) {
-            completeNativePresentationCleanup(highlighters.toList()) { highlighter ->
+            val all = buildList {
+                highlightersByIndex.values.forEach(::addAll)
+                composedHighlighters.values.forEach { add(it.highlighter) }
+            }
+            completeNativePresentationCleanup(all) { highlighter ->
                 if (highlighter.isValid) editor.markupModel.removeHighlighter(highlighter)
             }
         }
-        highlighters.clear()
+        highlightersByIndex.clear()
+        composedHighlighters.clear()
     }
 
     fun clearFoldsInBatch() {
@@ -663,19 +957,11 @@ private class NativeSyntaxPresentationOwner(
     }
 
     fun evidenceSnapshot(): NativeSyntaxPresentationEvidence = NativeSyntaxPresentationEvidence(
-        highlighters = highlighters.count { it.isValid },
+        highlighters = highlightersByIndex.values.sumOf { list -> list.count { it.isValid } } +
+            composedHighlighters.values.count { it.highlighter.isValid },
         folds = folds.values.count { it.isValid },
         collapsedFolds = folds.values.count { it.isValid && !it.isExpanded },
     )
-
-    private fun isActive(projection: NativeProjection): Boolean =
-        ReadAction.computeBlocking<Boolean, RuntimeException> {
-            val range = projection.sourceRange
-            editor.caretModel.allCarets.any { caret ->
-                range.touches(caret.offset) ||
-                    (caret.hasSelection() && range.intersects(caret.selectionStart, caret.selectionEnd))
-            }
-        }
 }
 
 /**

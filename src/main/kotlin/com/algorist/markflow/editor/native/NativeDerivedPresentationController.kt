@@ -162,6 +162,11 @@ internal class NativeDerivedPresentationController(
     private val errorMessages = LinkedHashMap<ProjectionKey, String>()
     private val errorInlays = LinkedHashMap<ProjectionKey, Inlay<*>>()
     private val presentationBatch = NativePresentationBatch(editor)
+    private val activityTracker = NativeRangeActivityTracker<ProjectionKey, NativeDerivedProjection>(
+        keyOf = ProjectionKey::of,
+        rangeOf = NativeDerivedProjection::sourceRange,
+        inclusiveEnd = false,
+    )
     private var currentPlanIdentity: ProjectionSourceIdentity? = null
     private var currentPlan: NativeProjectionPlan? = null
     private var currentDerived = emptyList<NativeDerivedProjection>()
@@ -256,6 +261,7 @@ internal class NativeDerivedPresentationController(
         lastPlanCarriedArtifacts = 0
         decoded.clear()
         errorMessages.clear()
+        activityTracker.clear()
         completeNativePresentationDisposal(
             { cancelPending() },
             { clearOwnedPresentation() },
@@ -287,12 +293,17 @@ internal class NativeDerivedPresentationController(
             if (!hasCarriedMermaid(carriedKeys)) {
                 lastRequestedPresentationWidth = null
             }
-
-            if (plan.status != ProjectionPlanStatus.READY || currentDerived.isEmpty()) return@run
+            val caretActivity = CaretActivitySnapshot.capture(editor)
+            if (plan.status != ProjectionPlanStatus.READY || currentDerived.isEmpty()) {
+                activityTracker.clear()
+                return@run
+            }
+            val activeKeys = activityTracker.reset(currentDerived, caretActivity, richEnabled)
             if (!richEnabled) {
                 accessibilityFallbacks += currentDerived.size
                 return@run
             }
+            reconcileCarriedActivity(plan, carriedKeys, activeKeys)
             scheduleMissingDerivedRenders(plan, carriedKeys, presentationWidth)
         }
     }
@@ -350,10 +361,7 @@ internal class NativeDerivedPresentationController(
         presentationWidth: Int?,
     ) {
         val projectionsToRender = currentDerived.filter { ProjectionKey.of(it) !in carriedKeys }
-        if (projectionsToRender.isEmpty()) {
-            refreshActivity(plan)
-            return
-        }
+        if (projectionsToRender.isEmpty()) return
         val selectedRuntime = runtimeForRequest() ?: run {
             rendererFailures += projectionsToRender.size
             return
@@ -375,7 +383,35 @@ internal class NativeDerivedPresentationController(
                 presentationWidth = presentationWidth,
             )
         }
-        refreshActivity(plan)
+    }
+
+    private fun reconcileCarriedActivity(
+        plan: NativeProjectionPlan,
+        carriedKeys: Set<ProjectionKey>,
+        activeKeys: Set<ProjectionKey>,
+    ) {
+        if (carriedKeys.isEmpty()) return
+        currentDerived.forEach { projection ->
+            val key = ProjectionKey.of(projection)
+            if (key in carriedKeys) {
+                applyDerivedActivityFor(plan.identity, projection, active = key in activeKeys)
+            }
+        }
+    }
+
+    private fun applyDerivedActivityFor(
+        identity: ProjectionSourceIdentity,
+        projection: NativeDerivedProjection,
+        active: Boolean,
+    ) {
+        val key = ProjectionKey.of(projection)
+        if (active) {
+            revealOwned(key)
+            removeErrorInlay(key)
+        } else {
+            decoded[key]?.let { artifact -> installIfCurrent(identity, projection, artifact) }
+            errorMessages[key]?.let { message -> installErrorIfCurrent(identity, projection, message) }
+        }
     }
 
     internal fun refreshMermaidPresentationWidth(width: Int) {
@@ -458,23 +494,41 @@ internal class NativeDerivedPresentationController(
     private fun currentPresentationWidth(): Int? =
         presentationWidthProvider()?.let(::normalizeMermaidPresentationWidth)
 
-    fun refreshActivity(plan: NativeProjectionPlan) {
+    fun refreshActivity(
+        plan: NativeProjectionPlan,
+        caretActivity: CaretActivitySnapshot = CaretActivitySnapshot.capture(editor),
+    ) {
         if (disposed || editor.isDisposed) return
         ApplicationManager.getApplication().assertIsDispatchThread()
         if (plan.identity != currentPlanIdentity || !matchesCurrentIdentity(plan.identity)) return
-
-        presentationBatch.run {
-            currentDerived.forEach { projection ->
-                val key = ProjectionKey.of(projection)
-                if (isActive(projection)) {
+        val richEnabled = runCatching(richPresentationEnabled).getOrDefault(false)
+        activityTracker.reconcile(
+            batch = presentationBatch,
+            caretActivity = caretActivity,
+            richEnabled = richEnabled,
+            hasOwned = ownedInlays.isNotEmpty() || errorInlays.isNotEmpty(),
+            onDisableRich = {
+                currentDerived.forEach { projection ->
+                    val key = ProjectionKey.of(projection)
                     revealOwned(key)
                     removeErrorInlay(key)
-                } else {
-                    decoded[key]?.let { artifact -> installIfCurrent(plan.identity, projection, artifact) }
-                    errorMessages[key]?.let { message -> installErrorIfCurrent(plan.identity, projection, message) }
                 }
-            }
-        }
+            },
+            onFullEnable = { activeKeys ->
+                currentDerived.forEach { projection ->
+                    applyDerivedActivityFor(plan.identity, projection, active = ProjectionKey.of(projection) in activeKeys)
+                }
+            },
+            onIncremental = { toActivate, toDeactivate ->
+                toActivate.forEach { key ->
+                    revealOwned(key)
+                    removeErrorInlay(key)
+                }
+                toDeactivate.forEach { projection ->
+                    applyDerivedActivityFor(plan.identity, projection, active = false)
+                }
+            },
+        )
     }
 
     /**
@@ -584,9 +638,9 @@ internal class NativeDerivedPresentationController(
         val fold = reservedFolds[key] ?: return false
         if (!inlay.isValid || inlay.renderer !== renderer || !fold.isValid) return false
 
-        val sourceBefore = editor.document.immutableCharSequence.toString()
-        val stampBefore = editor.document.modificationStamp
+        val neutralityGuard = NativeDocumentNeutralityGuard(editor.document)
         revealOwned(key)
+        activityTracker.markRevealed(key)
         if (!fold.isValid || !fold.isExpanded) return false
 
         editor.selectionModel.removeSelection()
@@ -594,12 +648,7 @@ internal class NativeDerivedPresentationController(
         editor.scrollingModel.scrollToCaret(ScrollType.MAKE_VISIBLE)
         mouseReveals += 1
 
-        check(editor.document.modificationStamp == stampBefore) {
-            "derived inlay source reveal changed the authoritative Document modification stamp"
-        }
-        check(editor.document.immutableCharSequence.toString() == sourceBefore) {
-            "derived inlay source reveal changed the authoritative Markdown source"
-        }
+        neutralityGuard.verifyUnchanged("derived inlay source reveal")
         return true
     }
 
@@ -692,6 +741,8 @@ internal class NativeDerivedPresentationController(
                     errorMessages[key] = message
                     if (!isActive(expected.projection)) {
                         installErrorIfCurrent(expected.planIdentity, expected.projection, message)
+                    } else {
+                        activityTracker.markRevealed(key)
                     }
                 }
                 return@onEdt
@@ -751,6 +802,8 @@ internal class NativeDerivedPresentationController(
                 decoded[key] = decodedArtifact
                 if (!isActive(expected.projection)) {
                     installIfCurrent(expected.planIdentity, expected.projection, decodedArtifact)
+                } else {
+                    activityTracker.markRevealed(key)
                 }
             }
         }
@@ -792,8 +845,7 @@ internal class NativeDerivedPresentationController(
         if (ownedInlays[key]?.isValid == true && fold.isValid && !fold.isExpanded) return
         removeOwnedInlay(key)
 
-        val sourceBefore = editor.document.immutableCharSequence.toString()
-        val stampBefore = editor.document.modificationStamp
+        val neutralityGuard = NativeDocumentNeutralityGuard(editor.document)
         editor.foldingModel.runBatchFoldingOperationDoNotCollapseCaret {
             if (fold.isValid) fold.isExpanded = false
         }
@@ -842,12 +894,7 @@ internal class NativeDerivedPresentationController(
             }
             ownedInlays[key] = inlay
 
-            check(editor.document.modificationStamp == stampBefore) {
-                "native derived presentation changed the authoritative Document modification stamp"
-            }
-            check(editor.document.immutableCharSequence.toString() == sourceBefore) {
-                "native derived presentation changed the authoritative Document source"
-            }
+            neutralityGuard.verifyUnchanged("native derived presentation")
         }
     }
 
@@ -898,7 +945,7 @@ internal class NativeDerivedPresentationController(
             currentPlanIdentity == identity && matchesCurrentIdentity(identity)
 
     private fun matchesCurrentIdentity(identity: ProjectionSourceIdentity): Boolean =
-        ProjectionSnapshot.capture(editor.document, identity.configGeneration).identity == identity
+        identity.matchesDocument(editor.document)
 
     private fun isActive(projection: NativeDerivedProjection): Boolean {
         val range = projection.sourceRange

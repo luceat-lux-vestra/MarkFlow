@@ -10,11 +10,14 @@ import com.intellij.openapi.editor.colors.EditorColors
 import com.intellij.openapi.editor.event.EditorMouseEvent
 import com.intellij.openapi.editor.event.EditorMouseEventArea
 import com.intellij.openapi.editor.event.EditorMouseListener
+import com.intellij.openapi.editor.ex.FoldingListener
+import com.intellij.openapi.editor.ex.FoldingModelEx
 import com.intellij.openapi.editor.markup.HighlighterLayer
 import com.intellij.openapi.editor.markup.HighlighterTargetArea
 import com.intellij.openapi.editor.markup.RangeHighlighter
 import com.intellij.openapi.editor.markup.TextAttributes
 import com.intellij.openapi.editor.DefaultLanguageHighlighterColors
+import com.intellij.openapi.util.Disposer
 import java.awt.Font
 import java.awt.Graphics
 import java.awt.Graphics2D
@@ -130,10 +133,27 @@ internal class NativeFootnotePresentationController(
     private var currentPlanIdentity: ProjectionSourceIdentity? = null
     private var currentModels = emptyList<NativeFootnotePresentationModel>()
     private val owned = LinkedHashMap<FootnoteKey, OwnedFootnotePresentation>()
+    private val deferredInstallKeys = LinkedHashSet<FootnoteKey>()
     private val presentationBatch = NativePresentationBatch(editor)
+    private val foldingListenerLifetime = Disposer.newDisposable("markflow-footnote-folding-listener")
+    private val tracksForeignFoldChanges = editor.foldingModel is FoldingModelEx
+    private var foreignFoldGeneration = 0L
+    private var deferredCheckedFoldGeneration = -1L
+    private val activityTracker = NativeRangeActivityTracker<FootnoteKey, NativeFootnotePresentationModel>(
+        keyOf = FootnoteKey::of,
+        rangeOf = NativeFootnotePresentationModel::sourceRange,
+    )
     private var mouseReveals = 0L
     private var accessibilityFallbacks = 0L
     private var disposed = false
+
+    private val foldingListener = object : FoldingListener {
+        override fun onFoldProcessingEnd() {
+            if (!disposed && !presentationBatch.isActive) {
+                foreignFoldGeneration += 1
+            }
+        }
+    }
 
     private val mouseListener = object : EditorMouseListener {
         override fun mouseClicked(event: EditorMouseEvent) {
@@ -144,6 +164,7 @@ internal class NativeFootnotePresentationController(
     init {
         ApplicationManager.getApplication().assertIsDispatchThread()
         editor.addEditorMouseListener(mouseListener)
+        (editor.foldingModel as? FoldingModelEx)?.addListener(foldingListener, foldingListenerLifetime)
     }
 
     fun revokeForSource() {
@@ -151,6 +172,8 @@ internal class NativeFootnotePresentationController(
         ApplicationManager.getApplication().assertIsDispatchThread()
         currentPlanIdentity = null
         currentModels = emptyList()
+        deferredInstallKeys.clear()
+        activityTracker.clear()
         clearOwned()
     }
 
@@ -158,39 +181,104 @@ internal class NativeFootnotePresentationController(
         requireAlive()
         ApplicationManager.getApplication().assertIsDispatchThread()
         val nextModels = NativeFootnoteProjectionPlanner.plan(plan)
+        val caretActivity = CaretActivitySnapshot.capture(editor)
         presentationBatch.run {
             clearOwned()
+            deferredInstallKeys.clear()
             currentPlanIdentity = plan.identity
             currentModels = nextModels
-            if (plan.status != ProjectionPlanStatus.READY || currentModels.isEmpty()) return@run
+            if (plan.status != ProjectionPlanStatus.READY || currentModels.isEmpty()) {
+                activityTracker.clear()
+                return@run
+            }
+            val activeKeys = activityTracker.reset(currentModels, caretActivity, richPresentationEnabled)
             if (!richPresentationEnabled) {
                 accessibilityFallbacks += currentModels.size
                 return@run
             }
             var foreignFolds: ForeignFoldIndex? = null
             val getForeignFolds = { foreignFolds ?: snapshotForeignFolds().also { foreignFolds = it } }
-            currentModels.filterNot(::isActive).forEach { model ->
-                installIfCurrent(plan.identity, model, getForeignFolds)
+            currentModels.forEach { model ->
+                if (FootnoteKey.of(model) !in activeKeys) {
+                    installIfCurrent(plan.identity, model, getForeignFolds)
+                }
             }
+            deferredCheckedFoldGeneration = foreignFoldGeneration
         }
     }
 
-    fun refreshActivity(plan: NativeProjectionPlan, richPresentationEnabled: Boolean) {
+    fun refreshActivity(
+        plan: NativeProjectionPlan,
+        richPresentationEnabled: Boolean,
+        caretActivity: CaretActivitySnapshot = CaretActivitySnapshot.capture(editor),
+    ) {
         if (disposed || editor.isDisposed) return
         ApplicationManager.getApplication().assertIsDispatchThread()
         if (plan.identity != currentPlanIdentity || !matchesCurrentIdentity(plan.identity)) return
-        presentationBatch.run {
-            if (!richPresentationEnabled) {
+        val retryDeferred = richPresentationEnabled && shouldRetryDeferredInstalls()
+        var foreignFolds: ForeignFoldIndex? = null
+        val getForeignFolds = { foreignFolds ?: snapshotForeignFolds().also { foreignFolds = it } }
+        val handled = activityTracker.reconcile(
+            batch = presentationBatch,
+            caretActivity = caretActivity,
+            richEnabled = richPresentationEnabled,
+            hasOwned = owned.isNotEmpty(),
+            onDisableRich = {
+                deferredInstallKeys.clear()
                 clearOwned()
-                return@run
-            }
+            },
+            onFullEnable = { activeKeys -> handleFullEnable(plan.identity, activeKeys, getForeignFolds) },
+            onIncremental = { toActivate, toDeactivate ->
+                handleIncremental(plan.identity, toActivate, toDeactivate, retryDeferred, getForeignFolds)
+            },
+        )
+        if (!handled && retryDeferred) {
+            presentationBatch.run { retryDeferredInstallsInBatch(plan.identity, getForeignFolds) }
+        }
+    }
 
-            var foreignFolds: ForeignFoldIndex? = null
-            val getForeignFolds = { foreignFolds ?: snapshotForeignFolds().also { foreignFolds = it } }
-            currentModels.forEach { model ->
-                val key = FootnoteKey.of(model)
-                if (isActive(model)) removeOwned(key) else installIfCurrent(plan.identity, model, getForeignFolds)
-            }
+    private fun handleFullEnable(
+        identity: ProjectionSourceIdentity,
+        activeKeys: Set<FootnoteKey>,
+        getForeignFolds: () -> ForeignFoldIndex,
+    ) {
+        deferredInstallKeys.clear()
+        currentModels.forEach { model ->
+            val key = FootnoteKey.of(model)
+            if (key in activeKeys) removeOwned(key) else installIfCurrent(identity, model, getForeignFolds)
+        }
+        deferredCheckedFoldGeneration = foreignFoldGeneration
+    }
+
+    private fun handleIncremental(
+        identity: ProjectionSourceIdentity,
+        toActivate: List<FootnoteKey>,
+        toDeactivate: List<NativeFootnotePresentationModel>,
+        retryDeferred: Boolean,
+        getForeignFolds: () -> ForeignFoldIndex,
+    ) {
+        toActivate.forEach { key ->
+            deferredInstallKeys.remove(key)
+            removeOwned(key)
+        }
+        toDeactivate.forEach { model -> installIfCurrent(identity, model, getForeignFolds) }
+        if (retryDeferred) retryDeferredInstallsInBatch(identity, getForeignFolds)
+    }
+
+    private fun shouldRetryDeferredInstalls(): Boolean =
+        deferredInstallKeys.isNotEmpty() &&
+            (!tracksForeignFoldChanges || foreignFoldGeneration != deferredCheckedFoldGeneration)
+
+    private fun retryDeferredInstallsInBatch(
+        identity: ProjectionSourceIdentity,
+        getForeignFolds: () -> ForeignFoldIndex,
+    ) {
+        deferredCheckedFoldGeneration = foreignFoldGeneration
+        val retryKeys = deferredInstallKeys.toList()
+        deferredInstallKeys.clear()
+        retryKeys.forEach { key ->
+            val model = activityTracker.modelFor(key) ?: return@forEach
+            if (!isActive(model)) installIfCurrent(identity, model, getForeignFolds)
         }
     }
 
@@ -218,6 +306,7 @@ internal class NativeFootnotePresentationController(
         if (currentPlanIdentity?.let(::matchesCurrentIdentity) != true) return false
 
         removeOwned(key)
+        activityTracker.markRevealed(key)
         editor.selectionModel.removeSelection()
         editor.caretModel.primaryCaret.moveToOffset(
             renderer.revealOffset.coerceIn(0, editor.document.textLength)
@@ -250,9 +339,12 @@ internal class NativeFootnotePresentationController(
         model: NativeFootnotePresentationModel.Reference,
         foreignFolds: ForeignFoldIndex,
     ) {
-        if (!isCurrent(identity) || foreignFolds.hasBlockingOverlap(model.sourceRange)) return
-        val sourceBefore = editor.document.immutableCharSequence.toString()
-        val stampBefore = editor.document.modificationStamp
+        if (!isCurrent(identity)) return
+        if (foreignFolds.hasBlockingOverlap(model.sourceRange)) {
+            deferredInstallKeys.add(key)
+            return
+        }
+        val neutralityGuard = NativeDocumentNeutralityGuard(editor.document)
 
         val fold = addCollapsedFold(model.sourceRange) ?: return
         val renderer = NativeFootnoteMarkerRenderer(
@@ -279,7 +371,8 @@ internal class NativeFootnotePresentationController(
                 inlay = inlay,
                 highlighter = null,
             )
-            checkSourceUnchanged(sourceBefore, stampBefore)
+            deferredInstallKeys.remove(key)
+            neutralityGuard.verifyUnchanged("native footnote presentation")
         }
     }
 
@@ -291,10 +384,12 @@ internal class NativeFootnotePresentationController(
     ) {
         if (!isCurrent(identity)) return
         val prefixRange = ProjectionRange(model.sourceRange.startOffset, model.bodyRange.startOffset)
-        if (foreignFolds.hasBlockingOverlap(prefixRange)) return
+        if (foreignFolds.hasBlockingOverlap(prefixRange)) {
+            deferredInstallKeys.add(key)
+            return
+        }
 
-        val sourceBefore = editor.document.immutableCharSequence.toString()
-        val stampBefore = editor.document.modificationStamp
+        val neutralityGuard = NativeDocumentNeutralityGuard(editor.document)
         val fold = addCollapsedFold(prefixRange) ?: return
 
         val renderer = NativeFootnoteMarkerRenderer(
@@ -328,7 +423,8 @@ internal class NativeFootnotePresentationController(
                 inlay = inlay,
                 highlighter = highlighter,
             )
-            checkSourceUnchanged(sourceBefore, stampBefore)
+            deferredInstallKeys.remove(key)
+            neutralityGuard.verifyUnchanged("native footnote presentation")
         }
     }
 
@@ -449,7 +545,7 @@ internal class NativeFootnotePresentationController(
         currentPlanIdentity == identity && matchesCurrentIdentity(identity)
 
     private fun matchesCurrentIdentity(identity: ProjectionSourceIdentity): Boolean =
-        ProjectionSnapshot.capture(editor.document, identity.configGeneration).identity == identity
+        identity.matchesDocument(editor.document)
 
     private fun isActive(model: NativeFootnotePresentationModel): Boolean =
         editor.caretModel.allCarets.any { caret ->
@@ -483,15 +579,6 @@ internal class NativeFootnotePresentationController(
         }
     }
 
-    private fun checkSourceUnchanged(sourceBefore: String, stampBefore: Long) {
-        check(editor.document.modificationStamp == stampBefore) {
-            "native footnote presentation changed the authoritative Document modification stamp"
-        }
-        check(editor.document.immutableCharSequence.toString() == sourceBefore) {
-            "native footnote presentation changed the authoritative Document source"
-        }
-    }
-
     private fun requireAlive() {
         check(!disposed) { "native footnote presentation controller is disposed" }
         check(!editor.isDisposed) { "native editor is disposed" }
@@ -504,11 +591,13 @@ internal class NativeFootnotePresentationController(
             application.invokeAndWait { dispose() }
             return
         }
+        disposed = true
+        Disposer.dispose(foldingListenerLifetime)
         editor.removeEditorMouseListener(mouseListener)
+        deferredInstallKeys.clear()
         clearOwned()
         currentModels = emptyList()
         currentPlanIdentity = null
-        disposed = true
     }
 
     private data class FootnoteKey(

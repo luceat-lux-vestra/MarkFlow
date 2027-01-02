@@ -145,6 +145,10 @@ internal class NativeHeadingPresentationController(
     private val owned = LinkedHashMap<HeadingKey, OwnedHeadingPresentation>()
     private val customOwned = LinkedHashMap<HeadingKey, CustomFoldRegion>()
     private val presentationBatch = NativePresentationBatch(editor)
+    private val activityTracker = NativeRangeActivityTracker<HeadingKey, NativeHeadingModel>(
+        keyOf = HeadingKey::of,
+        rangeOf = NativeHeadingModel::sourceRange,
+    )
     private var accessibilityFallbacks = 0L
     private var mouseReveals = 0L
     private var disposed = false
@@ -176,29 +180,47 @@ internal class NativeHeadingPresentationController(
             clearOwned()
             currentPlanIdentity = plan.identity
             currentModels = nextModels
-            if (plan.status != ProjectionPlanStatus.READY || currentModels.isEmpty()) return@run
+            val caretActivity = CaretActivitySnapshot.capture(editor)
+            if (plan.status != ProjectionPlanStatus.READY || currentModels.isEmpty()) {
+                activityTracker.clear()
+                return@run
+            }
+            val activeKeys = activityTracker.reset(currentModels, caretActivity, richPresentationEnabled)
             if (!richPresentationEnabled) {
                 accessibilityFallbacks += currentModels.size
                 return@run
             }
-            currentModels.filterNot(::isActive).forEach { model -> installIfCurrent(plan.identity, model) }
+            currentModels.forEach { model ->
+                if (HeadingKey.of(model) !in activeKeys) installIfCurrent(plan.identity, model)
+            }
         }
     }
 
-    fun refreshActivity(plan: NativeProjectionPlan, richPresentationEnabled: Boolean) {
+    fun refreshActivity(
+        plan: NativeProjectionPlan,
+        richPresentationEnabled: Boolean,
+        caretActivity: CaretActivitySnapshot = CaretActivitySnapshot.capture(editor),
+    ) {
         if (disposed || editor.isDisposed) return
         ApplicationManager.getApplication().assertIsDispatchThread()
         if (plan.identity != currentPlanIdentity || !matchesCurrentIdentity(plan.identity)) return
-        presentationBatch.run {
-            if (!richPresentationEnabled) {
-                clearOwned()
-                return@run
-            }
-            currentModels.forEach { model ->
-                val key = HeadingKey.of(model)
-                if (isActive(model)) removeOwned(key) else installIfCurrent(plan.identity, model)
-            }
-        }
+        activityTracker.reconcile(
+            batch = presentationBatch,
+            caretActivity = caretActivity,
+            richEnabled = richPresentationEnabled,
+            hasOwned = owned.isNotEmpty() || customOwned.isNotEmpty(),
+            onDisableRich = ::clearOwned,
+            onFullEnable = { activeKeys ->
+                currentModels.forEach { model ->
+                    val key = HeadingKey.of(model)
+                    if (key in activeKeys) removeOwned(key) else installIfCurrent(plan.identity, model)
+                }
+            },
+            onIncremental = { toActivate, toDeactivate ->
+                toActivate.forEach(::removeOwned)
+                toDeactivate.forEach { model -> installIfCurrent(plan.identity, model) }
+            },
+        )
     }
 
     fun clearPresentation() {
@@ -206,6 +228,7 @@ internal class NativeHeadingPresentationController(
         ApplicationManager.getApplication().assertIsDispatchThread()
         currentModels = emptyList()
         currentPlanIdentity = null
+        activityTracker.clear()
         clearOwned()
     }
 
@@ -233,6 +256,7 @@ internal class NativeHeadingPresentationController(
             if (customOwned[key] !== clickedFold || !clickedFold.isValid) return false
             if (currentPlanIdentity?.let(::matchesCurrentIdentity) != true) return false
             removeOwned(key)
+            activityTracker.markRevealed(key)
             editor.selectionModel.removeSelection()
             editor.caretModel.primaryCaret.moveToOffset(renderer.contentOffset)
             mouseReveals += 1
@@ -248,6 +272,7 @@ internal class NativeHeadingPresentationController(
         if (!presentation.inlay.isValid || presentation.inlay.renderer !== renderer) return false
         if (currentPlanIdentity?.let(::matchesCurrentIdentity) != true) return false
         removeOwned(key)
+        activityTracker.markRevealed(key)
         editor.selectionModel.removeSelection()
         editor.caretModel.primaryCaret.moveToOffset(contentOffset)
         mouseReveals += 1
@@ -274,8 +299,7 @@ internal class NativeHeadingPresentationController(
         lineSpan: IntRange,
     ) {
         if (!isCurrent(identity) || isActive(model)) return
-        val sourceBefore = editor.document.immutableCharSequence.toString()
-        val stampBefore = editor.document.modificationStamp
+        val neutralityGuard = NativeDocumentNeutralityGuard(editor.document)
         var installed: CustomFoldRegion? = null
         editor.foldingModel.runBatchFoldingOperationDoNotCollapseCaret {
             installed = editor.foldingModel.addCustomLinesFolding(
@@ -298,12 +322,7 @@ internal class NativeHeadingPresentationController(
             return
         }
         customOwned[key] = region
-        check(editor.document.modificationStamp == stampBefore) {
-            "source-line replacement changed authoritative heading document modification stamp"
-        }
-        check(editor.document.immutableCharSequence.toString() == sourceBefore) {
-            "source-line replacement changed authoritative heading document bytes"
-        }
+        neutralityGuard.verifyUnchanged("source-line replacement heading presentation")
     }
 
     /**
@@ -330,8 +349,7 @@ internal class NativeHeadingPresentationController(
         }
         if (!foreign) return
         val doc = editor.document
-        val originalText = doc.immutableCharSequence.toString()
-        val originalStamp = doc.modificationStamp
+        val neutralityGuard = NativeDocumentNeutralityGuard(doc)
         val foldStart = model.sourceRange.startOffset
         val foldEnd = model.sourceRange.endOffset
         // Only a parser-proven physical H1 line can be concealed; the following
@@ -373,10 +391,7 @@ internal class NativeHeadingPresentationController(
             owned[key] = OwnedHeadingPresentation(
                 folds = listOf(fold), coverageFolds = listOf(fold), inlay = inline
             )
-            check(doc.modificationStamp == originalStamp &&
-                doc.immutableCharSequence.toString() == originalText) {
-                "co-start H1 inline fallback mutated authoritative source"
-            }
+            neutralityGuard.verifyUnchanged("co-start H1 inline fallback")
         }
     }
 
@@ -389,7 +404,7 @@ internal class NativeHeadingPresentationController(
         currentPlanIdentity == identity && matchesCurrentIdentity(identity)
 
     private fun matchesCurrentIdentity(identity: ProjectionSourceIdentity): Boolean =
-        ProjectionSnapshot.capture(editor.document, identity.configGeneration).identity == identity
+        identity.matchesDocument(editor.document)
 
     private fun isActive(model: NativeHeadingModel): Boolean {
         val range = model.sourceRange

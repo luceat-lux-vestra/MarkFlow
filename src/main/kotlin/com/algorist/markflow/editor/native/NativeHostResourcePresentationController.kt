@@ -74,6 +74,10 @@ internal class NativeHostResourcePresentationController(
     private val decodedImages = LinkedHashMap<ResourceKey, NativeLocalImageArtifact>()
     private val ownedImages = LinkedHashMap<ResourceKey, OwnedImagePresentation>()
     private val presentationBatch = NativePresentationBatch(editor)
+    private val imageActivityTracker = NativeRangeActivityTracker<ResourceKey, NativeHostResourceProjection>(
+        keyOf = ResourceKey::of,
+        rangeOf = NativeHostResourceProjection::sourceRange,
+    )
     private var disposed = false
     private var requestGeneration = 0L
     private var pendingImageLoads = 0
@@ -139,6 +143,7 @@ internal class NativeHostResourcePresentationController(
         currentPlanIdentity = null
         currentResources = emptyList()
         decodedImages.clear()
+        imageActivityTracker.clear()
         // Only a pre-planning lease failure may retain the previously validated
         // link intent. It is independent of retired visual/image generations.
         if (!retainValidatedNavigation) invalidateNavigation()
@@ -159,11 +164,19 @@ internal class NativeHostResourcePresentationController(
         // navigation authority; only successful parser-derived intents replace it.
         navigationSnapshot = null
         val nextResources = NativeHostResourceProjectionPlanner.plan(plan)
+        val imageResources = nextResources.filter { it.kind == NativeHostResourceKind.LOCAL_IMAGE }
+        val richEnabled = runCatching(richPresentationEnabled).getOrDefault(false)
+        val caretActivity = CaretActivitySnapshot.capture(editor)
         presentationBatch.run {
             clearOwnedImages()
             decodedImages.clear()
             currentPlanIdentity = plan.identity
             currentResources = nextResources
+            if (plan.status != ProjectionPlanStatus.READY || imageResources.isEmpty()) {
+                imageActivityTracker.clear()
+            } else {
+                imageActivityTracker.reset(imageResources, caretActivity, richEnabled)
+            }
             if (plan.status != ProjectionPlanStatus.READY || currentResources.isEmpty()) return@run
             applyImages(plan)
             if (publishNavigation) publishAppliedNavigation(plan)
@@ -208,24 +221,41 @@ internal class NativeHostResourcePresentationController(
         }
     }
 
-    fun refreshActivity(plan: NativeProjectionPlan) {
+    fun refreshActivity(
+        plan: NativeProjectionPlan,
+        caretActivity: CaretActivitySnapshot = CaretActivitySnapshot.capture(editor),
+    ) {
         if (disposed || editor.isDisposed) return
         ApplicationManager.getApplication().assertIsDispatchThread()
         if (plan.identity != currentPlanIdentity || !matchesCurrentIdentity(plan.identity)) return
-
-        presentationBatch.run {
-            currentResources
-                .asSequence()
-                .filter { it.kind == NativeHostResourceKind.LOCAL_IMAGE }
-                .forEach { projection ->
-                    val key = ResourceKey.of(projection)
-                    if (isActive(projection)) {
-                        removeOwnedImage(key)
-                    } else {
-                        decodedImages[key]?.let { artifact -> installIfCurrent(plan.identity, projection, artifact) }
+        val richEnabled = runCatching(richPresentationEnabled).getOrDefault(false)
+        imageActivityTracker.reconcile(
+            batch = presentationBatch,
+            caretActivity = caretActivity,
+            richEnabled = richEnabled,
+            hasOwned = ownedImages.isNotEmpty(),
+            onDisableRich = ::clearOwnedImages,
+            onFullEnable = { activeKeys ->
+                currentResources
+                    .asSequence()
+                    .filter { it.kind == NativeHostResourceKind.LOCAL_IMAGE }
+                    .forEach { projection ->
+                        val key = ResourceKey.of(projection)
+                        if (key in activeKeys) {
+                            removeOwnedImage(key)
+                        } else {
+                            decodedImages[key]?.let { artifact -> installIfCurrent(plan.identity, projection, artifact) }
+                        }
                     }
+            },
+            onIncremental = { toActivate, toDeactivate ->
+                toActivate.forEach(::removeOwnedImage)
+                toDeactivate.forEach { projection ->
+                    val key = ResourceKey.of(projection)
+                    decodedImages[key]?.let { artifact -> installIfCurrent(plan.identity, projection, artifact) }
                 }
-        }
+            },
+        )
     }
 
     fun evidenceSnapshot(): NativeHostResourcePresentationEvidence = NativeHostResourcePresentationEvidence(
@@ -318,6 +348,8 @@ internal class NativeHostResourcePresentationController(
                 decodedImages[key] = result.artifact
                 if (!isActive(projection)) {
                     installIfCurrent(planIdentity, projection, result.artifact)
+                } else {
+                    imageActivityTracker.markRevealed(key)
                 }
             }
         }
@@ -334,8 +366,7 @@ internal class NativeHostResourcePresentationController(
         removeOwnedImage(key)
 
         val document = editor.document
-        val sourceBefore = document.immutableCharSequence.toString()
-        val stampBefore = document.modificationStamp
+        val neutralityGuard = NativeDocumentNeutralityGuard(document)
         val foldingModel = editor.foldingModel
         var fold: FoldRegion? = null
         foldingModel.runBatchFoldingOperationDoNotCollapseCaret {
@@ -374,12 +405,7 @@ internal class NativeHostResourcePresentationController(
             }
             ownedImages[key] = OwnedImagePresentation(installedFold, inlay)
 
-            check(document.modificationStamp == stampBefore) {
-                "native local-image presentation changed the authoritative Document modification stamp"
-            }
-            check(document.immutableCharSequence.toString() == sourceBefore) {
-                "native local-image presentation changed the authoritative Document source"
-            }
+            neutralityGuard.verifyUnchanged("native local-image presentation")
         }
     }
 
@@ -392,7 +418,7 @@ internal class NativeHostResourcePresentationController(
     // rendering configuration. Compare the current source and stamp to the
     // already validated plan; the parent checks current configuration on replacement.
     private fun matchesCurrentIdentity(identity: ProjectionSourceIdentity): Boolean =
-        ProjectionSnapshot.capture(editor.document, identity.configGeneration).identity == identity
+        identity.matchesDocument(editor.document)
 
     private fun isActive(projection: NativeHostResourceProjection): Boolean {
         val range = projection.sourceRange
