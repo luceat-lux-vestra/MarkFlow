@@ -3,7 +3,6 @@ package com.algorist.markflow.editor.native
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ModalityState
-import com.intellij.openapi.application.ReadAction
 import com.intellij.openapi.diagnostic.ControlFlowException
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.editor.Editor
@@ -13,12 +12,9 @@ import com.intellij.openapi.editor.event.DocumentEvent
 import com.intellij.openapi.editor.event.DocumentListener
 import com.intellij.openapi.editor.event.SelectionEvent
 import com.intellij.openapi.editor.event.SelectionListener
-import com.intellij.openapi.progress.ProcessCanceledException
-import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.util.Disposer
 import com.intellij.util.concurrency.AppExecutorUtil
 import com.intellij.util.ui.accessibility.ScreenReader
-import java.util.concurrent.Callable
 import java.util.concurrent.CancellationException
 import java.util.concurrent.Executor
 
@@ -119,6 +115,7 @@ internal class NativePresentationController(
     private val asyncPlanThresholdChars: Int = DEFAULT_ASYNC_PLAN_THRESHOLD_CHARS,
     private val asyncInitialAttach: Boolean = false,
     private val asyncPlanExecutor: Executor = AppExecutorUtil.getAppExecutorService(),
+    private val onAsyncInitialAttachFailure: ((NativePresentationController, Throwable) -> Unit)? = null,
 ) : Disposable {
     private val ordinaryPresentation = NativeOrdinaryPresentationController(
         editor = editor,
@@ -128,9 +125,6 @@ internal class NativePresentationController(
         editor = editor,
         postMouseActivityReconciliation = ::schedulePostMouseActivityReconciliation,
     )
-    private val asyncPlanLifetime: Disposable =
-        Disposer.newDisposable("MarkFlow native async projection planning")
-    private val asyncPlanCoalesceKey = Any()
     @Volatile
     private var disposed = false
     private var ownedEditorBeingReleased = false
@@ -196,7 +190,7 @@ internal class NativePresentationController(
             if (shouldPlanAsynchronouslyForInitialAttach()) {
                 val request = ++refreshRequestGeneration
                 refreshesScheduled += 1
-                submitAsyncPlan(request)
+                submitAsyncPlan(request, initialAttach = true)
             } else {
                 refreshNow()
             }
@@ -623,7 +617,7 @@ internal class NativePresentationController(
                 sourceRefreshDeferred || screenReaderFoldingLease?.restorationDeferred == true
             when {
                 deferredAccessibilityRetry -> refreshDeferredAccessibility()
-                shouldPlanAsynchronously() -> submitAsyncPlan(request)
+                shouldPlanAsynchronously() -> submitAsyncPlan(request, initialAttach = false)
                 else -> refreshNow()
             }
         }
@@ -643,42 +637,55 @@ internal class NativePresentationController(
     private fun isAsyncPlanExpired(request: Long): Boolean =
         disposed || editor.isDisposed || request != refreshRequestGeneration
 
-    private fun submitAsyncPlan(request: Long) {
+    private fun clearStalePresentationForAsyncReplan() {
+        if (currentPlan == null) return
+        currentPlan = null
+        activityRefreshRequestGeneration += 1
+        hostResources?.invalidateNavigation()
+        completeNativePresentationDisposal(
+            { ordinaryPresentation.clearPresentation() },
+            { footnotePresentation.revokeForSource() },
+            { tablePresentation.revokeForSource() },
+            { hostResources?.revokeForSource(retainValidatedNavigation = false) },
+            { derivedPresentation?.revokeForSource() },
+            { rawHtmlPresentation?.revokeForSource() },
+        )
+    }
+
+    private fun submitAsyncPlan(request: Long, initialAttach: Boolean) {
         ApplicationManager.getApplication().assertIsDispatchThread()
         if (isAsyncPlanExpired(request)) return
         if (sourceOnlyTransitionInProgress || screenReaderFoldingLease?.reconciliationInProgress == true) {
             deferNestedSourceMode()
             return
         }
+        if (!initialAttach) {
+            clearStalePresentationForAsyncReplan()
+        }
         hostResources?.invalidateNavigation()
         val modeBeforePlan = ScreenReader.isActive()
         val modeGenerationBeforePlan = deferredSourceModeGeneration
         val snapshot = ProjectionSnapshot.capture(editor.document, configGeneration())
         asyncPlansSubmitted += 1
-        ReadAction.nonBlocking(Callable { computeAsyncPlan(request, snapshot) })
-            .expireWith(asyncPlanLifetime)
-            .expireWhen { isAsyncPlanExpired(request) }
-            .coalesceBy(asyncPlanCoalesceKey)
-            .finishOnUiThread(ModalityState.defaultModalityState()) { plan ->
-                applyAsyncPlan(request, modeBeforePlan, modeGenerationBeforePlan, plan)
-            }
-            .submit(asyncPlanExecutor)
+        // Projection planning operates strictly on the immutable snapshot, so run it
+        // off the EDT without holding the IntelliJ read lock against editor writes.
+        asyncPlanExecutor.execute {
+            if (isAsyncPlanExpired(request)) return@execute
+            val outcome = runCatching { planner(snapshot) }
+            if (isAsyncPlanExpired(request)) return@execute
+            ApplicationManager.getApplication().invokeLater(
+                { finishAsyncPlan(request, initialAttach, modeBeforePlan, modeGenerationBeforePlan, outcome) },
+                ModalityState.defaultModalityState(),
+            )
+        }
     }
 
-    private fun computeAsyncPlan(
+    private fun finishAsyncPlan(
         request: Long,
-        snapshot: ProjectionSnapshot,
-    ): NativeProjectionPlan {
-        ProgressManager.checkCanceled()
-        if (isAsyncPlanExpired(request)) throw ProcessCanceledException()
-        return planner(snapshot)
-    }
-
-    private fun applyAsyncPlan(
-        request: Long,
+        initialAttach: Boolean,
         modeBeforePlan: Boolean,
         modeGenerationBeforePlan: Long,
-        plan: NativeProjectionPlan,
+        outcome: Result<NativeProjectionPlan>,
     ) {
         ApplicationManager.getApplication().assertIsDispatchThread()
         if (isAsyncPlanExpired(request)) {
@@ -693,18 +700,56 @@ internal class NativePresentationController(
             revokeAfterScreenReaderLeaseReconciliation(null)
             return
         }
-        val result = tryApply(plan, reportRecoverableLayout = null)
+        val planFailure = outcome.exceptionOrNull()
+        if (planFailure != null) {
+            handleAsyncPlanFailure(initialAttach, planFailure)
+            return
+        }
+        applyResolvedAsyncPlan(request, modeBeforePlan, modeGenerationBeforePlan, initialAttach, outcome.getOrThrow())
+    }
+
+    private fun applyResolvedAsyncPlan(
+        request: Long,
+        modeBeforePlan: Boolean,
+        modeGenerationBeforePlan: Long,
+        initialAttach: Boolean,
+        plan: NativeProjectionPlan,
+    ) {
+        val applyOutcome = runCatching { tryApply(plan, reportRecoverableLayout = null) }
+        val applyFailure = applyOutcome.exceptionOrNull()
+        if (applyFailure != null) {
+            handleAsyncPlanFailure(initialAttach, applyFailure)
+            return
+        }
+        val result = applyOutcome.getOrThrow()
         if (result == ProjectionApplyResult.STALE_REJECTED) {
             asyncPlansRejectedStale += 1
+            if (!isAsyncPlanExpired(request)) scheduleRefresh()
             return
         }
         if (sourceModeChangedSince(modeBeforePlan, modeGenerationBeforePlan)) {
             revokeAfterScreenReaderLeaseReconciliation(null)
             return
         }
-        if (result == ProjectionApplyResult.APPLIED) hostResources?.publishAppliedNavigation(plan)
+        if (result == ProjectionApplyResult.APPLIED) {
+            hostResources?.publishAppliedNavigation(plan)
+            asyncPlansApplied += 1
+        }
         if (currentPlan != null) sourceRefreshDeferred = false
-        asyncPlansApplied += 1
+    }
+
+    private fun handleAsyncPlanFailure(initialAttach: Boolean, failure: Throwable) {
+        if (initialAttach && onAsyncInitialAttachFailure != null) {
+            onAsyncInitialAttachFailure.invoke(this, failure)
+            return
+        }
+        val cleanupFailure = runCatching { clearStalePresentationForAsyncReplan() }.exceptionOrNull()
+        val combined = cleanupFailure?.let { combineNativePresentationFailures(failure, it) } ?: failure
+        if (combined is Error || combined.isNativePresentationControlFlow() || cleanupFailure != null) {
+            throw combined
+        }
+        sourceFallbacks += 1
+        LOG.warn("MarkFlow native async projection failed; exact source editor remains available", combined)
     }
 
     /**
@@ -796,7 +841,6 @@ internal class NativePresentationController(
         refreshRequestGeneration += 1
         activityRefreshRequestGeneration += 1
         completeNativePresentationDisposal(
-            { Disposer.dispose(asyncPlanLifetime) },
             { Disposer.dispose(screenReaderListenerLifetime) },
             { ordinaryPresentation.dispose() },
             { footnotePresentation.dispose() },

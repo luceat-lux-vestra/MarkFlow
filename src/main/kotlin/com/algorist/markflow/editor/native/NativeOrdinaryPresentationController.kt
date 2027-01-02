@@ -114,7 +114,10 @@ internal class NativeOrdinaryPresentationController(
             if (width == lastVisibleAreaWidth) return
             lastVisibleAreaWidth = width
             val plan = currentPlan ?: return
-            if (!currentRichPresentationEnabled || plan.status != ProjectionPlanStatus.READY) return
+            if (!currentRichPresentationEnabled ||
+                plan.status != ProjectionPlanStatus.READY ||
+                !plan.identity.matchesDocument(editor.document)
+            ) return
 
             // Fold placeholders are immutable. Rebuild source-neutral ordinary folds so
             // width-relative thematic rules converge with the current editor viewport.
