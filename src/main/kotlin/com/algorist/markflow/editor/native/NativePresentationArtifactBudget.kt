@@ -504,31 +504,27 @@ internal class NativeEdtDeliveryQueue<T : Any>(
     }
 }
 
-internal fun mergeBatchRuntimeFailure(
-    current: RuntimeException?,
-    next: RuntimeException?,
-): RuntimeException? {
+internal fun mergeBatchDeliveryFailure(
+    current: Throwable?,
+    next: Throwable?,
+): Throwable? {
     if (next == null) return current
     if (current == null) return next
-    if (current !== next) current.addSuppressed(next)
-    return current
+    return combineNativePresentationFailures(current, next)
 }
 
-internal fun <T> collectBatchRuntimeFailures(
+internal fun <T> collectBatchDeliveryFailures(
     items: Iterable<T>,
     action: (T) -> Unit,
-): RuntimeException? {
-    var failure: RuntimeException? = null
+): Throwable? {
+    var failure: Throwable? = null
     for (item in items) {
-        try {
-            action(item)
-        } catch (next: RuntimeException) {
-            if (next.isNativePresentationControlFlow()) {
-                failure?.let(next::addSuppressed)
-                throw next
-            }
-            failure = mergeBatchRuntimeFailure(failure, next)
+        val next = runCatching { action(item) }.exceptionOrNull() ?: continue
+        if (next is Error || next.isNativePresentationControlFlow()) {
+            val combined = mergeBatchDeliveryFailure(failure, next) ?: next
+            throw combined
         }
+        failure = mergeBatchDeliveryFailure(failure, next)
     }
     return failure
 }

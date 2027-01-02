@@ -339,18 +339,18 @@ internal class NativeRawHtmlPresentationController(
     private fun flushCompletedRenderResults(batch: List<CompletedRenderResult>) {
         if (batch.isEmpty()) return
         try {
-            var batchFailure = collectBatchRuntimeFailures(batch) { it.onDelivered() }
+            var batchFailure = collectBatchDeliveryFailures(batch) { it.onDelivered() }
             if (!disposed && !editor.isDisposed) {
                 val toInstall = mutableListOf<RecordedRenderResult>()
                 presentationBatch.run(NativeArtifactOwner.RAW_HTML) {
-                    val recordFailure = collectBatchRuntimeFailures(batch) { item ->
+                    val recordFailure = collectBatchDeliveryFailures(batch) { item ->
                         recordCompletedRenderResult(item, toInstall)
                     }
-                    batchFailure = mergeBatchRuntimeFailure(batchFailure, recordFailure)
-                    val installFailure = collectBatchRuntimeFailures(toInstall) { recorded ->
+                    batchFailure = mergeBatchDeliveryFailure(batchFailure, recordFailure)
+                    val installFailure = collectBatchDeliveryFailures(toInstall) { recorded ->
                         installCompletedRenderResult(recorded)
                     }
-                    batchFailure = mergeBatchRuntimeFailure(batchFailure, installFailure)
+                    batchFailure = mergeBatchDeliveryFailure(batchFailure, installFailure)
                 }
             }
             batchFailure?.let { throw it }

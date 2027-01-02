@@ -455,19 +455,19 @@ internal class NativeHostResourcePresentationController(
     private fun flushCompletedImageLoads(batch: List<CompletedImageLoad>) {
         if (batch.isEmpty()) return
         try {
-            var batchFailure = collectBatchRuntimeFailures(batch) { it.onDelivered() }
+            var batchFailure = collectBatchDeliveryFailures(batch) { it.onDelivered() }
             if (!disposed && !editor.isDisposed) {
                 ApplicationManager.getApplication().assertIsDispatchThread()
                 val toInstall = mutableListOf<RecordedImageLoad>()
                 presentationBatch.run(NativeArtifactOwner.HOST_RESOURCE) {
-                    val recordFailure = collectBatchRuntimeFailures(batch) { item ->
+                    val recordFailure = collectBatchDeliveryFailures(batch) { item ->
                         recordCompletedImageLoad(item, toInstall)
                     }
-                    batchFailure = mergeBatchRuntimeFailure(batchFailure, recordFailure)
-                    val installFailure = collectBatchRuntimeFailures(toInstall) { recorded ->
+                    batchFailure = mergeBatchDeliveryFailure(batchFailure, recordFailure)
+                    val installFailure = collectBatchDeliveryFailures(toInstall) { recorded ->
                         installRecordedImageLoad(recorded)
                     }
-                    batchFailure = mergeBatchRuntimeFailure(batchFailure, installFailure)
+                    batchFailure = mergeBatchDeliveryFailure(batchFailure, installFailure)
                 }
             }
             batchFailure?.let { throw it }

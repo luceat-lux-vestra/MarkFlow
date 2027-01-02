@@ -1008,20 +1008,20 @@ internal class NativeDerivedPresentationController(
     private fun flushCompletedDecodes(batch: List<CompletedDecode>) {
         if (batch.isEmpty()) return
         try {
-            var batchFailure = collectBatchRuntimeFailures(batch) { it.onCounted() }
+            var batchFailure = collectBatchDeliveryFailures(batch) { it.onCounted() }
             if (!disposed && !editor.isDisposed) {
                 val toInstall = mutableListOf<RecordedDecode>()
                 presentationBatch.run(NativeArtifactOwner.DERIVED) {
                     // Step A: validate, record, and resolve all evictions inside one folding batch.
-                    val recordFailure = collectBatchRuntimeFailures(batch) { item ->
+                    val recordFailure = collectBatchDeliveryFailures(batch) { item ->
                         recordCompletedDecode(item, toInstall)
                     }
-                    batchFailure = mergeBatchRuntimeFailure(batchFailure, recordFailure)
+                    batchFailure = mergeBatchDeliveryFailure(batchFailure, recordFailure)
                     // Step B: reserve/collapse folds and queue inlays only for surviving artifacts.
-                    val installFailure = collectBatchRuntimeFailures(toInstall) { recorded ->
+                    val installFailure = collectBatchDeliveryFailures(toInstall) { recorded ->
                         installRecordedDecode(recorded)
                     }
-                    batchFailure = mergeBatchRuntimeFailure(batchFailure, installFailure)
+                    batchFailure = mergeBatchDeliveryFailure(batchFailure, installFailure)
                 }
             }
             batchFailure?.let { throw it }
