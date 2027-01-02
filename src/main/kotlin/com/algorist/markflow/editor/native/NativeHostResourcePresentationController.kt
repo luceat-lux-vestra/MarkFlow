@@ -263,7 +263,10 @@ internal class NativeHostResourcePresentationController(
         val identity = currentPlanIdentity ?: return
         if (!isCurrent(identity)) return
         val viewport = artifactBudget.viewportWindow(editor)
-        admissionQueue.promoteEvictedInViewport(viewport) { extraArtifacts, extraPixels, extraBytes ->
+        admissionQueue.promoteEvictedInViewport(
+            viewport = viewport,
+            inFlightCount = inFlightImageLoads,
+        ) { extraArtifacts, extraPixels, extraBytes ->
             artifactBudget.canFitWithoutEvictingVisible(extraArtifacts, extraPixels, extraBytes, viewport)
         }
         currentResources.forEach { projection ->

@@ -275,11 +275,18 @@ internal class NativeViewportAdmissionQueue<K : Any, T : Any>(
         val evictedBytes: Long,
     )
 
+    private data class Footprint(
+        val pixels: Long,
+        val bytes: Long,
+    )
+
     private val queued = LinkedHashMap<K, T>()
+    private val queuedFootprints = LinkedHashMap<K, Footprint>()
     private val evicted = LinkedHashMap<K, EvictedEntry<T>>()
 
     fun clear() {
         queued.clear()
+        queuedFootprints.clear()
         evicted.clear()
     }
 
@@ -289,16 +296,22 @@ internal class NativeViewportAdmissionQueue<K : Any, T : Any>(
 
     fun enqueue(key: K, item: T) {
         evicted.remove(key)
+        queuedFootprints.remove(key)
         queued[key] = item
     }
 
     fun remove(key: K) {
         queued.remove(key)
+        queuedFootprints.remove(key)
         evicted.remove(key)
     }
 
     fun removeIf(predicate: (K, T) -> Boolean) {
-        queued.entries.removeIf { (key, item) -> predicate(key, item) }
+        val removedKeys = mutableListOf<K>()
+        queued.entries.removeIf { (key, item) ->
+            predicate(key, item).also { removed -> if (removed) removedKeys += key }
+        }
+        removedKeys.forEach(queuedFootprints::remove)
         evicted.entries.removeIf { (key, entry) -> predicate(key, entry.item) }
     }
 
@@ -321,30 +334,61 @@ internal class NativeViewportAdmissionQueue<K : Any, T : Any>(
 
     fun promoteEvictedInViewport(
         viewport: NativeViewportWindow,
+        inFlightCount: Int = 0,
         canFitWithoutEvictingVisible: (extraArtifacts: Int, extraPixels: Long, extraBytes: Long) -> Boolean,
     ) {
         if (viewport.unbounded || evicted.isEmpty()) return
-        var promotedArtifacts = 0
-        var promotedPixels = 0L
-        var promotedBytes = 0L
-        val iterator = evicted.entries.iterator()
-        while (iterator.hasNext()) {
-            val (key, entry) = iterator.next()
-            if (!viewport.admits(rangeOf(entry.item))) continue
-            val shouldPromote = entry.evictedOffscreen || canFitWithoutEvictingVisible(
-                promotedArtifacts + 1,
-                promotedPixels + entry.evictedPixels,
-                promotedBytes + entry.evictedBytes,
-            )
-            if (shouldPromote) {
-                queued.putIfAbsent(key, entry.item)
-                iterator.remove()
-                if (!entry.evictedOffscreen) {
-                    promotedArtifacts += 1
-                    promotedPixels += entry.evictedPixels
-                    promotedBytes += entry.evictedBytes
-                }
+        var (reservedArtifacts, reservedPixels, reservedBytes) = countQueuedReserved(viewport, inFlightCount)
+        // Pass 1: promote returning off-screen evicted items first and reserve their footprint.
+        val offscreenIter = evicted.entries.iterator()
+        while (offscreenIter.hasNext()) {
+            val (key, entry) = offscreenIter.next()
+            if (!entry.evictedOffscreen || !viewport.admits(rangeOf(entry.item))) continue
+            promoteEntry(key, entry)
+            offscreenIter.remove()
+            reservedArtifacts += 1
+            reservedPixels += entry.evictedPixels
+            reservedBytes += entry.evictedBytes
+        }
+        // Pass 2: promote visible-evicted items only if they fit alongside existing visible + reserved work.
+        val visibleIter = evicted.entries.iterator()
+        while (visibleIter.hasNext()) {
+            val (key, entry) = visibleIter.next()
+            if (entry.evictedOffscreen || !viewport.admits(rangeOf(entry.item))) continue
+            if (!canFitWithoutEvictingVisible(
+                    reservedArtifacts + 1,
+                    reservedPixels + entry.evictedPixels,
+                    reservedBytes + entry.evictedBytes,
+                )
+            ) {
+                continue
             }
+            promoteEntry(key, entry)
+            visibleIter.remove()
+            reservedArtifacts += 1
+            reservedPixels += entry.evictedPixels
+            reservedBytes += entry.evictedBytes
+        }
+    }
+
+    private fun countQueuedReserved(viewport: NativeViewportWindow, inFlightCount: Int): Triple<Int, Long, Long> {
+        var artifacts = inFlightCount
+        var pixels = 0L
+        var bytes = 0L
+        for ((key, item) in queued) {
+            if (!viewport.admits(rangeOf(item))) continue
+            artifacts += 1
+            queuedFootprints[key]?.let { fp ->
+                pixels += fp.pixels
+                bytes += fp.bytes
+            }
+        }
+        return Triple(artifacts, pixels, bytes)
+    }
+
+    private fun promoteEntry(key: K, entry: EvictedEntry<T>) {
+        if (queued.putIfAbsent(key, entry.item) == null) {
+            queuedFootprints[key] = Footprint(entry.evictedPixels, entry.evictedBytes)
         }
     }
 
@@ -366,6 +410,7 @@ internal class NativeViewportAdmissionQueue<K : Any, T : Any>(
         val selectedKey = bestKey ?: return null
         val selectedItem = bestItem ?: return null
         queued.remove(selectedKey)
+        queuedFootprints.remove(selectedKey)
         return selectedKey to selectedItem
     }
 }

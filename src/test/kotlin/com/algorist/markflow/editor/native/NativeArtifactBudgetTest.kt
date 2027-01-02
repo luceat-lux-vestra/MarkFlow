@@ -712,6 +712,59 @@ class NativeArtifactBudgetTest : BasePlatformTestCase() {
         assertEquals("a", queue.pollNextAdmitted(windowW, 0)?.first)
     }
 
+    fun testReturningOffscreenPromotionReservesBudgetAgainstVisibleEvictedItems() {
+        val windowW = NativeViewportWindow(0, 100, unbounded = false)
+        val offscreenWindow = NativeViewportWindow(200, 300, unbounded = false)
+        val queue = NativeViewportAdmissionQueue<String, ProjectionRange> { it }
+        val budget = NativePresentationArtifactBudget(
+            maxTotalArtifacts = 4,
+            maxTotalPixels = 200L,
+            maxTotalBytes = 800L,
+        )
+        val img = BufferedImage(10, 10, BufferedImage.TYPE_INT_ARGB)
+        // C (100 px) is visible in W; B (100 px) was evicted offscreen; A (100 px) was evicted while visible.
+        budget.record(NativeArtifactOwner.DERIVED, "c", img, ProjectionRange(40, 50), windowW) { _, _, _ -> }
+        queue.recordEvicted("a", ProjectionRange(0, 10), windowW, 100L, 400L)
+        queue.recordEvicted("b", ProjectionRange(20, 30), offscreenWindow, 100L, 400L)
+
+        queue.promoteEvictedInViewport(windowW) { extraArtifacts, extraPx, extraBytes ->
+            budget.canFitWithoutEvictingVisible(extraArtifacts, extraPx, extraBytes, windowW)
+        }
+        // Only B should be promoted (100 visible + 100 returning off-screen = 200 px); A stays evicted.
+        assertEquals("b", queue.pollNextAdmitted(windowW, 0)?.first)
+        assertNull(queue.pollNextAdmitted(windowW, 0))
+    }
+
+    fun testRepeatedViewportRefreshReservesAlreadyQueuedAndInFlightFootprint() {
+        val windowW = NativeViewportWindow(0, 100, unbounded = false)
+        val queue = NativeViewportAdmissionQueue<String, ProjectionRange> { it }
+        val budget = NativePresentationArtifactBudget(
+            maxTotalArtifacts = 2,
+            maxTotalPixels = 200L,
+            maxTotalBytes = 800L,
+        )
+        queue.recordEvicted("a", ProjectionRange(0, 10), windowW, 100L, 400L)
+        queue.recordEvicted("b", ProjectionRange(20, 30), windowW, 100L, 400L)
+        queue.recordEvicted("c", ProjectionRange(40, 50), windowW, 100L, 400L)
+
+        // First call with 1 in-flight request promotes only A (1 in-flight + 1 queued = 2).
+        queue.promoteEvictedInViewport(
+            viewport = windowW,
+            inFlightCount = 1,
+        ) { extraArtifacts, extraPx, extraBytes ->
+            budget.canFitWithoutEvictingVisible(extraArtifacts, extraPx, extraBytes, windowW)
+        }
+        // Second call before A is polled must reserve A's queued footprint + 1 in-flight and promote nothing more.
+        queue.promoteEvictedInViewport(
+            viewport = windowW,
+            inFlightCount = 1,
+        ) { extraArtifacts, extraPx, extraBytes ->
+            budget.canFitWithoutEvictingVisible(extraArtifacts, extraPx, extraBytes, windowW)
+        }
+        assertEquals("a", queue.pollNextAdmitted(windowW, 0)?.first)
+        assertNull(queue.pollNextAdmitted(windowW, 0))
+    }
+
     private fun drainAllEvents(iterations: Int) {
         repeat(iterations) {
             UIUtil.dispatchAllInvocationEvents()

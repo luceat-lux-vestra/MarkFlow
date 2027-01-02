@@ -214,7 +214,10 @@ internal class NativeRawHtmlPresentationController(
         val identity = currentIdentity ?: return
         if (!runCatching(richPresentationEnabled).getOrDefault(false) || !isCurrent(identity)) return
         val viewport = artifactBudget.viewportWindow(editor)
-        admissionQueue.promoteEvictedInViewport(viewport) { extraArtifacts, extraPixels, extraBytes ->
+        admissionQueue.promoteEvictedInViewport(
+            viewport = viewport,
+            inFlightCount = inFlightRenders,
+        ) { extraArtifacts, extraPixels, extraBytes ->
             artifactBudget.canFitWithoutEvictingVisible(extraArtifacts, extraPixels, extraBytes, viewport)
         }
         currentProjections.forEach { projection ->

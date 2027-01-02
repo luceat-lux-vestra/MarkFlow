@@ -578,7 +578,10 @@ internal class NativeDerivedPresentationController(
             return
         }
         val viewport = artifactBudget.viewportWindow(editor)
-        admissionQueue.promoteEvictedInViewport(viewport) { extraArtifacts, extraPixels, extraBytes ->
+        admissionQueue.promoteEvictedInViewport(
+            viewport = viewport,
+            inFlightCount = pending.size + activeDecodes,
+        ) { extraArtifacts, extraPixels, extraBytes ->
             artifactBudget.canFitWithoutEvictingVisible(extraArtifacts, extraPixels, extraBytes, viewport)
         }
         touchVisibleDecoded(viewport)
